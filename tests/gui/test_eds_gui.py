@@ -432,3 +432,29 @@ def test_data_manager(qtbot, eds, tmp_path):
     assert not w.isVisible() and not w.data.dirty
     assert open_file(p2.path).name == "last"
     assert (tmp_path / "at_close" / f"{new.number:03d}_Spectrum {new.number}.msa").exists()
+
+
+def test_chamberscope_warning_over_the_live_plot(qtbot, eds):
+    """A live spectrum that is one big light peak from the min. energy shows "Chamberscope not
+    turned off?" over the live MCA plot; a normal spectrum hides it again."""
+    from easyebl.eds import Spectrum
+
+    w, mgr, dpp = eds
+    w.cb_live.setChecked(False)  # no idle read-outs racing the spectra fed below
+    qtbot.waitUntil(lambda: w.ctrl.idle_state == "off", timeout=3000)
+    lb = w.l_chamberscope
+    assert lb.isHidden() and lb.parent() is w.live_plot and "Chamberscope not turned off?" in lb.text()
+    cal = w.ctrl.energy_calibration
+    e = cal.energies(2048)
+    emin = w.settings.min_energy_kev
+    rng = np.random.default_rng(1)
+    light = np.where(e >= emin, rng.poisson(2000 * np.exp(-np.maximum(e - emin, 0) / 1.0)), 0)
+    w._show_live(Spectrum(light, cal, 0.25, 0.2))
+    assert lb.isVisible()
+    r, g = lb.geometry(), w.live_plot.rect()
+    assert g.contains(r) and abs(r.center().x() - g.center().x()) <= 2  # centred on the plot
+    # a normal spectrum: lines and continuum rising from the cut-off
+    normal = np.where(e >= emin, rng.poisson(50 * np.clip(e, 0, 3) * np.exp(-e / 6.0)
+                                             + 400 * np.exp(-0.5 * ((e - 1.74) / 0.04) ** 2)), 0)
+    w._show_live(Spectrum(normal, cal, 0.25, 0.2))
+    assert lb.isHidden()

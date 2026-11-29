@@ -462,6 +462,15 @@ class EDSWindow(QtWidgets.QMainWindow):
         self._live_curve = self.live_plot.plot([], [], stepMode="center", fillLevel=0,
                                                brush=pg.mkBrush(79, 195, 247, 70), pen=pg.mkPen("#4fc3f7"))
         v.addWidget(self.live_plot)
+        # warning over the plot when the spectrum looks like chamberscope light (see _show_live)
+        self.l_chamberscope = QtWidgets.QLabel("Chamberscope not turned off?", self.live_plot)
+        self.l_chamberscope.setAlignment(QtCore.Qt.AlignCenter)
+        self.l_chamberscope.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.l_chamberscope.setStyleSheet("color:#ffb300;font-weight:bold;font-size:13pt;"
+                                          "background:rgba(20,20,22,190);border:1px solid #ffb300;"
+                                          "border-radius:4px;padding:3px 8px")
+        self.l_chamberscope.hide()
+        self.live_plot.installEventFilter(self)
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(10)
         self.l_icr = QtWidgets.QLabel("ICR –")
@@ -578,6 +587,26 @@ class EDSWindow(QtWidgets.QMainWindow):
         self.live_plot.setXRange(0, float(edges[-1]), padding=0)
         self.l_live_t.setText(f"Δ {sp.real_time:.2f} s · {sp.total:,} cts")
         self._show_rates(sp)
+        lit = n > 0 and A.chamberscope_suspected(sp.counts, cal.energies(n), sp.real_time,
+                                                 self.settings.min_energy_kev)
+        if lit == self.l_chamberscope.isHidden():
+            self.l_chamberscope.setVisible(lit)
+            if lit:
+                self._place_chamberscope()
+
+    def _place_chamberscope(self) -> None:
+        """Centre the chamberscope warning on the live plot."""
+        lb = self.l_chamberscope
+        lb.adjustSize()
+        r = self.live_plot.rect()
+        lb.move(max((r.width() - lb.width()) // 2, 0), max((r.height() - lb.height()) // 2, 0))
+        lb.raise_()
+
+    def eventFilter(self, obj, ev):
+        if (obj is getattr(self, "live_plot", None) and ev.type() == QtCore.QEvent.Resize
+                and not self.l_chamberscope.isHidden()):
+            self._place_chamberscope()
+        return super().eventFilter(obj, ev)
 
     def _map_tab(self):
         s = self.settings
