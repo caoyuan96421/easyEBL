@@ -37,7 +37,7 @@ WD_WARN_MM = 1.0
 def z_problem(z_um: float | None, z_cal: float | None, what: str = "the height") -> str | None:
     """Why something recorded at stage Z *z_um* does not go with the calibration Z *z_cal* (None: it does)."""
     if z_cal is None:
-        return "the calibration sample's Z is not recorded (Stage positions → Record WD)"
+        return "the calibration sample's Z is not recorded (Stage positions → Record calibration WD & Z)"
     if z_um is None:
         return f"{what} has no stage Z"
     if abs(float(z_um) - float(z_cal)) > Z_MATCH_UM:

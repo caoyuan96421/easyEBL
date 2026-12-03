@@ -16,8 +16,9 @@ gui = ["PySide6>=6.5", "pyqtgraph>=0.13"]
 ni = ["nidaqmx>=0.9"]
 eds = ["pyusb>=1.2", "libusb-package>=1.0"]
 microscope = ["pyserial>=3.5"]
+picoammeter = ["pyvisa>=1.13"]
 test = ["pytest>=7", "pytest-qt>=4", "gdstk>=0.9", "PySide6>=6.5", "pyqtgraph>=0.13"]
-all = ["gdstk>=0.9", "PySide6>=6.5", "pyqtgraph>=0.13", "nidaqmx>=0.9", "pyusb>=1.2", "libusb-package>=1.0", "pyserial>=3.5"]
+all = ["gdstk>=0.9", "PySide6>=6.5", "pyqtgraph>=0.13", "nidaqmx>=0.9", "pyusb>=1.2", "libusb-package>=1.0", "pyserial>=3.5", "pyvisa>=1.13"]
 
 [project.scripts]
 easyebl = "easyebl.app:main"

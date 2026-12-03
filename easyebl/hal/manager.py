@@ -45,6 +45,12 @@ Rules enforced here (not in the backends):
   request and static lines of handles that still hold them.  Listeners get
   ``device_lost`` / ``device_restored`` events; :meth:`wait_connected` blocks
   until the device is back.
+* **Blanker release.**  :meth:`DAQManager.release_blanker` (the main window's
+  *Release Beam Blanker* button) hands the scan to the SEM and drives the
+  blanker to the beam-on level, so the SEM's own computer can image.  Any
+  later beam use – a stream, a static write, a scan-source switch, a line
+  change, a reconnect – engages the blanker again; listeners get
+  ``blanker`` events (``{"released": bool}``) on every change.
 
 Callbacks (``on_ai``, ``progress``, listeners) run in the streaming thread
 while the device lock is held: keep them short and never block on another
@@ -146,6 +152,8 @@ class DAQManager:
         self._lease_cv = threading.Condition(self._state)
         self._lease_restore_external: bool | None = None
         self._preemptible: "weakref.WeakKeyDictionary[DAQHandle, tuple]" = weakref.WeakKeyDictionary()
+        self._blanker_released = False
+        self._release_handle: DAQHandle | None = None
 
     # ------------------------------------------------------------------ lifecycle
     def open(self, allow_missing: bool = False) -> "DAQManager":
@@ -181,6 +189,7 @@ class DAQManager:
 
     def _bring_up(self) -> None:
         """Safe state, internal scan, then re-apply what handles still hold (op lock held)."""
+        self._engage_blanker()
         self.backend.safe_state()
         with self._state:
             self._beam = BeamState(self.config.park_x_v, self.config.park_y_v, True)
@@ -203,22 +212,26 @@ class DAQManager:
             self.backend.set_aux_output(name, volts)
 
     def _register_atexit(self) -> None:
-        # if the program ends without close() (e.g. an unhandled exception), still blank the
-        # beam and give the scan back to the SEM; a weak reference keeps the manager collectable
+        # if the program ends without close() (e.g. an unhandled exception), still give the scan
+        # and the beam back to the SEM (blanker released, as at a normal shutdown); a weak reference
+        # keeps the manager collectable
         ref = weakref.ref(self)
 
         def _at_exit():
             m = ref()
             if m is not None:
                 try:
-                    m.close()
+                    m.close(release_blanker=True)
                 except Exception:  # noqa: BLE001
                     pass
 
         self._atexit = _at_exit
         atexit.register(_at_exit)
 
-    def close(self) -> None:
+    def close(self, release_blanker: bool = False) -> None:
+        """Stop, blank, give the scan back to the SEM, zero the aux outputs and close the device.
+        With *release_blanker* (easyEBL shutting down) the beam is left on at the park position –
+        the blanker released – so the SEM images as normal afterwards."""
         self._watchdog.stop()
         with self._state:
             if self._active_abort is not None:
@@ -228,6 +241,7 @@ class DAQManager:
             if self._opened:
                 try:
                     if self._connected.is_set():
+                        self._engage_blanker()
                         self.backend.safe_state()
                         if self.has_external_control and self._external:
                             self.backend.set_external_control(False)  # give the scan back to the SEM
@@ -236,12 +250,22 @@ class DAQManager:
                             if volts:
                                 self.backend.set_aux_output(name, 0.0)
                                 self._aux_state[name] = 0.0
+                        if release_blanker:
+                            self.backend.released_state()
+                            with self._state:
+                                self._beam = BeamState(float(self.config.park_x_v), float(self.config.park_y_v),
+                                                       False)
+                                self._blanker_released = True
+                            self._emit("blanker", {"released": True})
                 except Exception as e:  # noqa: BLE001 - closing must always complete
                     if self._as_lost(e) is None:
                         self._emit("error", {"message": f"close: {e}"})
                 finally:
                     try:
-                        self.backend.close()
+                        if release_blanker:
+                            self.backend.close(release_blanker=True)
+                        else:
+                            self.backend.close()
                     except Exception:  # noqa: BLE001
                         pass
                     self._opened = False
@@ -313,6 +337,7 @@ class DAQManager:
                 self._active_abort.set()
         if was:
             self.disconnects += 1
+        self._engage_blanker()  # unknown now; the next use blanks it again
         self._emit("device_lost", {"reason": str(err)})
         if self.auto_reconnect and self._opened:
             self._watchdog.start()
@@ -626,12 +651,52 @@ class DAQManager:
         if not self._op_lock.acquire(blocking=False):
             raise DeviceBusyError(f"device busy (stream owned by '{self.active_owner}')")
         try:
+            self._engage_blanker()
             self._call(self.backend.write_static, float(x_v), float(y_v), bool(blank))
             with self._state:
                 self._beam = BeamState(float(x_v), float(y_v), bool(blank))
         finally:
             self._op_lock.release()
         self._emit("static", {"owner": handle.owner, "x_v": x_v, "y_v": y_v, "blank": blank})
+
+    # ------------------------------------------------------------ blanker release
+    @property
+    def blanker_released(self) -> bool:
+        """True while the blanker is released by :meth:`release_blanker` (beam on, SEM scans)."""
+        with self._state:
+            return self._blanker_released
+
+    def _engage_blanker(self) -> None:
+        """easyEBL takes the beam again: end a release (the caller then drives the blanker)."""
+        with self._state:
+            was, self._blanker_released = self._blanker_released, False
+        if was:
+            self._emit("blanker", {"released": False})
+
+    def release_blanker(self) -> None:
+        """Release the beam to the SEM: its internal scan, the blanker at the beam-on level.
+
+        For imaging from the SEM's own computer while easyEBL is idle.  Refused while
+        a stream runs, while another handle holds the lease or uses the external scan.
+        The next use of the beam by any handle engages the blanker again."""
+        if self._release_handle is None or self._release_handle.closed:
+            self._release_handle = self.get_handle("blanker release")
+        h = self._release_handle
+        self._check_lease(h)
+        self._require_connected()
+        with self._state:
+            if self._active is not None:
+                raise DeviceBusyError(f"cannot release the blanker while '{self._active.owner}' scans")
+            holder = self._claims.get(EXTERNAL_CONTROL)
+        if self.has_external_control and self._external is not False:
+            if holder is not None and holder is not h:
+                raise ResourceConflictError(f"'{holder.owner}' uses the external scan")
+            self._switch_external(h, False)
+        cfg = self.config
+        self._static(h, cfg.park_x_v, cfg.park_y_v, False)  # beam on at the park position
+        with self._state:
+            self._blanker_released = True
+        self._emit("blanker", {"released": True})
 
     def _read_ai(self, handle: "DAQHandle", channels, samples: int, rate: float | None,
                  ai_range_v: float | None) -> np.ndarray:
@@ -657,8 +722,20 @@ class DAQManager:
         finally:
             self._op_lock.release()
 
+    def _diag_read(self, handle: "DAQHandle", fn, *args):
+        """A diagnostic read under the op lock (refused while a stream runs)."""
+        self._check_lease(handle)
+        self._require_connected()
+        if not self._op_lock.acquire(blocking=False):
+            raise DeviceBusyError(f"device busy (stream owned by '{self.active_owner}')")
+        try:
+            return self._call(fn, *args)
+        finally:
+            self._op_lock.release()
+
     def _blank_here(self) -> None:
         """Blank at the current position (park if the position is unknown).  Op lock held."""
+        self._engage_blanker()
         b = self._beam
         x, y = (b.x_v, b.y_v) if np.isfinite(b.x_v) and np.isfinite(b.y_v) else (
             self.config.park_x_v, self.config.park_y_v)
@@ -839,6 +916,7 @@ class DAQManager:
         with self._state:
             self._active = handle
             self._active_abort = abort
+        self._engage_blanker()
         self._emit("stream_started", {"owner": handle.owner, "rate": rate})
         t0 = time.perf_counter()
         result: StreamResult | None = None
@@ -992,6 +1070,25 @@ class DAQHandle:
         shape ``(n_channels, samples)``.  Refused while a stream runs."""
         self._check()
         return self._mgr._read_ai(self, channels, samples, rate, ai_range_v)
+
+    def read_ai_physical(self, physical, samples: int = 200, rate: float = 100e3,
+                         ai_range_v: float | None = None) -> np.ndarray:
+        """Diagnostics: read physical AI channels (``"ai0"`` …), configured or not.  Volts,
+        shape ``(len(physical), samples)``.  Refused while a stream runs."""
+        self._check()
+        phys = [str(p) for p in physical]
+        n = int(samples)
+        if not phys or not 1 <= n <= 1_000_000:
+            raise ValueError("need channels and 1 … 1 000 000 samples")
+        top = self._mgr.config.max_ai_rate(len(phys))
+        r = min(float(rate), top)
+        return np.asarray(self._mgr._diag_read(self, self._mgr.backend.read_ai_physical, phys, n, r, ai_range_v),
+                          dtype=float)
+
+    def read_ao_readback(self, physical) -> dict | None:
+        """Diagnostics: measured AO voltages ``{"ao0": V, …}`` (None: the backend cannot measure)."""
+        self._check()
+        return self._mgr._diag_read(self, self._mgr.backend.read_ao_readback, [str(p) for p in physical])
 
     def read_ai_mean(self, channels=None, samples: int = 1000, rate: float | None = None,
                      ai_range_v: float | None = None) -> dict:

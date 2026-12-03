@@ -29,7 +29,8 @@ def test_backend_on_simulators(tmp_path):
     b = SystemBackend(SystemConfig(), eds_settings_path=str(tmp_path / "eds.json"), microscope_delay_s=0.01).start()
     try:
         st = b.status()
-        assert {k: s.state for k, s in st.items()} == {"daq": "sim", "eds": "sim", "microscope": "sim"}
+        assert {k: s.state for k, s in st.items()} == {"daq": "sim", "eds": "sim", "microscope": "sim",
+                                                       "picoammeter": "sim"}
         assert b.engine.handle.manager is b.manager and b.eds.handle.manager is b.manager  # one DAQ for every subsystem
         assert b.microscope.field_scale is not None and b.busy == []
         b.microscope.sem.set_magnification(2000).result(10)  # the field follows the magnification

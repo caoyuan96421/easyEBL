@@ -298,7 +298,12 @@ class SimulatedBackend(DAQBackend):
         self._require_present("open")
         self._open = True
 
-    def close(self) -> None:
+    def close(self, release_blanker: bool = False) -> None:
+        if release_blanker and self._open:
+            try:
+                self.released_state()
+            except Exception:  # noqa: BLE001 - an absent (simulated lost) device: closing still ends
+                pass
         self._deposit_static()
         self._open = False
 
@@ -373,6 +378,32 @@ class SimulatedBackend(DAQBackend):
             time.sleep(n / float(rate))
         lim = self.config.ai_range_v if ai_range_v is None else ai_range_v
         return np.clip(out, -lim, lim)
+
+    def read_ai_physical(self, physical, samples: int, rate: float, ai_range_v: float | None = None) -> np.ndarray:
+        """Configured channels carry their simulated signal; the others read open inputs (≈ 0 V)."""
+        self._require_present("read_ai_physical")
+        n = int(samples)
+        logical = {v: k for k, v in self.config.ai_channels.items()}
+        known = [logical[p] for p in physical if p in logical]
+        sig = dict(zip(known, self.read_ai(known, n, rate, ai_range_v))) if known else {}
+        lim = self.config.ai_range_v if ai_range_v is None else ai_range_v
+        out = np.empty((len(physical), n))
+        for i, p in enumerate(physical):
+            out[i] = sig[logical[p]] if p in logical else self._rng.normal(0.0, 0.002, n)
+        return np.clip(out, -lim, lim)
+
+    def read_ao_readback(self, physical) -> dict:
+        """What the outputs were set to, plus a millivolt of read noise."""
+        self._require_present("read_ao_readback")
+        c = self.config
+        with self._lock:
+            x, y, _b = self.static_xyb
+        set_v = {c.ao_x: x, c.ao_y: y}
+        for name, v in self.aux_values.items():
+            phys = c.aux_physical(name)
+            if phys:
+                set_v[phys] = v
+        return {p: float(set_v.get(p, 0.0) + self._rng.normal(0.0, 0.001)) for p in physical}
 
     def set_static_line(self, name: str, value: bool) -> None:
         self._require_present("set_static_line")

@@ -6,9 +6,14 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
   first one also sets the schedule's field size (its magnification; the field follows the global
   field calibration) and the focus to WD1 (the calibration sample's).
 * **Beam calibration** – the stage to the calibration sample (X, Y, Z_cal), the focus at WD1,
-  zoomed in for the user to confirm the focus by hand (the WD then is WD1 from there on), the
-  grid image fitted (:mod:`easyebl.litho.beamcal`), shown for Accept / Discard
-  (``review_beam``); or a stored one of the field size (``reuse``).
+  zoomed in for the user to focus by hand (the WD then is WD1 from there on).  Then, when the
+  run's chips have heights, the beam is brought to their WD (the mean of their WD2 / WD2x,
+  ``T``): the focus set to ``T`` and Z moved by the WD still missing – Z' = Z_cal + (T − WD1'),
+  focused by hand (WD'), Z'' = Z' + (T − WD'), … – until the focus found is within the
+  tolerance of ``T`` (depth of focus / 4, at least 4 fine-focus steps; else an error after
+  ``focus_iterations`` tries).  The grid image is taken there and fitted
+  (:mod:`easyebl.litho.beamcal`), shown for Accept / Discard (``review_beam``); the stage goes
+  back to Z_cal, the focus stays at ``T``.  Or a stored calibration of the field size (``reuse``).
 * **Exposure** – every field of the GDS (the Global Align field first), each:
 
   1. stage → ``G(c_f)`` (the chip's CCS → SCS map, nominal from the chip origin until a Global
@@ -27,9 +32,16 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
      :meth:`ScheduleRunner.field_calibrate`).
 
 A run must be at the field size selected in the Microscope window.  A run from a step after the
-two fixed ones (Column setting, Beam calibration) skips them: the column must be at the field
-size's magnification, the stage at Z_cal, and a beam calibration of the field size in force.
+three fixed ones (Column setting, Beam calibration, Measure beam current) skips them: the column
+must be at the field size's magnification, the stage at Z_cal, and a beam calibration of the field
+size in force (the beam current: the last measured one, else the Column setting's).
+
+*Measure beam current*: the stage to the Faraday cup's X / Y (Z stays), one image, the cup's
+centre found (:mod:`easyebl.litho.faraday`), the beam parked there and the picoammeter read; the
+Exposures after it calculate their dwell from that current (``dwell = dose · step² / I``).
 When a run finishes the stage goes back to the calibration sample (Z_cal, WD1).
+While it runs the GUI locks the column (the Lithography window's ``runLock``): only brightness /
+contrast, ABC and zoom by beam stay free; focus and stigmation too while a focus by hand is asked.
 
 :class:`SimulatedHardware` has a hidden truth (sample rotation / stretch, the stage → beam
 rotation, the beam's scale / shear / pincushion, stage errors) and tells where each exposure
@@ -51,13 +63,19 @@ from .coords import ChipTransform, FieldMap, StageAxes, check_field, fit_chip, s
 from .fieldcal import (Condition, FieldCalConfig, FieldCalError, FieldCalResult, measure_field_calibration,
                        shift_pattern)
 from .height import Z_MATCH_UM
-from .schedule import (FIXED_STEPS, BeamCalibrationStep, ColumnSetting, Exposure, PatternLibrary, Schedule,
+from .schedule import (FIXED_STEPS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary,
+                       Schedule,
                        ScheduleError, assign_markers, calibration_problem, exposure_fields, field_size_of, find_beamcal,
                        position_problem, wd_far_problem)
 from .writer import ExposureParameters
 
+#: the focus tolerance of the beam calibration's WD search: at least this many FOCUS F steps
+FOCUS_TOL_FINE_STEPS = 4
+#: … or this (mm) when the fine-focus step is not known
+FOCUS_TOL_DEFAULT_MM = 0.002
+
 __all__ = ["LithoHardware", "SimulatedHardware", "ScheduleRunner", "MarkRequest", "RunAborted", "STEP_STATES",
-           "params_for_dwell", "StageError"]
+           "params_for_dwell", "params_for_dose", "StageError"]
 
 STEP_STATES = ("pending", "running", "done", "skipped", "failed", "aborted")
 _REF_CURRENT_A = 1e-12  # dwell → dose bookkeeping for the writer (any value: the dwell is what counts)
@@ -88,6 +106,15 @@ def params_for_dwell(dwell_s: float, step_um: float, settings=None) -> ExposureP
     if settings is not None:
         p.fill_direction, p.serpentine, p.order = settings.fill_direction, settings.serpentine, settings.order
     return p
+
+
+def params_for_dose(dose_uC_cm2: float, step_um: float, current_a: float, settings=None) -> ExposureParameters:
+    """Exposure parameters of an area dose at *step_um* and beam current *current_a*: every point
+    (areas, lines, dots) gets the area dwell ``dose · step² / I`` × the dose factor."""
+    if not current_a or current_a <= 0:
+        raise ScheduleError("the beam current is 0: no dwell")
+    return params_for_dwell(dosemod.area_dwell_s(float(dose_uC_cm2), float(step_um), float(current_a)),
+                            step_um, settings)
 
 
 class LithoHardware:
@@ -135,6 +162,11 @@ class LithoHardware:
         """An image (px × px, rows run down) of a centred scan *width_um* wide, and its pixel size (µm)."""
         raise NotImplementedError
 
+    def read_beam_current(self, x_um: float, y_um: float, settle_s: float, samples: int) -> float:
+        """Park the beam (not blanked) at (x, y) µm from the field centre, wait *settle_s*, average
+        *samples* picoammeter readings, blank again; the absolute current (A)."""
+        raise NotImplementedError
+
     def set_magnification(self, mag: float) -> float:
         """Set the column magnification; return the new field (µm)."""
         raise NotImplementedError
@@ -170,6 +202,14 @@ class LithoHardware:
         """The Global Align passes disagree (*text*): ``"repeat"``, ``"continue"`` (use them anyway)
         or ``"abort"``."""
         return "continue" if self.ask(text + "\n\nContinue anyway? (No aborts.)") else "abort"
+
+    def depth_of_focus_mm(self) -> float | None:
+        """The largest defocus (mm of WD) that does not blur the live image now (None: not known)."""
+        return None
+
+    def fine_focus_step_mm(self) -> float | None:
+        """One FOCUS F count in mm of WD at the present focus (None: not known)."""
+        return None
 
     def auto_focus(self, mode: str = "auto"):
         """Auto focus at the present scan field (:mod:`easyebl.imaging.autotune`; ``mode`` auto /
@@ -231,7 +271,7 @@ class SimulatedHardware(LithoHardware):
                  stage_to_beam=None, stall_um=(0.0, 0.0), beam_linear=None, beam_k: float = 0.0,
                  grid_at=None, grid_pitch_um: float = 1.0, grid_rotation_rad: float = 0.01,
                  wd_mm: float | None = 15.0, image_noise: float = 0.05, image_contrast: float = 1.0,
-                 start_z: float = 15000.0):
+                 start_z: float = 15000.0, cup_at=None, beam_current_a: float = 200e-12):
         from .coords import S3000_AXES
 
         self.sample = np.eye(2) if sample_linear is None else np.asarray(sample_linear, float)
@@ -264,12 +304,23 @@ class SimulatedHardware(LithoHardware):
         self.answer = False  # what ask() answers
         self.focus_answer = True  # what ask_focus() answers
         self.refocus_wd = None  # the WD "the user" focuses to in ask_focus (None: unchanged)
+        #: (Z µm, WD mm) where the calibration sample is in focus: ask_focus then focuses to
+        #: WD + focus_gain · (Z now − Z) / 1000 (the sample farther with a higher Z); None: refocus_wd
+        self.focus_model = None
+        self.focus_gain = 1.0
+        self.dof_mm = 0.0002  # depth_of_focus_mm()
+        self.fine_step_mm = 0.0005  # fine_focus_step_mm()
         self.alignment_answers: list = []  # what ask_alignment() answers, in turn (then "continue")
         self.scan = None  # what scan_area() reports (None: not known)
         self.calls: list = []
         self._abort = threading.Event()
         self._texture = {}  # field µm -> (tile µm, periodic texture image)
         self._seed = seed
+        #: a Faraday cup: ((x, y) stage µm, radius µm) – a dark hole in the images; the beam parked
+        #: inside it reads *beam_current_a* (outside: nothing)
+        self.cup_at = cup_at
+        self.beam_current_a = float(beam_current_a)
+        self.parked: list = []  # (x, y) µm of each read_beam_current
 
     def stage_axes(self) -> StageAxes:
         return self.axes
@@ -382,7 +433,21 @@ class SimulatedHardware(LithoHardware):
         k = tex.shape[0] / tile
         img = ndimage.map_coordinates(tex, [-q[:, 1] * k, q[:, 0] * k], order=1, mode="grid-wrap")
         img = self.image_contrast * img.reshape(n, n) + self.rng.normal(0.0, self.image_noise, (n, n))
+        if self.cup_at is not None:
+            img[self._in_cup(q).reshape(n, n)] = -4.0 * max(self.image_contrast, 0.5)  # the hole: dark
         return img, (pix, pix)
+
+    def _in_cup(self, q) -> np.ndarray:
+        (cx, cy), r = self.cup_at
+        return np.hypot(q[..., 0] - cx, q[..., 1] - cy) <= r
+
+    def read_beam_current(self, x_um, y_um, settle_s, samples):
+        self.parked.append((float(x_um), float(y_um)))
+        self.calls.append(("beam_current", float(x_um), float(y_um)))
+        if self.cup_at is None:
+            return 0.0
+        q = self.beam.to_bcs(np.array([[x_um, y_um]], float)) @ np.linalg.inv(self.B).T + self.stage
+        return self.beam_current_a if bool(self._in_cup(q)[0]) else 0.0
 
     def ask(self, text):
         self.calls.append(("ask", text))
@@ -393,9 +458,18 @@ class SimulatedHardware(LithoHardware):
 
     def ask_focus(self, text):
         self.calls.append(("focus", self.mag))
-        if self.refocus_wd is not None:
+        if self.focus_model is not None:
+            z0, wd0 = self.focus_model
+            self.wd = float(wd0) + self.focus_gain * (self.z - float(z0)) / 1000.0
+        elif self.refocus_wd is not None:
             self.wd = float(self.refocus_wd)
         return self.focus_answer
+
+    def depth_of_focus_mm(self):
+        return self.dof_mm
+
+    def fine_focus_step_mm(self):
+        return self.fine_step_mm
 
     def ask_alignment(self, text):
         self.calls.append(("align", text))
@@ -456,7 +530,8 @@ class ScheduleRunner:
                  library: PatternLibrary | None = None, chips: dict | None = None,
                  on_event: Callable | None = None, calibration: FieldCalResult | None = None,
                  positions: dict | None = None, stage_tolerance_um: float = 0.5, review: Callable | None = None,
-                 beamcals=None, review_beam: Callable | None = None, field_sizes=None, selected: str | None = None):
+                 beamcals=None, review_beam: Callable | None = None, field_sizes=None, selected: str | None = None,
+                 measured_pa: float | None = None):
         self.schedule = schedule
         self.hw = hardware
         self.axes = axes or hardware.stage_axes()
@@ -472,6 +547,9 @@ class ScheduleRunner:
         self.selected = selected
         self.on_event = on_event or (lambda kind, data: None)
         self.current_pa = None
+        #: the beam current measured last (pA; kept by the window between runs): used by a run that
+        #: skips the fixed steps when its Measure beam current step is not skipped
+        self.measured_pa = measured_pa
         self.field = None
         self.magnification = None
         self.preset = getattr(hardware, "last_preset", None)
@@ -680,8 +758,14 @@ class ScheduleRunner:
         self.magnification = fs.magnification
         self.field = float(self.hw.field_um())
         first = self.schedule[0]
-        if first.current_pa:
-            self.current_pa = float(first.current_pa)
+        self.current_pa = float(first.current_pa) if first.current_pa > 0 else None
+        meas = self.schedule[len(FIXED_STEPS) - 1]
+        if isinstance(meas, BeamCurrentStep) and meas.active:
+            if not self.measured_pa:
+                raise ScheduleError("no beam current measured yet: run the schedule from the start (or skip "
+                                    "Measure beam current: the Column setting's current)")
+            self.current_pa = float(self.measured_pa)
+            self.log(f"the beam current measured last: {self.current_pa:.4g} pA")
         if first.preset:
             self.preset = first.preset
         self._check_z_cal()
@@ -696,6 +780,8 @@ class ScheduleRunner:
             return self._column(i, op)
         if isinstance(op, BeamCalibrationStep):
             return self._beam_calibrate(i, op)
+        if isinstance(op, BeamCurrentStep):
+            return self._beam_current(i, op)
         if isinstance(op, Exposure):
             return self._exposure(i, op)
         raise TypeError(f"unknown operation {type(op).__name__}")
@@ -704,8 +790,8 @@ class ScheduleRunner:
         if op.preset:
             self.hw.apply_preset(op.preset)
             self.preset = op.preset
-        if op.current_pa:
-            self.current_pa = float(op.current_pa)
+        if op.preset or op.current_pa > 0 or i == 0:  # a kept beam with 0 pA keeps the current in force
+            self.current_pa = float(op.current_pa) if op.current_pa > 0 else None
         if i == 0:
             fs = self._need_field_size()
             p = self._need_calibration_sample()
@@ -720,6 +806,37 @@ class ScheduleRunner:
             self.log(f"step {i + 1}: no beam calibration for {cond.describe()}: nominal beam")
         return f"beam {op.preset or 'kept as is'}" + (f", {op.current_pa:g} pA" if op.current_pa else "")
 
+    def _beam_current(self, i: int, op: BeamCurrentStep) -> str:
+        """Measure beam current (see the module docstring); *skip*: the Column setting's current."""
+        from ..hal.picoammeter import format_current
+        from .faraday import FaradayCupError, find_cup_centre
+
+        if op.skip:
+            cur = f"{self.current_pa:g} pA" if self.current_pa else "0 pA"
+            self.log(f"step {i + 1}: beam current not measured: the Column setting's {cur}")
+            return "skipped"
+        p = next((q for q in self.positions.values() if q.role == "faraday"), None)
+        if p is None:
+            raise ScheduleError("the Faraday cup's position is not recorded (Stage positions)")
+        self.log(f"step {i + 1}: stage → Faraday cup ({p.x:.1f}, {p.y:.1f}) µm (Z stays)")
+        self.move_stage(p.x, p.y)
+        self._check()
+        image, pix = self.hw.capture_image(float(op.view_um), int(op.pixels))
+        self._emit("beam_current_image", index=i, image=image, pixel_um=pix)
+        try:
+            cx, cy = find_cup_centre(image, pix)
+        except FaradayCupError as e:
+            raise ScheduleError(f"Faraday cup not found: {e}") from e
+        self._check()
+        self.log(f"step {i + 1}: cup centre at ({cx:+.2f}, {cy:+.2f}) µm in the field: beam parked, reading")
+        a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
+        if not a > 0:
+            raise ScheduleError("the picoammeter reads no beam current in the Faraday cup")
+        self.current_pa = a * 1e12
+        self.measured_pa = self.current_pa
+        self._emit("beam_current", index=i, current_pa=self.current_pa, centre_um=(cx, cy))
+        return f"{format_current(a)} (cup centre {cx:+.2f}, {cy:+.2f} µm)"
+
     def _beam_calibrate(self, i: int, op: BeamCalibrationStep) -> str:
         from .beamcal import BeamCalError, measure_beam_calibration
 
@@ -731,12 +848,15 @@ class ScheduleRunner:
                 return f"stored: {bc.describe()}"
         cfg = op.config
         p = self._need_calibration_sample()
-        x, y, z = p.x, p.y, p.z_um
-        self.move_stage(x, y, z)
+        x, y, zc = p.x, p.y, p.z_um
+        self.move_stage(x, y, zc)
         if self._wd() is None or abs(self._wd() - p.wd_mm) >= 5e-4:
             self.hw.set_working_distance(p.wd_mm)
-        if cfg.manual_focus:
-            self._manual_focus(i, cfg)
+        self._manual_focus(i, cfg)
+        target = self.target_wd()
+        z = zc
+        if target is not None:
+            z = self._focus_at_target(i, cfg, p, target)
         cond = self.condition
         field = float(self.hw.field_um())
         self._emit("beamcal_start", index=i, position=(x, y, z), condition=cond, field_um=field,
@@ -762,35 +882,119 @@ class ScheduleRunner:
                 raise RunAborted("beam calibration discarded")
         self.beamcals = [b for b in self.beamcals if not b.condition.matches(cond, preset=False)] + [res]
         self._emit("beamcal", result=res)
-        return res.describe()
+        if target is not None:
+            self._check()
+            if abs(z - zc) > 1e-6:
+                self.move_stage(x, y, zc)
+            self.hw.set_working_distance(round(target, 4))
+            self.log(f"step {i + 1}: stage back at Z_cal {zc:.1f} µm, the focus at the chips' WD {target:.4f} mm")
+        return res.describe() + (f" (at WD {target:.4f} mm)" if target is not None else "")
 
-    def _manual_focus(self, i: int, cfg) -> None:
-        """Zoom in on the calibration sample and wait while the user focuses and stigmates by hand;
-        then back to the step's magnification.  The WD read back is WD1 from then on (``"wd1"``);
-        the stage Z must not change."""
-        p = self.cal_position
+    def target_wd(self) -> float | None:
+        """The WD the beam is calibrated at: the mean of the heights (WD2, or the mean of WD2x) of
+        the chips the schedule exposes (its enabled Exposures – also when only the calibration
+        steps run; heights recorded at Z_cal).  None: none of them has a height – the calibration
+        stays at WD1."""
+        names = []
+        for op in self.schedule:
+            if isinstance(op, Exposure) and op.enabled and op.chip not in names:
+                names.append(op.chip)
+        wds = []
+        for n in names:
+            chip = self.schedule.chip(n)
+            if chip is None or chip.height.mode == "none" or chip.height.problem(self.z_cal, check_z=True):
+                continue
+            w = chip.height.wds()
+            if w:
+                wds.append(float(np.mean(w)))
+        return float(np.mean(wds)) if wds else None
+
+    def focus_tolerance_mm(self) -> float:
+        """How close the focus found must be to the target WD: a quarter of the depth of focus, at
+        least FOCUS_TOL_FINE_STEPS fine-focus steps (a hand focus is not finer)."""
+        dof = fine = None
+        try:
+            dof = self.hw.depth_of_focus_mm()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            fine = self.hw.fine_focus_step_mm()
+        except Exception:  # noqa: BLE001
+            pass
+        lo = FOCUS_TOL_FINE_STEPS * float(fine) if fine else FOCUS_TOL_DEFAULT_MM
+        return max(lo, float(dof) / 4.0 if dof else 0.0)
+
+    def _focus_at_target(self, i: int, cfg, p, target: float) -> float:
+        """Bring the focus on the calibration sample to *target* (mm): the focus set to it, Z moved
+        by the WD still missing, focused by hand – until the focus found is within
+        :meth:`focus_tolerance_mm` of it.  Returns the stage Z there (µm)."""
+        zc = p.z_um
+        tol = self.focus_tolerance_mm()
+        found = p.wd_mm  # WD1': focused at Z_cal
+        if abs(target - found) < tol:
+            self.log(f"step {i + 1}: WD1 {found:.4f} mm is within {tol * 1e3:.2f} µm of the chips' WD "
+                     f"{target:.4f} mm: calibrated at Z_cal")
+            return zc
+        n = max(1, int(getattr(cfg, "focus_iterations", 6)))
+        z = zc + (target - found) * 1000.0
+        self.log(f"step {i + 1}: the chips' WD {target:.4f} mm (WD1 {found:.4f} mm): Z moves to bring the "
+                 f"calibration sample into focus there (tolerance {tol * 1e3:.2f} µm)")
+        for k in range(1, n + 1):
+            self._check()
+            self.move_stage(p.x, p.y, z)
+            self.hw.set_working_distance(round(target, 4))
+            found = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on the calibration grid again "
+                                            f"({p.name}, Z {z:.1f} µm, try {k} of {n}) – the focus is at the chips' "
+                                            f"WD {target:.4f} mm and should be close – then Continue.\n\nDo not "
+                                            "move the stage Z.", z)
+            err = target - found
+            self.log(f"step {i + 1}: try {k}: Z {z:.1f} µm, in focus at WD {found:.4f} mm "
+                     f"({err * 1e3:+.2f} µm from {target:.4f} mm)")
+            if abs(err) < tol:
+                self.log(f"step {i + 1}: in focus at WD {found:.4f} mm with Z {z:.1f} µm "
+                         f"(Z_cal {zc:+.1f} → {z - zc:+.1f} µm)")
+                return z
+            z += err * 1000.0
+        raise ScheduleError(f"the focus did not reach the chips' WD {target:.4f} mm within {n} tries (last "
+                            f"{found:.4f} mm, tolerance {tol * 1e3:.2f} µm): check the stage Z")
+
+    def _ask_focus(self, i: int, cfg, text: str, z_expected: float) -> float:
+        """Zoom in (*cfg.focus_magnification*), wait while the user focuses and stigmates by hand,
+        back to the step's magnification; returns the WD in focus.  The stage Z must still be
+        *z_expected*."""
         mag = int(cfg.focus_magnification)
         back = self.magnification
-        self.log(f"step {i + 1}: ×{mag:g} on {p.name!r}: focus and stigmate by hand")
-        self._emit("focus_request", index=i, position=p.name, magnification=mag)
+        self._emit("focus_request", index=i, position=self.cal_position.name, magnification=mag)
         self.hw.set_magnification(mag)
         try:
-            ok = self.hw.ask_focus(f"Step {i + 1}: focus and stigmate on the calibration grid ({p.name}, ×{mag:,}) – "
-                                   f"it should be close at WD1 {p.wd_mm:g} mm – then Continue.\n\nDo not move the "
-                                   "stage Z: the chip heights are WDs at this Z.")
+            ok = self.hw.ask_focus(text)
         finally:
             if back is not None:
                 self.field = float(self.hw.set_magnification(back))
         if not ok:
             raise RunAborted("focus cancelled")
         self._check()
-        self._check_z_cal()
+        zr = self.hw.stage_z()
+        if zr is None or abs(zr - z_expected) > max(self.tolerance, Z_MATCH_UM):
+            raise ScheduleError(f"the stage Z changed during the focus ({zr} µm, not {z_expected:.1f} µm)")
         wd = self._wd()
         if wd is None:
             raise ScheduleError("the working distance cannot be read after the focus")
         wd = round(wd, 4)
         if not 4.0 <= wd <= 60.0:
             raise ScheduleError(f"the WD after the focus ({wd:g} mm) is outside 4–60 mm")
+        return wd
+
+    def _manual_focus(self, i: int, cfg) -> None:
+        """Zoom in on the calibration sample at Z_cal and wait while the user focuses and stigmates
+        by hand; the WD read back is WD1 from then on (``"wd1"``)."""
+        p = self.cal_position
+        self._check_z_cal()
+        self.log(f"step {i + 1}: ×{int(cfg.focus_magnification):g} on {p.name!r}: focus and stigmate by hand")
+        wd = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on the calibration grid ({p.name}, "
+                                     f"×{int(cfg.focus_magnification):,}) – it should be close at WD1 {p.wd_mm:g} mm – "
+                                     "then Continue.\n\nDo not move the stage Z: the chip heights are WDs at this Z.",
+                             p.z_um)
         old = p.wd_mm
         if abs(wd - old) >= 5e-4:
             p.wd_mm = wd
@@ -949,7 +1153,15 @@ class ScheduleRunner:
         bc = self.beamcal(cond)
         if not calibrated:
             self.log(f"step {i + 1}: no field calibration for {cond.describe()}: nominal stage ↔ beam rotation")
-        params = params_for_dwell(op.dwell_us * 1e-6, op.step_nm * 1e-3, self.schedule.settings)
+        if op.alignment_only:
+            params = None  # nothing is written
+        else:
+            if not self.current_pa or self.current_pa <= 0:
+                raise ScheduleError("beam current 0 pA: set it in the Column setting (or measure it)")
+            params = params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, self.current_pa * 1e-12,
+                                     self.schedule.settings)
+            self.log(f"step {i + 1}: {op.dose_uC_cm2:g} µC/cm² at {self.current_pa:.4g} pA: dwell "
+                     f"{params.area_dwell() * 1e6:.4g} µs/point")
         settings = VectorScanSettings(**self.schedule.vector_settings)
         n, written, skipped = len(asg.order), 0, 0
         for k_i, k in enumerate(asg.order):

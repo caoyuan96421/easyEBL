@@ -45,7 +45,16 @@ def test_the_main_window_holds_every_subsystem(ui):
     assert [mw.bottom.tabText(i) for i in range(mw.bottom.count())] == ["Calibration", "Alignment", "SEM view"]
     assert mw.live_spectrum is not None and mw.live_spectrum.parent() is mw.spectrum_box
     # left: Column / Stage (with the stage positions), the beam monitor; not in the Lithography's tabs
-    assert [mw.left_split.widget(i) for i in range(mw.left_split.count())] == [mw.left_tabs, mw.monitor_box]
+    lv = mw.left.layout()
+    assert [lv.itemAt(i).widget() for i in range(lv.count())] == [mw.left_tabs, mw.monitor_box]
+    # the beam monitor has a fixed size: the screen is 256 px (1:1 at the default resolution)
+    box = mw.monitor_box
+    assert box.minimumSize() == box.maximumSize() == box.size()
+    assert mw.monitor.screen.screen_rect().width() == mw.monitor.screen.SCREEN_PX
+    before = box.size()
+    mw.resize(mw.width() + 200, mw.height() + 200)
+    QtWidgets.QApplication.processEvents()
+    assert box.size() == before
     stage_tab = mw.left_tabs.widget(1)
     assert mw.mic.positions_tab.isVisibleTo(stage_tab)
     assert mw.hosts["litho"].right.indexOf(mw.litho.tab_positions) < 0
@@ -435,3 +444,117 @@ def test_auto_gun_alignment_and_auto_focus_wait_in_a_modal_window(ui, qtbot):
     qtbot.waitUntil(lambda: fut.done(), timeout=60000)
     qtbot.waitUntil(lambda: dlg.is_done, timeout=5000)
     assert not fut.result().ok and sem.busy is None
+
+
+def test_the_sems_routines_run_with_the_blanker_released(ui, qtbot):
+    """ABC / AGA image with the beam: the blanker is released before the request goes out; afterwards
+    our scan takes the beam again, or (no resume) the beam is blanked again."""
+    sem = ui.main.sem
+    eng, mic = sem.engine, sem.mic
+    mgr = eng.handle.manager
+    seen = []
+    real_abc, real_aga = mic.auto_brightness_contrast, mic.alignment
+    mic.auto_brightness_contrast = lambda: (seen.append(("abc", mgr.blanker_released)), real_abc())[1]
+    mic.alignment = lambda kind: (seen.append(("aga", mgr.blanker_released)), real_aga(kind))[1]
+    # AGA from a stopped scan: released for it, blanked again afterwards
+    assert not mgr.blanker_released
+    sem.auto_gun_alignment()
+    qtbot.waitUntil(lambda: not sem.abc_running, timeout=30000)
+    assert seen == [("aga", True)]
+    assert not mgr.blanker_released and mgr.beam_state.blank
+    # ABC from a live scan: released for it, the live scan takes the beam back
+    eng.run()
+    qtbot.waitUntil(lambda: eng.state.value == "live", timeout=10000)
+    sem.auto_contrast_brightness()
+    qtbot.waitUntil(lambda: not sem.abc_running, timeout=30000)
+    assert seen[-1] == ("abc", True)
+    qtbot.waitUntil(lambda: eng.state.value == "live", timeout=10000)
+    assert not mgr.blanker_released
+    eng.stop()
+    qtbot.waitUntil(lambda: eng.state.value in ("idle", "frozen"), timeout=10000)
+    # released by the user before: left released afterwards
+    mgr.release_blanker()
+    sem.auto_gun_alignment()
+    qtbot.waitUntil(lambda: not sem.abc_running, timeout=30000)
+    assert seen[-1] == ("aga", True) and mgr.blanker_released
+    eng.handle.set_blank(True)  # easyEBL takes the beam again
+    assert not mgr.blanker_released
+    # the release fails: the routine is not sent
+    n = len(seen)
+
+    def refuse():
+        raise RuntimeError("busy elsewhere")
+
+    mgr.release_blanker = refuse
+    sem.auto_contrast_brightness()
+    qtbot.waitUntil(lambda: not sem.abc_running, timeout=30000)
+    assert len(seen) == n
+    assert "Auto C/B failed: the beam blanker could not be released – busy elsewhere" in ui.main.log.toPlainText()
+
+
+def test_auto_cb_from_a_live_scan_waits_for_the_scan_to_hand_over(ui, qtbot):
+    """On the real DAQ the stopped scan gives the external-scan switch back a moment after the
+    stream ends: the blanker release waits for it instead of failing."""
+    import time as _time
+
+    sem = ui.main.sem
+    eng, mic = sem.engine, sem.mic
+    mgr = eng.handle.manager
+    if not mgr.has_external_control:
+        pytest.skip("no external-scan lines configured")
+    real_release = eng.handle.release
+
+    def slow_release(*res):
+        if "external_control" in res:
+            _time.sleep(1.0)  # the scan thread hands the switch back late
+        return real_release(*res)
+
+    eng.handle.release = slow_release
+    seen = []
+    real_abc = mic.auto_brightness_contrast
+    mic.auto_brightness_contrast = lambda: (seen.append(mgr.blanker_released), real_abc())[1]
+    eng.run()
+    qtbot.waitUntil(lambda: eng.state.value == "live", timeout=10000)
+    sem.auto_contrast_brightness()
+    qtbot.waitUntil(lambda: not sem.abc_running, timeout=30000)
+    assert seen == [True], ui.main.log.toPlainText()[-500:]
+    assert "Auto C/B: done" in ui.main.log.toPlainText()
+    qtbot.waitUntil(lambda: eng.state.value == "live", timeout=10000)  # our scan again
+    eng.stop()
+
+
+def test_a_running_schedule_locks_the_column(ui, qtbot):
+    """While a schedule runs: HV, field size, magnification, focus, stigmation, beam current, presets,
+    AGA and our auto focus / stigma locked (Microscope panel and SEM tab); brightness / contrast free.
+    While the run asks for a focus by hand: focus and stigmation free."""
+    import threading
+
+    mw = ui.main
+    lw, mic, sem = mw.litho, mw.mic, mw.sem
+    col = sem.column
+    qtbot.waitUntil(lambda: sem.autotune is not None and sem.autotune.available, timeout=10000)
+    sem._sync_tools(sem.engine.state)
+    locked = mic.column_controls() + col.mag_buttons + [col.b_align, col.b_af, col.b_as, col.b_fs]
+    focus = mic.focus_controls() + col.focus_buttons
+    free = [mic.cont, mic.bri] if hasattr(mic, "bri") else [mic.cont]
+    assert all(w.isEnabled() for w in locked + focus + free) and sem.a_af.isEnabled() and sem.a_aga.isEnabled()
+    lw._set_running_ui(True)
+    try:
+        assert lw.run_lock == "run" and mic.run_lock == "run" and sem.run_lock == "run"
+        assert not any(w.isEnabled() for w in locked + focus)
+        assert all(w.isEnabled() for w in free) and not mic.l_lock.isHidden()
+        assert not sem.a_af.isEnabled() and not sem.a_as.isEnabled() and not sem.a_aga.isEnabled()
+        sem._sync_tools(sem.engine.state)  # a later refresh keeps them locked
+        assert not sem.a_af.isEnabled() and not sem.a_aga.isEnabled()
+        out = {}
+        threading.Thread(target=lambda: out.setdefault("ok", lw.hw.ask_focus("focus here")), daemon=True).start()
+        qtbot.waitUntil(lambda: lw.hw.focus_prompt is not None, timeout=10000)
+        assert mic.run_lock == "focus" and all(w.isEnabled() for w in focus)
+        assert not any(w.isEnabled() for w in locked) and "focus and stigmate by hand" in mic.l_lock.text()
+        lw.hw.focus_prompt.b_continue.click()
+        qtbot.waitUntil(lambda: "ok" in out, timeout=10000)
+        assert mic.run_lock == "run" and not any(w.isEnabled() for w in focus)
+    finally:
+        lw._set_running_ui(False)
+    assert mic.run_lock == "" and all(w.isEnabled() for w in locked + focus) and mic.l_lock.isHidden()
+    assert sem.a_af.isEnabled() and sem.a_aga.isEnabled()

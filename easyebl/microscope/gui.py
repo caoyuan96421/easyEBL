@@ -139,6 +139,31 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             w.setContentsMargins(6, 0, 10, 0)
 
     # ================================================================ SEM panel
+    def column_controls(self) -> list:
+        """What a running schedule locks: HV, field size, magnification, beam current, presets, AGA."""
+        return [self.hv_set, self.b_hv, self.field_size, self.mag_combo, self.b_mag_dn, self.b_mag_up,
+                self.beam_c, self.beam_f, self.b_presets, self.b_aga]
+
+    def focus_controls(self) -> list:
+        """What a running schedule locks except while it asks for a focus by hand: WD, focus, stigmator."""
+        return [self.wd, self.focus_c, self.focus_f, self.stig_x, self.stig_y]
+
+    def set_run_lock(self, mode: str) -> None:
+        """*mode* "" (free), "run" (a lithography schedule runs: the column locked – brightness /
+        contrast stay free) or "focus" (the run asks for a focus by hand: focus and stigmation free)."""
+        self.run_lock = mode = mode or ""
+        for w in self.column_controls():
+            w.setEnabled(not mode)
+        for w in self.focus_controls():
+            w.setEnabled(mode != "run")
+        if mode == "focus":
+            self.l_lock.setText("Schedule running – focus and stigmate by hand now; the rest of the column is "
+                                "locked (brightness / contrast free)")
+        elif mode:
+            self.l_lock.setText("Schedule running – the column is locked (brightness / contrast, ABC and zoom by "
+                                "beam free)")
+        self.l_lock.setVisible(bool(mode))
+
     def _hv_button(self, hv_on) -> None:
         """The HV button offers the other state: OFF (red) while on, ON (green) while off or unknown."""
         if getattr(self, "_hv_shown", "x") == hv_on:
@@ -236,6 +261,14 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             lay.addWidget(g)
             return g, f
 
+        #: shown while a lithography schedule runs (set_run_lock)
+        self.l_lock = QtWidgets.QLabel("")
+        self.l_lock.setWordWrap(True)
+        self.l_lock.setStyleSheet("color:#f84;font-weight:bold")
+        self.l_lock.hide()
+        lay.addWidget(self.l_lock)
+        self.run_lock = ""
+
         # --- high voltage
         g, f = grid("Accelerating voltage")
         self.l_hv = QtWidgets.QLabel("—")
@@ -275,6 +308,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             b.setFixedWidth(28)
         b_dn.clicked.connect(lambda: self._call(sem.step_magnification, -1))
         b_up.clicked.connect(lambda: self._call(sem.step_magnification, +1))
+        self.b_mag_dn, self.b_mag_up = b_dn, b_up
         f.addWidget(QtWidgets.QLabel("Mag."), 1, 0)
         f.addWidget(self.l_mag, 1, 1)
         f.addWidget(b_dn, 1, 2)
@@ -318,6 +352,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         b = QtWidgets.QPushButton("Presets…")
         b.setToolTip("save and recall named settings: beam coarse / fine, stigmator, contrast / brightness")
         b.clicked.connect(self.open_presets)
+        self.b_presets = b
         self.b_aga = QtWidgets.QPushButton("Auto gun alignment")
         self.b_aga.setToolTip("AGA ON: the SEM's automatic gun alignment (holds the port until it ends)")
         #: what the button runs instead (the main window: the SEM tab's, which hands the scan to the SEM)
@@ -554,7 +589,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     def _positions_box(self):
         """The Lithography window's Stage Positions (the same list, shared settings): X, Y and ΔZ
-        (against the calibration sample, whose Z_cal and WD1 Record WD takes); Go to XYZ sets Z_cal +
+        (against the calibration sample, whose Z_cal and WD1 Record calibration WD & Z takes); Go to XYZ sets Z_cal +
         ΔZ and the focus to WD1."""
         from ..litho.module.tabs import StagePositionsTab
         from ..litho.settings import LithoSettings

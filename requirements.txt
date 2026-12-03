@@ -2,7 +2,8 @@
 #   pip install -r requirements.txt
 #   pip install -e .            # the easyebl package + console entry points (easyebl-sem, ...)
 #
-# Hardware drivers outside pip: NI-DAQmx runtime (NI USB-6363), and on Windows a WinUSB/libusb
+# Hardware drivers outside pip: NI-DAQmx runtime (NI USB-6363), NI-488.2 + NI-VISA (Keithley 428
+# picoammeter on the NI GPIB-USB adapter), and on Windows a WinUSB/libusb
 # driver for the Amptek DP5 (e.g. via Zadig) unless the Amptek driver already provides one.
 
 # core
@@ -18,6 +19,9 @@ gdstk>=0.9
 
 # NI-DAQmx scan hardware
 nidaqmx>=0.9
+
+# Keithley 428 picoammeter (GPIB via VISA)
+pyvisa>=1.13
 
 # Hitachi S-3000 SEM + stage remote control (RS-232)
 pyserial>=3.5

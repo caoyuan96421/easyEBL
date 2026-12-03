@@ -1,0 +1,269 @@
+"""Beam current: the Keithley 486 driver (fake VISA), the global monitor, the Faraday cup centre and
+the lithography's Measure beam current step / dose → dwell."""
+import numpy as np
+import pytest
+
+import re
+
+from easyebl.hal.picoammeter import (CMD_SETUP, CMD_STATUS, CMD_ZERO_CHECK_OFF, CMD_ZERO_CHECK_ON, CMD_ZERO_CORRECT,
+                                     UNZERO_SETTLE_S, ZERO_CHECK_SETTLE_S, ZERO_CORRECT_S,
+                                     BeamCurrentMonitor, Keithley486, PicoammeterError, SimulatedPicoammeter,
+                                     create_picoammeter, format_current, parse_reading)
+from easyebl.litho import dose as dosemod
+from easyebl.litho.faraday import FaradayCupError, find_cup_centre
+from easyebl.litho.fieldcal import Condition
+from easyebl.litho.beamcal import BeamCalibration
+from easyebl.litho.runner import ScheduleRunner, SimulatedHardware, params_for_dose
+from easyebl.litho.schedule import (BeamCurrentStep, Chip, ColumnSetting, Exposure, PatternLibrary, Schedule,
+                                    ScheduleError, beam_current_for, column_current_measured, plan)
+from easyebl.litho.settings import FieldSize, StagePosition
+
+
+# ====================================================================== Keithley 486
+class FakeInstrument:
+    def __init__(self, readings=("NDCI-1.2345E-10",)):
+        self.written, self.readings, self.closed = [], list(readings), False
+        self.state = {"C": "1", "Z": "1", "T": "1"}  # e.g. REL left on, one-shot on talk
+        self.timeout = self.read_termination = self.write_termination = None
+
+    def write(self, cmd):
+        self.written.append(cmd)
+        if cmd in ("C0X", "C1X", "C2X"):
+            self.state["C"] = "0" if cmd == "C0X" else "1"  # C2: zero correct, zero check stays on
+        for k, v in re.findall(r"([ZT])(\d)", cmd):
+            self.state[k] = v
+
+    def read(self):
+        if self.written and self.written[-1] == CMD_STATUS:  # the status word, once (as the 486 answers)
+            self.written.append("<status read>")
+            s = self.state
+            return f"486A0B0C{s['C']}G0H04J0K0M000N000P3R11S1T{s['T']}Y0Z{s['Z']}c0\r"
+        return self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
+
+    def close(self):
+        self.closed = True
+
+
+class FakeRM:
+    def __init__(self, inst=None, fail=None):
+        self.inst, self.fail, self.opened = inst or FakeInstrument(), fail, []
+
+    def open_resource(self, name):
+        self.opened.append(name)
+        if self.fail:
+            raise OSError(self.fail)
+        return self.inst
+
+
+def test_reading_format():
+    assert parse_reading("NDCI+1.2345E-09\r\n") == pytest.approx(1.2345e-9)
+    assert parse_reading("NDCI-2.5E-12") == pytest.approx(-2.5e-12)
+    assert parse_reading("+3.0E-11") == pytest.approx(3e-11)  # without a prefix (G1)
+    with pytest.raises(PicoammeterError, match="overflow"):
+        parse_reading("ODCI+0.0000E+00")
+    with pytest.raises(PicoammeterError, match="unreadable"):
+        parse_reading("garbage")
+    with pytest.raises(PicoammeterError, match="unreadable"):
+        parse_reading("486A0B0C0G0H04J0K0M000N000P3R11S1T1Y0Z1c0\r")  # a status word, not 486 A
+    assert format_current(123.4e-12) == "123.4 pA" and format_current(-1.5e-9) == "1.5 nA"
+    assert format_current(None) == "—" and format_current(2e-15) == "2 fA"
+
+
+def test_486_zero_corrects_and_measures_on_connect():
+    rm, slept = FakeRM(), []
+    k = Keithley486("GPIB0::22::INSTR", resource_manager=rm, sleep=slept.append).open()
+    # the parameters, zero check on, zero correct, zero check off, the status checked; nothing read
+    # while zero check is on
+    assert rm.opened == ["GPIB0::22::INSTR"]
+    assert rm.inst.written == [CMD_SETUP, "C1X", "C2X", "C0X", "U0X", "<status read>"]
+    assert CMD_ZERO_CHECK_ON == "C1X" and CMD_ZERO_CORRECT == "C2X" and CMD_ZERO_CHECK_OFF == "C0X"
+    assert slept == [ZERO_CHECK_SETTLE_S, ZERO_CORRECT_S, UNZERO_SETTLE_S]
+    # REL off (raw current), autorange, continuous conversions (a read never triggers: no overrun)
+    assert "Z0" in CMD_SETUP and "R0" in CMD_SETUP and "T4" in CMD_SETUP and "T1" not in CMD_SETUP
+    assert k.read_current_a() == pytest.approx(-1.2345e-10)
+    k.close()
+    assert rm.inst.closed
+    with pytest.raises(PicoammeterError, match="not connected"):
+        k.read_current_a()
+    with pytest.raises(PicoammeterError, match="GPIB0::5"):
+        Keithley486("GPIB0::5::INSTR", resource_manager=FakeRM(fail="no listener")).open()
+    assert isinstance(create_picoammeter("keithley486", "GPIB0::3::INSTR"), Keithley486)
+    assert create_picoammeter("none") is None and isinstance(create_picoammeter("sim"), SimulatedPicoammeter)
+
+
+def test_486_zero_correction_not_taken_is_an_error():
+    """A status word still in zero check, with REL on or one-shot on talk is refused on connect."""
+    class Ignoring(FakeInstrument):
+        def read(self):
+            if self.written and self.written[-1] == CMD_STATUS:
+                return "486A0B0C1G0H04J0K0M000N000P3R11S1T1Y0Z0c0\r"
+            return super().read()
+
+    rm = FakeRM(Ignoring())
+    with pytest.raises(PicoammeterError, match="not measuring after the zero correction"):
+        Keithley486(resource_manager=rm, sleep=lambda s: None).open()
+    assert rm.inst.closed
+
+
+def test_the_monitor_keeps_the_absolute_current():
+    m = BeamCurrentMonitor(SimulatedPicoammeter(lambda: 150e-12, noise_a=0.0), interval_s=0.01)
+    assert m.current_a is None
+    m.start()
+    try:
+        assert m.connected and m.meter.zero_corrections == 1  # zero corrected when connected
+        seen = []
+        m.add_listener(seen.append)
+        r = m.read()
+        assert r.current_a == pytest.approx(150e-12) and seen and m.current_a == pytest.approx(150e-12)
+        assert m.average(3, interval_s=0.0) == pytest.approx(150e-12)
+    finally:
+        m.close()
+    assert not m.connected and m.read().current_a is None
+    # an instrument that is not there: no reading, the error kept (retried by the thread)
+    bad = BeamCurrentMonitor(Keithley486(resource_manager=FakeRM(fail="timeout")))
+    bad._connect()
+    assert not bad.connected and "timeout" in bad.error
+    with pytest.raises(PicoammeterError, match="no beam current reading"):
+        bad.average(1)
+    # an overflow is no reading, the instrument stays connected
+    ov = BeamCurrentMonitor(Keithley486(resource_manager=FakeRM(FakeInstrument(["ODCI+0E+00"])), sleep=lambda s: 0))
+    ov._connect()
+    r = ov.read()
+    assert ov.connected and r.current_a is None and "overflow" in r.error
+
+
+# ====================================================================== the cup's centre
+def _cup_image(n=200, pix=0.25, centre=(3.0, -2.0), r=8.0, seed=0):
+    rng = np.random.default_rng(seed)
+    u = (np.arange(n) + 0.5) * pix - n * pix / 2
+    x, y = np.meshgrid(u, -u)  # rows run down
+    img = 1.0 + 0.1 * rng.standard_normal((n, n))
+    img[np.hypot(x - centre[0], y - centre[1]) <= r] = 0.1
+    return img, pix
+
+
+def test_the_cup_centre():
+    img, pix = _cup_image()
+    assert find_cup_centre(img, pix) == pytest.approx((3.0, -2.0), abs=0.1)
+    with pytest.raises(FaradayCupError, match="contrast|uniform"):
+        find_cup_centre(np.ones((100, 100)) + 0.01 * np.random.default_rng(1).standard_normal((100, 100)), 0.5)
+    edge, _ = _cup_image(centre=(23.0, 0.0))  # cut by the image edge
+    with pytest.raises(FaradayCupError, match="edge"):
+        find_cup_centre(edge, pix)
+    tiny, _ = _cup_image(r=0.4)
+    with pytest.raises(FaradayCupError):
+        find_cup_centre(tiny, pix)
+
+
+# ====================================================================== schedule and runner
+@pytest.fixture
+def frac_gds(tmp_path):
+    """One field: a 20 µm square on layer 1 in a top cell."""
+    gdstk = pytest.importorskip("gdstk")
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    f1 = lib.new_cell("F1")
+    f1.add(gdstk.rectangle((-10, -10), (10, 10), layer=1))
+    top = lib.new_cell("TOP")
+    top.add(gdstk.Reference(f1, (0, 0)))
+    path = tmp_path / "one.gds"
+    lib.write_gds(str(path))
+    return str(path)
+
+
+SIZES = [FieldSize("100 µm", 1000, 15.0)]
+ORIGIN = (5000.0, 5000.0)
+CUP = (2000.0, 1000.0)
+POS = {"Calibration sample": StagePosition("Calibration sample", 1000.0, 1000.0, role="calibration", z_um=15000.0,
+                                           wd_mm=15.0),
+       "Faraday cup": StagePosition("Faraday cup", *CUP, role="faraday")}
+
+
+def _schedule(gds, current=0.0, skip=False):
+    s = Schedule([ColumnSetting(field_size="100 µm", current_pa=current)], chips=[Chip("A", ORIGIN)])
+    s[1].reuse = True
+    s[2].skip = skip
+    s.add(Exposure(chip="A", path=gds, layers=[(1, 0)], dose_uC_cm2=300.0, step_nm=20.0))
+    return s
+
+
+def test_dose_to_dwell():
+    # dwell = dose · step² / I: 300 µC/cm² · (0.02 µm)² / 100 pA = 12 µs
+    assert dosemod.area_dwell_s(300.0, 0.02, 100e-12) == pytest.approx(12e-6)
+    p = params_for_dose(300.0, 0.02, 100e-12)
+    assert p.area_dwell() == pytest.approx(12e-6) and p.dot_dwell() == pytest.approx(12e-6)
+    with pytest.raises(ScheduleError, match="0"):
+        params_for_dose(300.0, 0.02, 0.0)
+
+
+def test_which_current_applies():
+    s = Schedule([ColumnSetting(current_pa=50.0)])
+    s.add(Exposure(chip="A"), ColumnSetting(preset="hi", current_pa=0.0), Exposure(chip="A"),
+          ColumnSetting(current_pa=0.0), BeamCurrentStep(), Exposure(chip="A"))
+    assert beam_current_for(s, 3) == (50.0, True)  # the fixed Measure beam current step replaces the 50 pA
+    assert column_current_measured(s, 0) and not column_current_measured(s, 4)
+    assert beam_current_for(s, 5) == (0.0, False)  # a new beam preset, no current: 0 pA
+    assert column_current_measured(s, 6)  # an added Measure beam current step follows
+    assert beam_current_for(s, 8) == (0.0, True)
+    s[2].skip = True
+    assert beam_current_for(s, 3) == (50.0, False) and not column_current_measured(s, 0)
+    s[7].enabled = False
+    assert beam_current_for(s, 8) == (0.0, False)  # a kept beam with 0 pA keeps what is in force
+    s[4].current_pa = 80.0
+    assert beam_current_for(s, 8) == (80.0, False)
+
+
+def test_plan_errors_without_a_current(frac_gds):
+    lib = PatternLibrary()
+    bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
+    s = _schedule(frac_gds, current=0.0, skip=True)
+    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
+    assert any("beam current 0 pA" in e for e in ps[3].errors)
+    s[0].current_pa = 120.0
+    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
+    assert not ps[3].errors and ps[3].current_pa == 120.0 and not ps[3].measured
+    s[2].skip = False  # measured: no error, also with 0 pA typed
+    s[0].current_pa = 0.0
+    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
+    assert not ps[3].errors and ps[3].measured
+    no_cup = {k: v for k, v in POS.items() if v.role != "faraday"}
+    ps = plan(s, 1e5, library=lib, positions=no_cup, field_sizes=SIZES, beamcals=bc)
+    assert any("Faraday cup" in e for e in ps[2].errors)
+
+
+def test_measure_beam_current_then_expose(frac_gds):
+    bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
+    hw = SimulatedHardware(start=ORIGIN, cup_at=((CUP[0] + 4.0, CUP[1] - 3.0), 6.0), beam_current_a=250e-12)
+    events = []
+    s = _schedule(frac_gds)
+    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
+                       on_event=lambda k, d: events.append((k, d)))
+    assert r.run() == "done", r.states
+    # the stage at the cup's X / Y (Z not moved), one image, the beam parked at the cup's centre
+    moves = [c for c in hw.calls if c[0] == "move"]
+    assert ("move", CUP[0], CUP[1]) in moves
+    i = hw.calls.index(("move", CUP[0], CUP[1]))
+    assert all(len(c) == 3 for c in hw.calls[i:i + 1])
+    (px, py), = hw.parked
+    assert np.hypot(px + 4.0, py + 3.0) < 1.0  # the image's x is mirrored against the stage (S-3000 axes)
+    assert r.current_pa == pytest.approx(250.0) and r.measured_pa == pytest.approx(250.0)
+    assert any(k == "beam_current" and d["current_pa"] == pytest.approx(250.0) for k, d in events)
+    # the dwell of the Exposure from the measured current
+    assert hw.exposures and hw.exposures[0]["params"].area_dwell() == pytest.approx(300.0 * 1e-14 * 0.02 ** 2 / 250e-12)
+    # no cup where the beam is parked: the step fails, nothing is written
+    hw = SimulatedHardware(start=ORIGIN)
+    r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
+                       field_sizes=SIZES)
+    assert r.run() == "failed" and r.states[2] == "failed" and not hw.exposures
+    # skipped: the Column setting's current; 0 pA there: the Exposure fails
+    hw = SimulatedHardware(start=ORIGIN)
+    r = ScheduleRunner(_schedule(frac_gds, current=0.0, skip=True), hw, library=PatternLibrary(), positions=POS,
+                       beamcals=bc, field_sizes=SIZES)
+    assert r.run() == "failed" and r.states[2] == "skipped" and r.states[3] == "failed" and not hw.exposures
+    # a run after the fixed steps uses the current measured last
+    hw = SimulatedHardware(start=ORIGIN, start_z=15000.0)
+    r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
+                       field_sizes=SIZES)
+    assert r.run(3) == "failed"  # nothing measured yet
+    r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
+                       field_sizes=SIZES, measured_pa=90.0)
+    assert r.run(3) == "done" and r.current_pa == 90.0

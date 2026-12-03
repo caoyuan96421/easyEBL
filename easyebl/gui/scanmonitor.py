@@ -29,25 +29,18 @@ def frame_to_qimage(frame: np.ndarray) -> QtGui.QImage:
 
 
 class ScopeScreen(QtWidgets.QWidget):
-    """Square screen: the latest frame (nearest-neighbour, pixelated) under a 10×10 graticule."""
+    """Fixed-size square screen: the latest frame (nearest-neighbour, pixelated) under a 10×10 graticule."""
+
+    #: screen size in pixels inside the 1-px frame: the default 256² resolution maps 1:1
+    SCREEN_PX = 256
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.image: QtGui.QImage | None = None
         #: the beam now: (x, y field volts, blanked); drawn as a solid (beam on) or hollow (blanked) dot
         self.spot: tuple[float, float, bool] | None = None
-        self.setMinimumSize(200, 200)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+        self.setFixedSize(self.SCREEN_PX + 2, self.SCREEN_PX + 2)
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, True)
-
-    def sizeHint(self):  # noqa: N802
-        return QtCore.QSize(320, 320)
-
-    def hasHeightForWidth(self):  # noqa: N802
-        return True
-
-    def heightForWidth(self, w):  # noqa: N802
-        return w
 
     def screen_rect(self) -> QtCore.QRect:
         s = min(self.width(), self.height()) - 2
@@ -119,8 +112,8 @@ class ScopeScreen(QtWidgets.QWidget):
 
 
 class ScanMonitorWidget(QtWidgets.QWidget):
-    """Screen + resolution / retention controls.  ``on_settings(resolution, retention_s, fade)``
-    is called when the user changes a setting (to save it)."""
+    """Screen + resolution / retention controls, at a fixed size.  ``on_settings(resolution,
+    retention_s, fade)`` is called when the user changes a setting (to save it)."""
 
     _frame = QtCore.Signal(QtGui.QImage, object)
 
@@ -179,7 +172,9 @@ class ScanMonitorWidget(QtWidgets.QWidget):
         self.controls.setFixedWidth(110)
         col.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.controls)
-        lay.addWidget(self.screen, 1)
+        lay.addWidget(self.screen)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+        self.setFixedSize(lay.sizeHint())  # the stats lines never grow it: the screen sets the height
         self.res.currentIndexChanged.connect(self._changed)
         self.retention.valueChanged.connect(self._changed)
         self.fade.toggled.connect(self._changed)

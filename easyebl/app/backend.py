@@ -48,7 +48,8 @@ def couple_sim_stage(sim_backend, stage, stage_to_beam=SIM_STAGE_TO_BEAM, period
 
 
 #: component key -> display name
-COMPONENTS = {"daq": "Scan DAQ", "eds": "EDS pulse processor", "microscope": "Microscope"}
+COMPONENTS = {"daq": "Scan DAQ", "eds": "EDS pulse processor", "microscope": "Microscope",
+              "picoammeter": "Picoammeter"}
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,8 @@ class SystemBackend:
         self.manager = self.engine = None
         self.mca = self.eds = self.eds_settings = None
         self.microscope = None  # MicroscopeBundle (a stub bundle when not configured)
+        #: the global beam current (:class:`~easyebl.hal.picoammeter.BeamCurrentMonitor`), None: not used
+        self.beam_current = None
         self.errors: dict[str, str] = {}
         self.started = False
         self._lock = threading.RLock()
@@ -87,6 +90,7 @@ class SystemBackend:
             self._open_daq()
             self._open_eds()
             self._open_microscope()
+            self._open_picoammeter()
             return self
 
     def _fail(self, key: str, e: BaseException) -> None:
@@ -177,15 +181,48 @@ class SystemBackend:
             # auto focus / stigmation: shared by the SEM window, lithography and scripts
             self.microscope.autotune = AutoTuner(self.engine, self.microscope.sem)
 
-    def close(self) -> None:
-        """Stop and disconnect everything (the end of the easyEBL session)."""
+    def _open_picoammeter(self) -> None:
+        """The beam current monitor; it connects (with the 486's zero correction) in its thread
+        when the instrument is not there yet."""
+        from ..hal.picoammeter import BeamCurrentMonitor, create_picoammeter
+
+        p = self.config.picoammeter
+        try:
+            meter = create_picoammeter(p.kind, p.resource, source=self._sim_beam_current)
+        except Exception as e:  # noqa: BLE001
+            self._fail("picoammeter", e)
+            return
+        if meter is not None:
+            self.beam_current = BeamCurrentMonitor(meter).start()
+
+    def _sim_beam_current(self) -> float:
+        """The simulator's beam current while the beam is not blanked (A)."""
+        mgr = self.manager
+        if mgr is None or not self.config.daq.simulated:
+            return 0.0
+        try:
+            if mgr.beam_state.blank:
+                return 0.0
+            return float(mgr.backend.params.beam_current_a)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def close(self, release_blanker: bool = False) -> None:
+        """Stop and disconnect everything (the end of the easyEBL session).  *release_blanker*
+        (shutting down): the beam is left on for the SEM – blanker released – instead of blanked."""
         with self._lock:
+            if self.beam_current is not None:
+                self.beam_current.close()
+                self.beam_current = None
             if self.microscope is not None:
                 self.microscope.close()
             for obj in (self.eds, self.engine, self.mca, self.manager):
                 if obj is not None:
                     try:
-                        obj.close()
+                        if obj is self.manager and release_blanker:
+                            obj.close(release_blanker=True)
+                        else:
+                            obj.close()
                     except Exception:  # noqa: BLE001 - closing as much as possible
                         pass
             self.manager = self.engine = self.mca = self.eds = None
@@ -206,7 +243,21 @@ class SystemBackend:
         return out
 
     def status(self) -> dict[str, ComponentStatus]:
-        return {"daq": self._daq_status(), "eds": self._eds_status(), "microscope": self._mic_status()}
+        return {"daq": self._daq_status(), "eds": self._eds_status(), "microscope": self._mic_status(),
+                "picoammeter": self._pico_status()}
+
+    def _pico_status(self) -> ComponentStatus:
+        kind = self.config.picoammeter.kind
+        if kind == "none":
+            return ComponentStatus("off", "not used")
+        m = self.beam_current
+        if m is None:
+            return ComponentStatus("error", self.errors.get("picoammeter", "not started"))
+        if not m.connected:
+            return ComponentStatus("waiting", f"{m.description}: {m.error or 'not connected'} – connects when it appears")
+        if kind == "sim":
+            return ComponentStatus("sim", "simulated beam current")
+        return ComponentStatus("ok", f"{m.description} connected")
 
     def _daq_status(self) -> ComponentStatus:
         c = self.config.daq

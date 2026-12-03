@@ -78,13 +78,13 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == ["Stage Positions", "Chips",
                                                                       "Exposure Schedule"]
     assert win.axes == S3000_AXES and win.view.flipped == (True, False)
-    assert isinstance(win.schedule[0], ColumnSetting) and tab.list.count() == 2 and not tab.b_del.isEnabled()
+    assert isinstance(win.schedule[0], ColumnSetting) and tab.list.count() == 3 and not tab.b_del.isEnabled()
     assert tab.list.item(0).font().bold()
     tab.select(1)
     assert not tab.b_del.isEnabled() and not tab.b_up.isEnabled() and "(fixed step)" in tab.editor.title.text()
 
     assert win.open_schedule(demo["schedule"])
-    assert tab.list.count() == 3 and "(9 fields)" in tab.list.item(2).text() and "field 250 µm" in tab.list.item(0).text()
+    assert tab.list.count() == 4 and "(9 fields)" in tab.list.item(3).text() and "field 250 µm" in tab.list.item(0).text()
     assert win.tab_chips.table.rowCount() == 1 and win.tab_chips.table.item(0, 0).text() == "Demo chip"
     x, y = win.view._patterns.getData()
     assert np.nanmin(x) == pytest.approx(4760.0, abs=0.5) and np.nanmax(x) == pytest.approx(5040.0, abs=0.5)
@@ -93,7 +93,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert np.nanmin(x) == pytest.approx(4751.0, abs=0.5) and np.nanmax(x) == pytest.approx(5049.0, abs=0.5)
 
     # the step editor
-    tab.select(2)
+    tab.select(3)
     assert tab.b_del.isEnabled()
     win.replan()
     ed = tab.editor
@@ -101,13 +101,13 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert "Global Align in FIELD_R1C1" in ed.info.text() and "8 field(s) with a Local marker" in ed.info.text()
     boxes = {b.title().split(" (")[0]: b for b in ed.findChildren(QtWidgets.QGroupBox)}
     boxes["Local markers"].setChecked(False)
-    assert not win.schedule[2].local_align and win.modified
+    assert not win.schedule[3].local_align and win.modified
     qtbot.waitUntil(lambda: isinstance(tab.editor.op, Exposure) and not tab.editor.op.local_align)
-    win.schedule[2].local_align = True
-    tab.editor.set_op(win.schedule[2])
-    win.schedule[2].local_markers = [(c[0] - 45.0, c[1] + 45.0) for c in tab.editor.field_centres(win.schedule[2])]
-    tab.editor.set_op(win.schedule[2])
-    assert len(win.schedule[2].local_markers) == 9 and tab.editor.local_table.rowCount() == 9
+    win.schedule[3].local_align = True
+    tab.editor.set_op(win.schedule[3])
+    win.schedule[3].local_markers = [(c[0] - 45.0, c[1] + 45.0) for c in tab.editor.field_centres(win.schedule[3])]
+    tab.editor.set_op(win.schedule[3])
+    assert len(win.schedule[3].local_markers) == 9 and tab.editor.local_table.rowCount() == 9
     t = tab.editor.local_table
     fields = [t.item(r, 2).text() for r in range(9)]  # the field each marker is assigned to
     assert t.horizontalHeaderItem(2).text() == "field" and fields[0] == "—"  # FIELD_R1C1: the Global Align field
@@ -115,9 +115,9 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     tol = [sp for sp in tab.editor.findChildren(QtWidgets.QDoubleSpinBox) if "agree" in sp.toolTip()]
     assert len(tol) == 1 and tol[0].value() == 0.5
     tol[0].setValue(0.3)
-    assert win.schedule[2].align_tolerance_um == 0.3
-    win.view.stepClicked.emit(2)
-    assert tab.selected() == 2
+    assert win.schedule[3].align_tolerance_um == 0.3
+    win.view.stepClicked.emit(3)
+    assert tab.selected() == 3
 
     # save / reopen
     p = str(tmp_path / "edited.ebls.json")
@@ -129,6 +129,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     # Local markers; the stage moves in X, Y only, the focus to the chip's WD2; parked at the calibration sample
     assert win.open_schedule(demo["schedule"])
     win.schedule[1].reuse = True
+    win.schedule[2].skip, win.schedule[0].current_pa = True, 100.0  # no Faraday cup here: the typed current
     _stored_beamcal(win)
     win.set_chip_height("Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC))
     win.hw.stage = win.hw.readback = np.array(ORIGIN)
@@ -136,8 +137,8 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     win.hw.calls.clear()
     assert win.run(confirm=False)
     assert win.wait(30)
-    assert tab.states == ["done"] * 3, win.log_box.toPlainText()
-    assert len(win.hw.exposures) == 9 and "9 of 9 field(s) exposed" in tab.list.item(2).toolTip()
+    assert tab.states == ["done", "done", "skipped", "done"], win.log_box.toPlainText()
+    assert len(win.hw.exposures) == 9 and "9 of 9 field(s) exposed" in tab.list.item(3).toolTip()
     calls = win.hw.calls
     assert calls[:3] == [("prepare",), ("mag", 500), ("wd", WD1)] and ("wd", 11.3) in calls
     assert all(len(c) == 3 for c in calls[:-2] if c[0] == "move") and win.hw.z == ZC  # Z stays
@@ -174,6 +175,7 @@ def test_stage_positions_dz_record_wd_and_replace(win, qtbot):
     assert win.settings.positions()["Spot"].dz == 50.0 and pt.table.item(2, 3).text() == "+50.0"
     # Record WD: WD1 and Z_cal from the column and the stage now; no other ΔZ changes
     win.hw.wd, win.hw.z = 11.05, ZC + 10.0
+    win.hw.stage = win.hw.readback = np.array([2000.0, 2000.0])  # at the calibration sample's XY
     assert pt.record_wd(confirm=False)
     cal = win.settings.calibration
     assert (cal.wd_mm, cal.z_um) == (11.05, ZC + 10.0) and win.settings.positions()["Spot"].dz == 50.0
@@ -206,11 +208,11 @@ def test_editor_types_chips_and_warnings(win, demo):
     gds = Schedule.load(demo["schedule"]).exposures[0].path
     s = Schedule([ColumnSetting(field_size="100 µm"), Exposure(chip="A", path=gds)], chips=[Chip("A", ORIGIN)])
     win.set_schedule(s)
-    assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "exposure"]
+    assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "beam_current", "exposure"]
     ws = win.validate()
-    assert any("outside the field" in w for i, w in ws if i == 2)  # 80 µm fields + crosses at ±49 in 83 µm
+    assert any("outside the field" in w for i, w in ws if i == 3)  # 80 µm fields + crosses at ±49 in 83 µm
     assert any("the Microscope window is at field size 250 µm" in w for i, w in ws if i == 0)
-    assert "⚠" in win.tab_schedule.list.item(2).text()
+    assert "⚠" in win.tab_schedule.list.item(3).text()
     tab = win.tab_schedule
     tab.select(0)
     fs = tab.editor.field_size_combo
@@ -228,11 +230,10 @@ def test_editor_types_chips_and_warnings(win, demo):
     px.setValue(1000)
     assert win.schedule[1].config.pixels == 1000
     boxes = {b.text().split(",")[0]: b for b in tab.editor.findChildren(QtWidgets.QCheckBox)}
-    mf = boxes["confirm the focus by hand first"]
-    assert mf.isChecked() and win.schedule[1].config.focus_magnification == 10000
-    mf.setChecked(False)
-    assert win.schedule[1].config.manual_focus is False
-    mf.setChecked(True)
+    assert "confirm the focus by hand first" not in boxes  # always focused by hand
+    assert win.schedule[1].config.focus_magnification == 10000
+    tab.editor.focus_tries.setValue(4)
+    assert win.schedule[1].config.focus_iterations == 4
     ed = tab.editor
     assert "none stored for field size 250 µm: the step measures" in ed.stored.text()
     boxes["use a stored calibration of the field size (else measure)"].setChecked(True)
@@ -251,17 +252,18 @@ def test_editor_types_chips_and_warnings(win, demo):
         "The field size is the schedule's" in " ".join(lb.text() for lb in tab.editor.findChildren(QtWidgets.QLabel))
     tab.add_menu.actions()[0].trigger()  # Exposure on the selected chip
     tab.add_menu.actions()[2].trigger()  # Beam calibration
-    assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "column", "exposure", "beam_calibration",
-                                              "exposure"]
-    assert win.schedule[3].chip == "A" and win.schedule[3].alignment_only and win.schedule[4].config.pixels == 1000
-    assert [a.text() for a in tab.add_menu.actions()] == ["Exposure", "Column setting", "Beam calibration"]
-    tab.select(2)
+    assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "beam_current", "column", "exposure",
+                                              "beam_calibration", "exposure"]
+    assert win.schedule[4].chip == "A" and win.schedule[4].alignment_only and win.schedule[5].config.pixels == 1000
+    assert [a.text() for a in tab.add_menu.actions()] == ["Exposure", "Column setting", "Beam calibration",
+                                                          "Measure beam current"]
+    tab.select(3)
     tab.delete()
-    assert len(win.schedule) == 5
-    for i in range(2):  # the fixed steps stay
+    assert len(win.schedule) == 6
+    for i in range(3):  # the fixed steps stay
         tab.select(i)
         tab.delete()
-    assert len(win.schedule) == 5
+    assert len(win.schedule) == 6
     # chips: add, rename (the Exposures follow), move, delete only when unused
     ct = win.tab_chips
     name = ct.add_chip(origin=(100.0, 100.0))
@@ -282,7 +284,7 @@ def test_menu_bar(win):
     menus = [a.text().replace("&", "") for a in win.menuBar().actions()]
     assert menus == ["Schedule", "Step", "Calibration", "View", "Stage"]
     cal = [a.text() for a in win.menuBar().actions()[2].menu().actions() if a.text()]
-    assert cal == ["Run the fixed steps only (column setting, beam calibration)", "Field calibration…",
+    assert cal == ["Run the fixed steps only (column setting, beam calibration, beam current)", "Field calibration…",
                    "Field sizes…", "Forget the beam calibration of this field size",
                    "Forget the field calibration of this field size"]
     step = [a.text() for a in win.menuBar().actions()[1].menu().actions() if a.text()]
@@ -323,6 +325,7 @@ def _beam_schedule(win):
     """The fixed steps at field size "100 µm" (×1200: 83 µm on the simulator), 800 px."""
     s = Schedule([ColumnSetting(field_size="100 µm")])
     s[1].config = BeamCalConfig(pixels=800)
+    s[2].skip = True  # no Faraday cup on the simulator here
     win.settings.field_size = "100 µm"
     assert win.settings.calibration.wd_mm is None  # WD1 is per field size: none for this one yet
     win.settings.record_wd(WD1, ZC)
@@ -345,22 +348,22 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     bc = win.beamcal()
     assert bc is not None and bc.sx == pytest.approx(1.002, abs=3e-5) and bc.sy == pytest.approx(0.999, abs=3e-5)
     assert bc.condition.field_size == "100 µm" and len(LithoSettings.load(win.settings.path).beamcals) == 1  # saved
-    assert win.tab_schedule.states == ["done"] * 2, win.log_box.toPlainText()
+    assert win.tab_schedule.states == ["done", "done", "skipped"], win.log_box.toPlainText()
     win._update_status()
     assert win.l_beam.text().startswith("Beam calibration: sx") and win.l_wd.text() == "WD 11.000 mm (WD1 11)"
     # now the schedule may run from a step after the fixed ones
     win.schedule.add(Exposure(chip="A", global_align=True, global_markers=[(0.0, 0.0), (10.0, 0.0)]))
     win.schedule.add_chip("A", ORIGIN)
-    assert win.run_problems(2) == []
-    win.hw.z = ZC + 5.0  # Z moved: no run from step 3
-    assert "not at the calibration sample's Z" in win.run_from_problem(2) and not win.run(2, confirm=False)
+    assert win.run_problems(3) == []
+    win.hw.z = ZC + 5.0  # Z moved: no run from step 4
+    assert "not at the calibration sample's Z" in win.run_from_problem(3) and not win.run(3, confirm=False)
     win.hw.z = ZC
     win.hw.mag = 1000.0
-    assert "not at the field size's ×1200" in win.run_from_problem(2)
+    assert "not at the field size's ×1200" in win.run_from_problem(3)
     win.hw.mag = 1200.0
     win.forget_beamcal()
-    assert win.beamcal() is None and "no beam calibration" in win.run_from_problem(2)
-    assert not win.run(2, confirm=False) and "cannot run from step 3" in win.log_box.toPlainText()
+    assert win.beamcal() is None and "no beam calibration" in win.run_from_problem(3)
+    assert not win.run(3, confirm=False) and "cannot run from step 4" in win.log_box.toPlainText()
     # Discard, and Abort while it waits
     assert win.run_calibration_steps()
     _waits(qtbot, lambda: win.beamcal_window).b_discard.click()
@@ -380,7 +383,7 @@ def test_the_focus_confirmed_by_hand_is_saved_as_wd1(win, qtbot):
     assert win.wait(30)
     assert win.settings.calibration.wd_mm == 11.08 and LithoSettings.load(win.settings.path).calibration.wd_mm == 11.08
     assert "WD1 11.08 mm" in win.tab_positions.l_cal.text() or "WD1 11.0800 mm" in win.tab_positions.l_cal.text()
-    assert s[1].config.manual_focus
+    assert s[1].config.focus_magnification == 10000
 
 
 def test_a_run_needs_the_microscope_at_the_schedules_field_size(win, demo):
@@ -490,7 +493,7 @@ def test_chip_heights_from_the_chips_tab(win, qtbot, demo):
     assert h.mode == "constant" and h.wd_mm == 11.3 and h.z_um == ZC
     win.set_chip_height("Demo chip", h)
     assert ct.table.item(0, 4).text() == "WD2 11.300 mm at Z 11000 µm" and win.modified
-    p = win._plan()[2]
+    p = win._plan()[3]
     assert {f.wd for f in p.fields} == {11.3}
     # not at Z_cal: refused
     win.hw.z = ZC + 10.0
@@ -510,7 +513,7 @@ def test_chip_heights_from_the_chips_tab(win, qtbot, demo):
     assert h.wd_at((0.0, 0.0)) == pytest.approx(11.3) and h.wd_at((100.0, 0.0)) == pytest.approx(11.31)
     win.set_chip_height("Demo chip", h)
     assert ct.table.item(0, 4).text().startswith("map 3 pts")
-    wds = [f.wd for f in win._plan()[2].fields]
+    wds = [f.wd for f in win._plan()[3].fields]
     assert len(set(wds)) > 1 and min(wds) > 11.0
     # Go to a point: X, Y at Z_cal, the focus to its WD
     d.table.selectRow(1)
@@ -519,12 +522,12 @@ def test_chip_heights_from_the_chips_tab(win, qtbot, demo):
     assert win.hw.calls[-2] == ("move", pytest.approx(4900.0), pytest.approx(5000.0), ZC)
     # two points are not a map: the plan warns and the exposure is refused
     win.set_chip_height("Demo chip", ChipHeight("map", points=h.points[:2], z_um=ZC))
-    assert any("at least 3" in w for i, w in win.validate() if i == 2)
+    assert any("at least 3" in w for i, w in win.validate() if i == 3)
     win.save_to(demo["schedule"])
     assert Schedule.load(demo["schedule"]).chips[0].height.points == [tuple(q) for q in h.points[:2]]
     # more than 1 mm from WD1 (11 mm): warned, also in the dialog
     win.set_chip_height("Demo chip", ChipHeight("constant", wd_mm=12.5, z_um=ZC))
-    assert any("WD2 12.500 mm more than 1 mm from WD1 11 mm" in w for i, w in win.validate() if i == 2)
+    assert any("WD2 12.500 mm more than 1 mm from WD1 11 mm" in w for i, w in win.validate() if i == 3)
     d = win.height_dialog("Demo chip", exec_=False)
     qtbot.addWidget(d)
     assert "from WD1 11 mm" in d.info.text()
@@ -681,7 +684,7 @@ def test_markers_are_picked_on_polygon_corners_and_centres(win, tmp_path, qtbot)
     assert len(ccs) == 10 and kinds.count("centre") == 2  # 4 corners + the centre of each square (CCS = GDS + 5, 0)
     assert any(np.allclose(c, (-190.0, -195.0)) for c in ccs) and any(np.allclose(c, (5.0, 0.0)) for c in ccs)
     tab = win.tab_schedule
-    tab.select(2)
+    tab.select(3)
     ed = tab.editor
     v = win.view
     g = s.chips[0].nominal(win.axes)
@@ -936,13 +939,14 @@ def test_litho_runs_on_the_simulated_backend(ui, qtbot, demo):
     gds = Schedule.load(demo["schedule"]).exposures[0].path
     x, y, z, wd = _program_setup(w, mag=900)
     s = Schedule([ColumnSetting(preset="test", field_size="t", current_pa=200.0),
-                  Exposure(chip="A", path=gds, layers=[1], dwell_us=0.5, step_nm=500.0)],
-                 chips=[Chip("A", (300.0, 400.0))])
+                  Exposure(chip="A", path=gds, layers=[1], dose_uC_cm2=0.08, step_nm=500.0)],
+                 chips=[Chip("A", (300.0, 400.0))])  # 0.08 µC/cm² · (0.5 µm)² / 200 pA = 1 µs
     s[1].reuse = True
+    s[2].skip = True  # the Column setting's 200 pA
     w.set_schedule(s)
     assert w.run(confirm=False)
     qtbot.waitUntil(lambda: w.runner is None, timeout=180000)
-    assert w.tab_schedule.states == ["done"] * 3, w.log_box.toPlainText()
+    assert w.tab_schedule.states == ["done", "done", "skipped", "done"], w.log_box.toPlainText()
     assert mic.sem.magnification() == 900
     assert w.hw.stage_position() == pytest.approx((x, y), abs=1.0)  # parked at the calibration sample
     assert w.hw.move_dialogs >= 9 and w.hw.move_dialog is None
@@ -1134,3 +1138,74 @@ def test_the_selected_exposure_is_thicker_in_its_own_colour(win, tmp_path):
     win.tab_schedule.select(0)  # another step: the same colours, thin
     win.replan()
     assert not drawn(v._colored_sel) and len(drawn(v._colored)) == n
+
+
+def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot):
+    """The fixed Measure beam current step (skippable, and one can be added); the Column setting's
+    current greys out ("Using measured value") while it is measured; the Exposure's dose in µC/cm²,
+    its dwell from the current; 0 pA with the step skipped: an error on the Exposure."""
+    from easyebl.litho.schedule import BeamCurrentStep
+
+    gds = Schedule.load(demo["schedule"]).exposures[0].path
+    s = Schedule([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=gds, dose_uC_cm2=300.0, step_nm=20.0)],
+                 chips=[Chip("A", ORIGIN)])
+    win.set_schedule(s)
+    assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "beam_current", "exposure"]
+    tab = win.tab_schedule
+    tab.select(0)
+    cs = tab.editor.current_field
+    assert isinstance(cs, QtWidgets.QLineEdit) and cs.text() == "Using measured value" and not cs.isEnabled()
+    tab.select(3)
+    assert "measured beam current" in tab.editor.readout.text()
+    assert not any("beam current 0 pA" in w for i, w in win.validate() if i == 3)
+    # skipped: the Column setting's current, 0 pA → the Exposure cannot run
+    tab.select(2)
+    assert tab.editor.title.text() == "Measure beam current  (fixed step)"
+    boxes = {b.text(): b for b in tab.editor.findChildren(QtWidgets.QCheckBox)}
+    boxes["skip: use the Column setting's beam current"].setChecked(True)
+    assert win.schedule[2].skip and "skipped" in tab.list.item(2).text()
+    assert any("beam current 0 pA" in w for i, w in win.validate() if i == 3)
+    tab.select(3)
+    assert "0 pA" in tab.editor.readout.text()
+    tab.select(0)
+    cs = tab.editor.current_field
+    assert isinstance(cs, QtWidgets.QDoubleSpinBox) and cs.isEnabled()
+    cs.setValue(100.0)
+    assert win.schedule[0].current_pa == 100.0
+    tab.select(3)
+    assert "dwell 12 µs/point at 100 pA" in tab.editor.readout.text()  # 300 µC/cm² · (20 nm)² / 100 pA
+    dose = [sp for sp in tab.editor.findChildren(QtWidgets.QDoubleSpinBox) if "µC/cm²" in sp.suffix()][0]
+    dose.setValue(150.0)
+    assert win.schedule[3].dose_uC_cm2 == 150.0 and "dwell 6 µs/point" in tab.editor.readout.text()
+    assert not any("beam current 0 pA" in w for i, w in win.validate() if i == 3)
+    # a Measure beam current step can be added (after the fixed steps), like the fixed one but not skipped
+    assert [a.text() for a in tab.add_menu.actions()] == ["Exposure", "Column setting", "Beam calibration",
+                                                          "Measure beam current"]
+    tab.select(3)
+    tab.add_menu.actions()[3].trigger()
+    assert isinstance(win.schedule[4], BeamCurrentStep) and not win.schedule[4].skip and tab.schedule.can_delete(4)
+    assert win.a_add_current in win.field_actions
+
+
+def test_record_calibration_wd_and_z_at_the_calibration_sample(win, qtbot, monkeypatch):
+    pt = win.tab_positions
+    b = pt.b_record
+    assert b.text() == "Record calibration WD && Z"
+    pt._sync_record()
+    assert not b.isEnabled() and "from the calibration sample" in b.toolTip()  # the stage is at the chip
+    assert not pt.record_wd(confirm=False) and "go there first" in pt.msg.text()
+    win.hw.stage = win.hw.readback = np.array([2000.8, 2000.0])  # within 1 µm
+    qtbot.waitUntil(lambda: b.isEnabled(), timeout=3000)  # follows the stage
+    asked = []
+
+    def question(parent, title, text, *a, **k):
+        asked.append((title, text))
+        return QtWidgets.QMessageBox.Yes
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", question)
+    win.hw.wd, win.hw.z = 11.02, ZC
+    b.click()
+    assert asked and asked[0][1].startswith("Make sure the calibration sample is in focus")
+    assert win.settings.calibration.wd_mm == 11.02
+    win.hw.stage = win.hw.readback = np.array([2002.0, 2000.0])  # 2 µm off
+    qtbot.waitUntil(lambda: not b.isEnabled(), timeout=3000)

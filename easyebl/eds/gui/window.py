@@ -466,7 +466,7 @@ class EDSWindow(QtWidgets.QMainWindow):
         self.l_chamberscope = QtWidgets.QLabel("Chamberscope not turned off?", self.live_plot)
         self.l_chamberscope.setAlignment(QtCore.Qt.AlignCenter)
         self.l_chamberscope.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
-        self.l_chamberscope.setStyleSheet("color:#ffb300;font-weight:bold;font-size:13pt;"
+        self.l_chamberscope.setStyleSheet("color:#ffb300;font-weight:bold;"
                                           "background:rgba(20,20,22,190);border:1px solid #ffb300;"
                                           "border-radius:4px;padding:3px 8px")
         self.l_chamberscope.hide()

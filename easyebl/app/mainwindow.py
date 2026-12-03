@@ -529,16 +529,22 @@ class MainWindow(QtWidgets.QMainWindow):
         lv = QtWidgets.QVBoxLayout(self.left)
         lv.setContentsMargins(2, 2, 2, 2)
         lv.setSpacing(2)
-        self.left_split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
-        self.left_split.setChildrenCollapsible(False)
         self.left_tabs = QtWidgets.QTabWidget()
-        self.monitor_box = QtWidgets.QGroupBox("Beam monitor")
+        self.monitor_box = QtWidgets.QGroupBox("Beam monitor")  # fixed size, under the tabs
         QtWidgets.QVBoxLayout(self.monitor_box).setContentsMargins(*_BOX_MARGINS)
-        for w in (self.left_tabs, self.monitor_box):
-            self.left_split.addWidget(w)
-        self.left_split.setStretchFactor(0, 3)
-        self.left_split.setStretchFactor(1, 1)
-        lv.addWidget(self.left_split, 1)
+        self.monitor_box.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+        # the global beam current (picoammeter), live, above the scan monitor
+        self.l_beam_current = QtWidgets.QLabel("Beam current —")
+        self.l_beam_current.setObjectName("beam_current")
+        self.l_beam_current.setStyleSheet("font-weight:bold;color:#7fd7ff")
+        self.l_beam_current.setToolTip("absolute beam current read by the picoammeter (Hardware → Hardware Debug…)")
+        self.monitor_box.layout().addWidget(self.l_beam_current)
+        self._beam_timer = QtCore.QTimer(self)
+        self._beam_timer.setInterval(200)
+        self._beam_timer.timeout.connect(self.update_beam_current)
+        self._beam_timer.start()
+        lv.addWidget(self.left_tabs, 1)
+        lv.addWidget(self.monitor_box, 0, QtCore.Qt.AlignHCenter)
         self.left_dock.setWidget(self.left)
         # right: the active subsystem's settings
         self.right_stack = QtWidgets.QStackedWidget()
@@ -592,6 +598,8 @@ class MainWindow(QtWidgets.QMainWindow):
         m = mb.addMenu("&Hardware")
         m.addAction("Configure…", self.app.configure)
         m.addAction("Reconnect all", self.app.reconnect)
+        m.addSeparator()
+        self.a_hw_debug = m.addAction("Hardware Debug…", self.hardware_debug)
         self.m_hardware = m
         self.m_panels = mb.addMenu("&Panels")
         for d in (self.left_dock, self.right_dock, self.bottom_dock):
@@ -600,6 +608,47 @@ class MainWindow(QtWidgets.QMainWindow):
         self.m_panels.addAction("Reset the layout", self.reset_layout)
         self.m_help = mb.addMenu("&Help")
         self.m_help.addAction("About easyEBL", self.about)
+        # the Release Beam Blanker button, centred in the menu bar (clear of the menus)
+        from .hwdebug import BlankerReleaseButton
+
+        self.b_release = BlankerReleaseButton(mb, notify=self.notify)
+        self.hw_debug = None
+        mb.installEventFilter(self)
+        QtCore.QTimer.singleShot(0, self._place_release)
+
+    def _place_release(self) -> None:
+        mb, b = self.menuBar(), getattr(self, "b_release", None)
+        if b is None:
+            return
+        menus_end = max((mb.actionGeometry(a).right() for a in mb.actions() if a.isVisible()), default=0)
+        h = max(16, mb.height() - 4)
+        w = max(b.minimumWidth(), b.sizeHint().width())
+        x = max((mb.width() - w) // 2, menus_end + 12)
+        b.setGeometry(x, (mb.height() - h) // 2, w, h)
+        b.raise_()
+        b.show()
+
+    def eventFilter(self, obj, ev):  # noqa: N802
+        if obj is self.menuBar() and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show,
+                                                   QtCore.QEvent.ActionChanged, QtCore.QEvent.ActionAdded,
+                                                   QtCore.QEvent.ActionRemoved, QtCore.QEvent.LayoutRequest):
+            QtCore.QTimer.singleShot(0, self._place_release)
+        return super().eventFilter(obj, ev)
+
+    def hardware_debug(self):
+        """Hardware → Hardware Debug…: the live DAQ / DP-5 readout (one, non-modal)."""
+        from .hwdebug import HardwareDebugDialog
+
+        if self.hw_debug is not None:
+            self.hw_debug.raise_()
+            self.hw_debug.activateWindow()
+            return self.hw_debug
+        d = HardwareDebugDialog(self.app.backend, self)
+        d.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        d.finished.connect(lambda _r: setattr(self, "hw_debug", None))
+        self.hw_debug = d
+        d.show()
+        return d
 
     def about_text(self) -> str:
         from .backend import COMPONENTS
@@ -676,15 +725,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self._install_monitor()
         if self.mic is not None and self.sem is not None:  # the column's AGA: the SEM tab's (scan handed back)
             self.mic.aga_handler = self.sem.auto_gun_alignment
+        self._connect_run_lock()
         if self.hosts.get("sem") and self.hosts["sem"].window is not None:
             self.sem_mini = SEMMiniView(self.hosts["sem"].window)
             self.sem_mini.on_pick = self._pick_started
             self.bottom.addTab(self.sem_mini, "SEM view")
         self._order_bottom()
+        self.b_release.attach(getattr(app.backend, "manager", None))
         if self.spectrum_box.layout().count() == 0:
             self._fill(self.spectrum_box, _placeholder("EDS not available"))
         self._activate()
         self._uniform_font()
+
+    def _connect_run_lock(self) -> None:
+        """A running lithography schedule locks the column in the Microscope panel and the SEM tab
+        (only brightness / contrast, ABC and zoom by beam free; focus and stigmation while the run
+        asks for a focus by hand)."""
+        lw = self.litho
+        if lw is None or not hasattr(lw, "runLock"):
+            return
+
+        def lock(mode, self=self):
+            for w in (self.mic, self.sem):
+                if w is not None and hasattr(w, "set_run_lock"):
+                    try:
+                        w.set_run_lock(mode)
+                    except Exception:  # noqa: BLE001 - a display only
+                        pass
+
+        lw.runLock.connect(lock)
 
     def _fill(self, box: QtWidgets.QWidget, widget) -> None:
         widget.setParent(None)
@@ -847,6 +916,23 @@ class MainWindow(QtWidgets.QMainWindow):
             lab.show()
         self.left_tabs.setCurrentIndex(0)
 
+    def update_beam_current(self) -> None:
+        """The beam monitor's beam current readout (the timer's)."""
+        from ..hal.picoammeter import format_current
+
+        m = getattr(self.app.backend, "beam_current", None)
+        if m is None:
+            text, tip = "Beam current —", "no picoammeter configured (Hardware → Hardware…)"
+        elif not m.connected:
+            text, tip = "Beam current —", f"{m.description}: {m.error or 'not connected'}"
+        else:
+            r = m.last
+            text = f"Beam current {format_current(r.current_a)}"
+            tip = r.error or f"{m.description} (absolute value)"
+        if self.l_beam_current.text() != text:
+            self.l_beam_current.setText(text)
+        self.l_beam_current.setToolTip(tip)
+
     def _install_monitor(self) -> None:
         from ..gui.scanmonitor import ScanMonitorWidget
 
@@ -855,10 +941,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.monitor = ScanMonitorWidget(app.scan_tap, mc.resolution, mc.retention_s, mc.fade,
                                          on_settings=app.set_monitor_settings,
                                          orientation=(d.invert_x, d.invert_y, d.swap_xy))
-        # it gives way first when the screen is short (the left bar never runs under the status bar)
-        self.monitor.setMinimumHeight(150)
-        self.monitor.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Expanding)
         self.monitor_box.layout().addWidget(self.monitor)
+        self.monitor_box.setFixedSize(self.monitor_box.sizeHint())  # not resizable (the Column / Stage tabs are)
 
     def _order_bottom(self) -> None:
         order = ["Calibration", "Alignment", "SEM view"]
@@ -884,6 +968,9 @@ class MainWindow(QtWidgets.QMainWindow):
             h = self.hosts.get(key)
             if h is not None and h.window is not None and not h.window.close():
                 return False
+        if self.hw_debug is not None:
+            self.hw_debug.reject()
+        self.b_release.detach()
         self.log.unfollow_all()
         if self.sem_mini is not None:
             self.sem_mini.timer.stop()
@@ -1084,7 +1171,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.resizeDocks([self.bottom_dock], [230], QtCore.Qt.Vertical)
         w = max(900, self.width() - 760)
         self.bottom_split.setSizes([int(w * 0.38), int(w * 0.32), int(w * 0.30)])
-        self.left_split.setSizes([780, 260])
 
     def reset_layout(self) -> None:
         self.default_layout()

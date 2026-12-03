@@ -42,7 +42,8 @@ def test_the_window_shows_the_hardware(ui):
     mw = ui.main
     assert mw.isVisible()
     assert {k: l.property("state") for k, l in mw.status_lights.items()} == {"daq": "sim", "eds": "sim",
-                                                                               "microscope": "sim"}
+                                                                               "microscope": "sim",
+                                                                               "picoammeter": "sim"}
     assert not QtWidgets.QApplication.instance().quitOnLastWindowClosed()  # the program ends with shutdown()
 
 
@@ -78,8 +79,19 @@ def test_reconfigure_reconnects(ui, tmp_path):
 
 def test_shutdown_disconnects_everything(ui):
     link = ui.backend.microscope.link
+    daq = ui.backend.manager.backend
+    cfg = daq.config
     assert ui.shutdown()
     assert ui.closing and not ui.backend.started and link.state == "closed" and not ui.main.isVisible()
+    # the beam is left to the SEM: blanker released (beam on), at the park position, the SEM's scan
+    assert daq.static_xyb == (cfg.park_x_v, cfg.park_y_v, False) and not daq.is_open
+    assert not daq.external_control
+
+
+def test_a_reconnect_keeps_the_beam_blanked(ui):
+    daq = ui.backend.manager.backend
+    assert ui.restart_backend(ask=False)
+    assert daq.static_xyb[2] is True and not daq.is_open  # the old device: blanked, easyEBL takes it again
 
 
 def test_hardware_dialog_roundtrip(qtbot):

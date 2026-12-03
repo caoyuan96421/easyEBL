@@ -183,6 +183,22 @@ class HardwareDialog(QtWidgets.QDialog):
         f.addRow("Stage axes", self.mic_mx)
         f.addRow("", self.mic_my)
         dlay.addWidget(g)
+
+        # --- picoammeter (beam current)
+        pc = config.picoammeter
+        g = QtWidgets.QGroupBox("Picoammeter (beam current, Keithley 486 on GPIB)")
+        f = QtWidgets.QFormLayout(g)
+        self.pico_kind = QtWidgets.QComboBox()
+        self.pico_kind.addItem("Keithley 486 (NI GPIB-USB, VISA)", "keithley486")
+        self.pico_kind.addItem("Simulated beam current", "sim")
+        self.pico_kind.addItem("Not used", "none")
+        self.pico_kind.setCurrentIndex(max(0, self.pico_kind.findData(pc.kind)))
+        self.pico_resource = QtWidgets.QLineEdit(pc.resource)
+        self.pico_resource.setPlaceholderText("GPIB0::22::INSTR")
+        self.pico_resource.setToolTip("VISA resource name (the 486's factory GPIB address is 22)")
+        f.addRow("Device", self.pico_kind)
+        f.addRow("VISA resource", self.pico_resource)
+        dlay.addWidget(g)
         dlay.addStretch(1)
         self._fill_ports(m.port)
 
@@ -208,7 +224,7 @@ class HardwareDialog(QtWidgets.QDialog):
         # --- buttons
         row = QtWidgets.QHBoxLayout()
         b = QtWidgets.QPushButton("All simulators")
-        b.setToolTip("simulated DAQ, DP5 mock device and S-3000 simulator")
+        b.setToolTip("simulated DAQ, DP5 mock device, S-3000 simulator and simulated beam current")
         b.clicked.connect(lambda: self.set_config(self.config().as_simulated()))
         row.addWidget(b)
         row.addStretch(1)
@@ -345,7 +361,9 @@ class HardwareDialog(QtWidgets.QDialog):
         eds = replace(b.eds, mca=self.eds_mca.currentData(), external_control=self.eds_external.isChecked())
         mic = replace(b.microscope, port=self.port(), baudrate=int(self.mic_baud.currentData()),
                       stage_mirror_x=self.mic_mx.isChecked(), stage_mirror_y=self.mic_my.isChecked())
-        out = SystemConfig(daq, eds, mic, b.monitor, self.wiring_value())
+        pico = replace(b.picoammeter, kind=self.pico_kind.currentData(),
+                       resource=self.pico_resource.text().strip() or "GPIB0::22::INSTR")
+        out = SystemConfig(daq, eds, mic, b.monitor, self.wiring_value(), pico)
         out.path = b.path
         return out
 
@@ -358,6 +376,8 @@ class HardwareDialog(QtWidgets.QDialog):
         self._fill_ports(c.microscope.port)
         self.mic_mx.setChecked(c.microscope.stage_mirror_x)
         self.mic_my.setChecked(c.microscope.stage_mirror_y)
+        self.pico_kind.setCurrentIndex(max(0, self.pico_kind.findData(c.picoammeter.kind)))
+        self.pico_resource.setText(c.picoammeter.resource)
 
 
 # ==================================================================== menu window
@@ -420,7 +440,7 @@ class EasyEBLApp(QtCore.QObject):
             return False
         self.closing = True
         self.timer.stop()
-        self.backend.close()
+        self.backend.close(release_blanker=True)  # the SEM can be used as normal afterwards
         self.main.close()
         self.shut_down.emit()
         QtWidgets.QApplication.instance().quit()
@@ -529,6 +549,7 @@ class EasyEBLApp(QtCore.QObject):
 
                 mc = b.config.microscope
                 return BackendHardware(b.engine, b.manager, b.microscope, win.bridge, open_sem=self._sem_for_litho,
+                                       beam_current=lambda: self.backend.beam_current,
                                        parent_widget=win, axes=StageAxes(mc.stage_mirror_x, mc.stage_mirror_y))
 
             return LithoWindow(hardware)

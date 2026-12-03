@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import threading
+import time
 
 from PySide6 import QtCore, QtWidgets
 
@@ -113,9 +114,11 @@ class GuiBridge(QtCore.QObject):
 
 class BackendHardware(LithoHardware):
     def __init__(self, engine, manager, bundle, bridge: GuiBridge, open_sem=None, parent_widget=None,
-                 owner: str = "litho", progress=None, axes=None):
+                 owner: str = "litho", progress=None, axes=None, beam_current=None):
         from ..coords import S3000_AXES
 
+        #: () -> the global :class:`~easyebl.hal.picoammeter.BeamCurrentMonitor` (or None)
+        self.beam_current = beam_current or (lambda: None)
         self.axes = axes or S3000_AXES  # Hardware → Configure… → Microscope
         self.engine = engine
         self.manager = manager
@@ -129,6 +132,7 @@ class BackendHardware(LithoHardware):
         self.move_dialog = None  # the "Stage moving" dialog while a programmed move runs
         self.move_dialogs = 0  # how many were shown
         self.focus_prompt = None  # the "focus and stigmate" prompt while it waits
+        self.on_focus_prompt = lambda on: None  # (GUI thread) True: the prompt shows, False: answered
 
     # ---------------------------------------------------------------- column
     def _autotune(self):
@@ -165,6 +169,32 @@ class BackendHardware(LithoHardware):
         except Exception:  # noqa: BLE001
             wd = None
         return None if wd is None else float(wd)
+
+    def depth_of_focus_mm(self):
+        """The auto focus's acceptable defocus (blur = the larger of the live pixel and the
+        diffraction-limited probe, over 2α) in mm of WD; None without the auto focus."""
+        t = getattr(self.bundle, "autotune", None) if self.bundle is not None else None
+        if t is None:
+            return None
+        try:
+            from ..microscope.s3000.focus_wd import FINE_WEIGHT
+
+            return float(t.focus_tolerance_counts()) * FINE_WEIGHT / float(t.counts_per_mm())
+        except Exception:  # noqa: BLE001
+            return None
+
+    def fine_focus_step_mm(self):
+        """One FOCUS F count in mm of WD at the present focus (the focus table)."""
+        sem = getattr(self.bundle, "sem", None) if self.bundle is not None else None
+        try:
+            from ..microscope.s3000.focus_wd import FINE_WEIGHT, effective_focus, focus_for_wd
+
+            wd = sem.working_distance_mm() if sem is not None else None
+            wd = min(max(float(wd if wd is not None else 15.0), 4.05), 59.95)
+            per_mm = abs(effective_focus(*focus_for_wd(wd - 0.05)) - effective_focus(*focus_for_wd(wd + 0.05))) / 0.1
+            return FINE_WEIGHT / per_mm if per_mm > 0 else None
+        except Exception:  # noqa: BLE001
+            return None
 
     def set_working_distance(self, wd_mm):
         """The focus to *wd_mm* through FOCUS C / F (read back: :meth:`working_distance_mm` follows)."""
@@ -423,9 +453,11 @@ class BackendHardware(LithoHardware):
                     pass
             d = FocusPrompt(text, self.parent)
             self.focus_prompt = d
+            self.on_focus_prompt(True)
 
             def answered(ok):
                 self.focus_prompt = None
+                self.on_focus_prompt(False)
                 try:
                     self.engine.stop()
                 except Exception:  # noqa: BLE001
@@ -443,6 +475,29 @@ class BackendHardware(LithoHardware):
                 d.finish(False)
 
         return bool(self.bridge.call(show, on_cancel=cancel))
+
+    # ---------------------------------------------------------------- beam current
+    def read_beam_current(self, x_um, y_um, settle_s, samples):
+        """The beam parked (not blanked) at (x, y) µm of the field – the Faraday cup – with the SEM on
+        external scan, *settle_s*, the mean of *samples* picoammeter readings; blanked again after."""
+        import numpy as np
+
+        mon = self.beam_current()
+        if mon is None:
+            raise RuntimeError("no picoammeter (Hardware → Hardware…: Picoammeter)")
+        if not mon.connected:
+            raise RuntimeError(f"the picoammeter is not connected: {mon.error or 'not connected'}")
+        self.engine.stop()
+        self.engine.wait_idle(5.0)
+        v = np.asarray(self.engine.calibration.um_to_volts(np.array([[float(x_um), float(y_um)]])), float)[0]
+        with self.handle.exclusive("beam current (Faraday cup)", timeout=30.0, external_control=True):
+            try:
+                self.handle.park(float(v[0]), float(v[1]), blank=False)
+                self.status(f"beam in the Faraday cup: reading the beam current ({int(samples)}×)")
+                time.sleep(max(0.0, float(settle_s)))
+                return mon.average(int(samples))
+            finally:
+                self.handle.park()  # blanked, at the park position
 
     # ---------------------------------------------------------------- exposure
     def expose(self, pattern, params, transform, settings):

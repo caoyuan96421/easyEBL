@@ -135,10 +135,12 @@ class NIDAQBackend(DAQBackend):
             mapped = _classify_daq_error(e)
             raise (mapped or e) from e
 
-    def close(self) -> None:
+    def close(self, release_blanker: bool = False) -> None:
         if self._open:
             try:
                 self.safe_state()
+                if release_blanker:  # the SEM images as normal after easyEBL (the lines keep their level)
+                    self.released_state()
             except Exception as e:  # noqa: BLE001 - a lost device cannot be blanked; closing still ends
                 if not _is_lost(e):
                     raise
@@ -249,6 +251,39 @@ class NIDAQBackend(DAQBackend):
             else:
                 data = t.read(timeout=2.0)
         return np.asarray(data, dtype=float).reshape(len(channels), n)
+
+    def read_ai_physical(self, physical, samples: int, rate: float, ai_range_v: float | None = None) -> np.ndarray:
+        """Finite AI read of physical channels (diagnostics), in the configured input mode."""
+        from nidaqmx.constants import AcquisitionType, TerminalConfiguration
+
+        cfg = self.config
+        lim = cfg.ai_range_v if ai_range_v is None else float(ai_range_v)
+        term = getattr(TerminalConfiguration, cfg.ai_terminal, TerminalConfiguration.DIFF)
+        n = max(2, int(samples))
+        with self._nidaqmx.Task() as t:
+            for ch in physical:
+                t.ai_channels.add_ai_voltage_chan(self._phys(ch), terminal_config=term, min_val=-lim, max_val=lim)
+            t.timing.cfg_samp_clk_timing(float(rate), sample_mode=AcquisitionType.FINITE, samps_per_chan=n)
+            data = t.read(number_of_samples_per_channel=n, timeout=max(2.0, 2.0 * n / float(rate) + 1.0))
+        return np.asarray(data, dtype=float).reshape(len(physical), n)
+
+    def read_ao_readback(self, physical) -> dict | None:
+        """The X-series internal channels ``_aoN_vs_aognd`` measure each AO output."""
+        from nidaqmx.constants import AcquisitionType
+
+        lim = self.config.ao_limit_v
+        try:
+            with self._nidaqmx.Task() as t:
+                for ch in physical:
+                    t.ai_channels.add_ai_voltage_chan(self._phys(f"_{ch}_vs_aognd"), min_val=-lim, max_val=lim)
+                t.timing.cfg_samp_clk_timing(10e3, sample_mode=AcquisitionType.FINITE, samps_per_chan=50)
+                data = np.asarray(t.read(number_of_samples_per_channel=50, timeout=2.0), dtype=float)
+        except Exception as e:  # noqa: BLE001
+            if self.is_device_lost(e):
+                raise
+            return None  # no internal readback channels on this device
+        data = data.reshape(len(physical), -1)
+        return {ch: float(data[i].mean()) for i, ch in enumerate(physical)}
 
     def _write_aux(self, physical: str, volts: float) -> None:
         lim = self.config.ao_limit_v

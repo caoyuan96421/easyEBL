@@ -298,6 +298,7 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle):
     shared.field_size = "250 µm"
     wd = bundle.sem.working_distance_mm()
     x, y, z = (bundle.stage.positions[k] for k in ("X", "Y", "Z"))
+    shared.calibration.x, shared.calibration.y = x, y  # the stage is at the calibration sample
     assert pt.record_wd(confirm=False)  # focused on the calibration sample
     cal = shared.calibration
     assert cal.wd_mm == pytest.approx(wd, abs=1e-4) and cal.z_um == pytest.approx(z) and cal.wd1 == {"250 µm": cal.wd_mm}

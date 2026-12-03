@@ -280,6 +280,25 @@ class TestExternalControl:
         m.get_handle("a").set_external_control(True)
         m._atexit()  # what atexit runs if the program ends without close()
         assert m.backend.external_control is False and not m.backend.is_open
+        # ... and the beam is left to the SEM (blanker released), as at a normal shutdown
+        cfg = m.config
+        assert m.backend.static_xyb == (cfg.park_x_v, cfg.park_y_v, False) and m.blanker_released
+
+    def test_close_blanks_or_releases_the_blanker(self, make_manager):
+        m = self.mk(make_manager)
+        m.get_handle("a").set_external_control(True)
+        m.close()  # e.g. a reconnect: the beam stays blanked
+        cfg = m.config
+        assert m.backend.static_xyb == (cfg.park_x_v, cfg.park_y_v, True) and not m.blanker_released
+        assert m.backend.external_control is False
+        m2 = self.mk(make_manager)
+        m2.get_handle("a").set_external_control(True)
+        events = []
+        m2.add_listener(lambda kind, data: events.append((kind, data)))
+        m2.close(release_blanker=True)  # shutting down: the SEM's scan, the beam on at the park position
+        assert m2.backend.static_xyb == (cfg.park_x_v, cfg.park_y_v, False) and m2.blanker_released
+        assert m2.backend.external_control is False and not m2.backend.is_open
+        assert ("blanker", {"released": True}) in events
 
     def test_no_lines_configured(self, make_manager):
         m = make_manager(config=DAQConfig(external_control_lines={}))

@@ -31,9 +31,10 @@ from ..writer import build_runs, order_elements
 
 
 def _exposure_params(op, schedule):
-    from ..runner import params_for_dwell
+    """Parameters for the preview's exposure points (the point layout only: any beam current)."""
+    from ..runner import params_for_dose
 
-    return params_for_dwell(op.dwell_us * 1e-6, op.step_nm * 1e-3, getattr(schedule, "settings", None))
+    return params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, 100e-12, getattr(schedule, "settings", None))
 
 __all__ = ["StageView", "outline_arrays", "nice_step", "snap_targets", "SNAP_PX", "MAX_DOTS", "FIELD_COLORS"]
 

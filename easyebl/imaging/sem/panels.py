@@ -550,28 +550,35 @@ class ColumnPanel(QtWidgets.QGroupBox):
             b.clicked.connect(lambda _=False: self._call(fn))
             return b
 
+        self.run_lock = ""  # set_run_lock
         lay.addWidget(QtWidgets.QLabel("Magnification"), 0, 0)
         self.l_mag = QtWidgets.QLabel("×—")
         lay.addWidget(self.l_mag, 0, 1)
-        lay.addWidget(btn("−", lambda: self.mic.step_magnification(-1), "Lower magnification"), 0, 2)
-        lay.addWidget(btn("+", lambda: self.mic.step_magnification(+1), "Higher magnification"), 0, 3)
+        self.mag_buttons = [btn("−", lambda: self.mic.step_magnification(-1), "Lower magnification"),
+                            btn("+", lambda: self.mic.step_magnification(+1), "Higher magnification")]
+        lay.addWidget(self.mag_buttons[0], 0, 2)
+        lay.addWidget(self.mag_buttons[1], 0, 3)
 
         lay.addWidget(QtWidgets.QLabel("Focus"), 1, 0)
         self.l_wd = QtWidgets.QLabel("WD —")
         lay.addWidget(self.l_wd, 1, 1)
-        lay.addWidget(btn("−", lambda: self.mic.focus(-1), "Focus (fine) −"), 1, 2)
-        lay.addWidget(btn("+", lambda: self.mic.focus(+1), "Focus (fine) +"), 1, 3)
+        self.focus_buttons = [btn("−", lambda: self.mic.focus(-1), "Focus (fine) −"),
+                              btn("+", lambda: self.mic.focus(+1), "Focus (fine) +"),
+                              btn("−", lambda: self.mic.stigmate(-1, 0)), btn("+", lambda: self.mic.stigmate(+1, 0)),
+                              btn("−", lambda: self.mic.stigmate(0, -1)), btn("+", lambda: self.mic.stigmate(0, +1))]
+        lay.addWidget(self.focus_buttons[0], 1, 2)
+        lay.addWidget(self.focus_buttons[1], 1, 3)
 
         lay.addWidget(QtWidgets.QLabel("Stigma X"), 2, 0)
         self.l_stx = QtWidgets.QLabel("—")
         lay.addWidget(self.l_stx, 2, 1)
-        lay.addWidget(btn("−", lambda: self.mic.stigmate(-1, 0)), 2, 2)
-        lay.addWidget(btn("+", lambda: self.mic.stigmate(+1, 0)), 2, 3)
+        lay.addWidget(self.focus_buttons[2], 2, 2)
+        lay.addWidget(self.focus_buttons[3], 2, 3)
         lay.addWidget(QtWidgets.QLabel("Stigma Y"), 3, 0)
         self.l_sty = QtWidgets.QLabel("—")
         lay.addWidget(self.l_sty, 3, 1)
-        lay.addWidget(btn("−", lambda: self.mic.stigmate(0, -1)), 3, 2)
-        lay.addWidget(btn("+", lambda: self.mic.stigmate(0, +1)), 3, 3)
+        lay.addWidget(self.focus_buttons[4], 3, 2)
+        lay.addWidget(self.focus_buttons[5], 3, 3)
 
         # our own auto focus / stigmation (easyebl.imaging.autotune): test images of this scan field
         row = QtWidgets.QHBoxLayout()
@@ -603,6 +610,7 @@ class ColumnPanel(QtWidgets.QGroupBox):
         for kind in ("Gun", "Aperture", "Stigma X", "Stigma Y"):
             menu.addAction(f"{kind} alignment", lambda k=kind: self._call(lambda: self.mic.alignment(k)))
         b_al.setMenu(menu)
+        self.b_align = b_al
         for b in (self.b_af, self.b_as, self.b_fs, self.b_tune_cancel, b_al):
             row.addWidget(b)
         row.addStretch(1)
@@ -628,10 +636,21 @@ class ColumnPanel(QtWidgets.QGroupBox):
             tuner.add_listener(self.tuneEvent.emit)
         self._tune_buttons(busy=bool(tuner is not None and tuner.busy))
 
+    def set_run_lock(self, mode: str) -> None:
+        """A lithography schedule runs (*mode* "run"): magnification, focus, stigmation, auto focus /
+        stigma and the alignments locked; "focus": focus and stigmation free (the run asks for a
+        focus by hand); "": free."""
+        self.run_lock = mode = mode or ""
+        for b in self.mag_buttons + [self.b_align]:
+            b.setEnabled(not mode)
+        for b in self.focus_buttons:
+            b.setEnabled(mode != "run")
+        self._tune_buttons(busy=bool(self.autotune is not None and self.autotune.busy))
+
     def _tune_buttons(self, busy: bool) -> None:
         ok = self.autotune is not None and self.autotune.available
         for b in (self.b_af, self.b_as, self.b_fs):
-            b.setEnabled(ok and not busy)
+            b.setEnabled(ok and not busy and not self.run_lock)
             if not ok:
                 b.setToolTip("needs the microscope's remote control and the imaging engine")
         self.b_tune_cancel.setVisible(busy)

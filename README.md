@@ -77,7 +77,7 @@ window of the program, which runs in the foreground:
   total magnification and the scale bar.  A marker pick asked by the lithography brings it forward,
   outlined in magenta – click, Confirm or Cancel here or in the SEM tab); the **EDS live spectrum**.
 * **Menus**: *File* (the active tab's file actions, e.g. the EDS's Open / Save; **Shut down easyEBL**,
-  Ctrl+Q) · *Hardware* (Configure…, Reconnect all) · the active tab's own menus (e.g. the
+  Ctrl+Q) · *Hardware* (Configure…, Reconnect all, Hardware Debug…) · the active tab's own menus (e.g. the
   Lithography's Schedule, Step, Calibration, View, Stage) · *Panels* (show / hide the side bars, reset
   the layout) · *Help* (About easyEBL).  A tab's keyboard shortcuts (F5, Ctrl+S, …) work only while it
   is shown.
@@ -96,6 +96,27 @@ window of the program, which runs in the foreground:
   simulator or none, and the baud rate.  *Apply & reconnect* saves it to
   `%APPDATA%\easyEBL\system.json` and reconnects; *All simulators* fills in the simulators.
   **Reconnect all** reopens everything with the same settings.
+* **Hardware → Hardware Debug…** – a live readout (twice a second) of the scan DAQ and the DP5,
+  on the hardware and on the simulators alike:
+  * every AO channel of the USB-6363 (ao0–ao3: X / Y deflection, aux), with the value set and the
+    value measured.  On the board it is measured through the X-series internal `_aoN_vs_aognd` channels;
+    the simulator reports what was written;
+  * every AI channel of the input mode (ai0–ai31 RSE, ai0–7 / ai16–23 DIFF), mean and RMS, the
+    configured ones named (video, …);
+  * the **beam blanker** and the **two SEM control lines** (external-scan wires): state and electrical
+    level.  You can set both: *Blanked* drives the blanker, *External scan* switches both wires
+    together, each with its polarity, and blanks first;
+  * the DP5's status fields, its raw 64-byte status and, on *Read diagnostics*, its raw diagnostic
+    block (0x03 0x05), as hex dumps.
+
+  It goes through the HAL like every module, so claims and leases apply: while a scan runs the
+  inputs read *busy* and the deflection columns show the live beam position.
+* **Release Beam Blanker** (the wide orange button in the middle of the menu bar) unblanks the beam
+  and hands the scan back to the SEM, so you can image from the SEM's own computer while easyEBL is idle.
+  It is grey while the blanker is released.  Anything in easyEBL that uses the beam engages the blanker
+  again and the button lights up for the next release: a live scan or capture, an exposure, an EDS
+  acquisition, a static beam move, a scan-source switch or a reconnect.  It is refused, with a message
+  in the Messages box, while a scan or a lease is running or another module holds the external scan.
 * **Beam monitor** (the left side bar): the X/Y deflection as an oscilloscope in XY mode with
   persistence, over the full ±10 V field, in the same image coordinates as the other windows (the
   scan orientation's invert X/Y and swap X/Y are undone).  A bright dot always marks where the beam
@@ -525,11 +546,19 @@ nominal current) and **Beam calibration**.  *Calibration → Run the fixed steps
 runs just these two.  Later Column settings change the beam preset / current only.
 
 * **Beam calibration**: the stage goes to the calibration sample (its X, Y, Z_cal), the focus to
-  WD1.  With *confirm the focus by hand first* (default on) the column zooms to ×10k (settable),
-  the SEM window scans live, and a prompt waits – it does not block the other windows: focus and
+  WD1.  The focus is always confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
+  SEM window scans live, and a prompt waits – it does not block the other windows: focus and
   stigmate (it should be very close), then *Continue* (or *Abort*); the WD read back is WD1 from
-  then on (saved for the field size); the stage Z must not change.  This is to be replaced by auto
-  focus / stigmation.  Back at the step's magnification one image of the calibration grid (1 µm
+  then on (saved for the field size); the stage Z must not change.
+  **At the chips' WD**: when the schedule's chips (its enabled Exposures) have heights, the beam
+  is calibrated in focus at their WD `T` (the mean of each chip's WD2 / WD2x, averaged over the
+  chips).  The stage cannot reach it at Z_cal, so it is found by hand in turns: the focus set to
+  `T` and Z moved to Z' = Z_cal + (T − WD1') (1 mm of WD = 1000 µm of Z), focused by hand again
+  (WD'), then Z'' = Z' + (T − WD'), … until the focus found is within the tolerance of `T` – a
+  quarter of the depth of focus, at least 4 fine-focus steps.  After *focus tries at the chips' WD*
+  (default 6) without that the step fails.  A WD1 already within the tolerance needs no Z move;
+  no chip height: the calibration stays at WD1 and Z_cal.  After the image the stage goes back to
+  Z_cal and the focus stays at `T`.  Back at the step's magnification one image of the calibration grid (1 µm
   square) is taken over the whole field at ≤ 0.1 µm pixels (5000 × 5000 for 500 µm).  The grid's
   two lattice frequencies are demodulated and their phases fitted for the X / Y scale, shear and
   pincushion `k` (the grid's rotation and shift are fitted and dropped).  A window shows the
@@ -630,7 +659,12 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   with it (none if no default has it).
 * **Run** starts by putting the SEM in RUN mode on Slow scan 1 (left so afterwards), then runs
   every step from the first.  When it finishes, the stage goes back to the calibration sample
-  (Z_cal, the focus at WD1); after a failure or Abort it stays.  **Run from selected** skips the
+  (Z_cal, the focus at WD1); after a failure or Abort it stays.  **While a schedule runs the
+  column is locked** in the Microscope panel and the SEM tab: HV, field size, magnification, WD /
+  focus, stigmator, beam current, presets, AGA, Auto focus / Auto stigma and the alignments; only
+  brightness / contrast, ABC (Auto C/B, Auto levels) and zoom by beam (the scan width, Shift +
+  wheel) stay free.  While the run asks for a focus by hand, focus and stigmation are free.
+  **Run from selected** skips the
   fixed steps and starts at the selected step – only when the column is at the field size's
   magnification, the stage at Z_cal and a beam calibration of the field size is stored;
   otherwise it is refused with the reason.

@@ -15,7 +15,7 @@ from easyebl.litho.fieldcal import (Condition, FieldCalConfig, FieldCalError, Fi
 from easyebl.litho.geometry import Pattern, rectangle
 from easyebl.litho.height import ChipHeight, fit_plane, z_problem
 from easyebl.litho.runner import ScheduleRunner, SimulatedHardware, StageError
-from easyebl.litho.schedule import (FIXED_STEPS, BeamCalibrationStep, Chip, ColumnSetting, Exposure, PatternLibrary,
+from easyebl.litho.schedule import (FIXED_STEPS, BeamCalibrationStep, BeamCurrentStep, Chip, ColumnSetting, Exposure, PatternLibrary,
                                     Schedule, ScheduleError, assign_markers, dose_readout, exposure_fields,
                                     FIELD0_NAME, find_beamcal, plan)
 from easyebl.litho.settings import FieldSize, LithoSettings, StagePosition
@@ -27,16 +27,19 @@ SIZES = [FieldSize("100 µm", 1000, 15.0), FieldSize("50 µm", 2000, 15.0)]
 #: the calibration sample: Z_cal 15000 µm (the simulator's Z), WD1 15 mm (its WD)
 CALS = StagePosition("Calibration sample", 1000.0, 1000.0, role="calibration", z_um=15000.0, wd_mm=15.0)
 POS = {CALS.name: CALS}
-N_FIXED = len(FIXED_STEPS)  # Column setting, Beam calibration: the first steps of every schedule
+N_FIXED = len(FIXED_STEPS)  # Column setting, Beam calibration, Measure beam current: the first steps
 
 
-def _schedule(*ops, fs="100 µm", **kw) -> Schedule:
-    """A schedule at field size *fs* (its first Column setting)."""
+def _schedule(*ops, fs="100 µm", current_pa=100.0, measure=False, **kw) -> Schedule:
+    """A schedule at field size *fs* (its first Column setting) with the beam current *current_pa*
+    in the Column setting and the Measure beam current step skipped (*measure*: not skipped)."""
     ops = list(ops)
     if not ops or not isinstance(ops[0], ColumnSetting):
-        ops.insert(0, ColumnSetting())
+        ops.insert(0, ColumnSetting(current_pa=current_pa))
     ops[0].field_size = fs
-    return Schedule(ops, **kw)
+    s = Schedule(ops, **kw)
+    s[2].skip = not measure
+    return s
 
 
 def _calibrated(bc=None, mag=1000, b=None, fs="100 µm", **extra) -> dict:
@@ -301,16 +304,21 @@ def test_schedule_chips_roundtrip_and_errors(tmp_path, frac_gds):
     t = Schedule.load(p)
     assert t.to_dict() == s.to_dict() and t.exposures[0].path == s.exposures[0].path
     assert t.exposures[0].layers == [(1, 0)] and t.chips == s.chips and t.exposures[0].align_tolerance_um == 0.2
-    assert t.field_size == "100 µm" and t.to_dict()["version"] == 5
+    assert t.field_size == "100 µm" and t.to_dict()["version"] == 6
     d = s.to_dict()
-    d["version"] = 2
-    with pytest.raises(ScheduleError, match="version 2"):
-        Schedule.from_dict(d)
+    for v in (2, 5):  # only the current version is read
+        d["version"] = v
+        with pytest.raises(ScheduleError, match=f"version {v}"):
+            Schedule.from_dict(d)
     with pytest.raises(ScheduleError):
         Schedule.from_dict({"format": "other"})
     with pytest.raises(ScheduleError, match="tolerance"):
         Exposure(align_tolerance_um=0.0)
-    assert "µC/cm²" in dose_readout(1.0, 20.0, 100.0) and "unknown" in dose_readout(1.0, 20.0, None)
+    # dwell = dose · step² / I: 300 µC/cm² at 20 nm and 100 pA → 12 µs
+    assert "dwell 12 µs/point at 100 pA" in dose_readout(300.0, 20.0, 100.0)
+    assert "0 pA" in dose_readout(300.0, 20.0, 0.0) and "measured" in dose_readout(300.0, 20.0, 0.0, measured=True)
+    with pytest.raises(ScheduleError, match="dose"):
+        Exposure(dose_uC_cm2=0.0)
 
 
 def test_field_sizes_and_the_magnification():
@@ -337,20 +345,6 @@ def test_field_sizes_and_the_magnification():
     hw = SimulatedHardware(wd_mm=14.0)
     assert ScheduleRunner(_schedule(fs="50 µm"), hw, positions=POS, field_sizes=SIZES).run(stop=1) == "done"
     assert hw.calls[:3] == [("prepare",), ("mag", 2000), ("wd", 15.0)] and type(hw.calls[1][1]) is int
-    # a version 4 file: the magnification becomes the default field size with it, the WD and the Field
-    # calibration steps go
-    v4 = {"format": "easyebl-schedule", "version": 4, "name": "old", "wd_mm": 12.0,
-          "operations": [{"type": "column", "magnification": 500, "preset": "p"},
-                         {"type": "beam_calibration", "config": {"position": "grid", "pixels": 3000}},
-                         {"type": "field_correction", "config": {"position": "cup"}},
-                         {"type": "exposure", "chip": "A"}],
-          "chips": [{"name": "A", "origin": [1, 2], "height": {"mode": "constant", "value_um": 3000.0}}]}
-    t = Schedule.from_dict(v4)
-    assert [o.TYPE for o in t] == ["column", "beam_calibration", "exposure"]
-    assert t.field_size == "250 µm" and t[0].preset == "p" and t[1].config.pixels == 3000
-    assert t.chips[0].height.mode == "none"  # H = WD − Z is not convertible
-    v4["operations"][0]["magnification"] = 777
-    assert Schedule.from_dict(v4).field_size == ""
 
 
 def test_plan_fields_targets_and_warnings(frac_gds):
@@ -359,28 +353,28 @@ def test_plan_fields_targets_and_warnings(frac_gds):
           Exposure(chip="A", path=frac_gds, offset=(0.0, 0.0), global_align=True,
                    global_markers=[(-30.0, -30.0), (30.0, 30.0)]))
     ps = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)
-    p = ps[2]
+    p = ps[3]
     assert [f.target for f in p.fields] == [(5000.0, 5000.0), (4880.0, 5000.0), (4780.0, 5000.0)]  # X mirrored
     assert all(f.fov_check.ok for f in p.fields) and not p.calibrated
     assert any(w.startswith("no field calibration for field size 100 µm") for w in p.warnings)
     assert all(f.wd is None for f in p.fields) and any("has no height: the focus is kept" in w for w in p.warnings)
     assert any("no calibration sample" in w for w in ps[0].warnings)
-    assert any("no chip named 'nope'" in w for w in ps[3].warnings) and not ps[3].fields
-    assert ps[4].fields[0].is_global and ps[4].fields[0].name.startswith("F1")
+    assert any("no chip named 'nope'" in w for w in ps[4].warnings) and not ps[4].fields
+    assert ps[5].fields[0].is_global and ps[5].fields[0].name.startswith("F1")
     # the 50 µm field (×2000): F2 (40 × 80) does not fit
     s.field_size = "50 µm"
-    p = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)[2]
+    p = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)[3]
     assert any("pattern outside the field of view" in w for w in p.warnings)
     # a measured chip map moves the targets
     g = ChipTransform(_rot(0.5) @ S3000_AXES.matrix, (5010.0, 4990.0), measured=True)
     s.field_size = "100 µm"
-    p = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), chips={"A": g}, field_sizes=SIZES)[2]
+    p = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), chips={"A": g}, field_sizes=SIZES)[3]
     assert np.allclose(p.fields[1].target, g.to_scs([120.0, 0.0]))
     # the field size's field calibration applies (at any WD), with its beam calibration
     kw = _calibrated()
     ps = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), start=N_FIXED, calibration=kw["calibration"],
               beamcals=kw["beamcals"], positions=POS, field_sizes=SIZES)
-    assert ps[2].calibrated and ps[2].beamcal is kw["beamcals"][0] and not ps[0].warnings
+    assert ps[3].calibrated and ps[3].beamcal is kw["beamcals"][0] and not ps[0].warnings
     # the Microscope window at another field size: warned (the run refuses)
     ps = plan(s, 100_000.0, positions=POS, field_sizes=SIZES, selected="50 µm")
     assert any("the Microscope window is at field size 50 µm" in w for w in ps[0].warnings)
@@ -393,8 +387,8 @@ def test_plan_calibrations_by_field_size(frac_gds):
     cal = _calibrated(bc)["calibration"]
     ps = plan(s, 1e5, S3000_AXES, library=PatternLibrary(), beamcals=[bc], positions=POS, calibration=cal,
               field_sizes=SIZES)
-    assert ps[2].calibrated and ps[2].beamcal is bc
-    assert ps[4].calibrated and ps[4].beamcal is bc  # another beam preset: the same calibrations (per field size)
+    assert ps[3].calibrated and ps[3].beamcal is bc
+    assert ps[5].calibrated and ps[5].beamcal is bc  # another beam preset: the same calibrations (per field size)
     assert find_beamcal([bc], Condition(1000, "anything", 12.0, "100 µm")) is bc  # any preset, any WD
     assert find_beamcal([bc], Condition(1000, None, 15.0, "other size")) is None
     old = BeamCalibration(condition=Condition(1000, None, 15.0))  # stored without a field size (an older file)
@@ -407,7 +401,7 @@ def test_plan_calibrations_by_field_size(frac_gds):
     far[CALS.name] = StagePosition(CALS.name, 1.0, 1.0, role="calibration", z_um=15000.0, wd_mm=16.5)
     assert not any("WD1" in w for w in plan(s, 1e5, positions=far, field_sizes=SIZES)[0].warnings)
     s.chips[0].height = ChipHeight("map", points=[(0, 0, 15.2), (100, 0, 16.1), (0, 100, 15.0)], z_um=15000.0)
-    ws = plan(s, 1e5, positions=POS, field_sizes=SIZES)[2].warnings
+    ws = plan(s, 1e5, positions=POS, field_sizes=SIZES)[3].warnings
     assert any("WD2 16.100 mm more than 1 mm from WD1 15 mm" in w for w in ws)
     far[CALS.name].wd_mm = 15.6  # every point within 1 mm of WD1
     assert not any("WD2" in w for w in plan(s, 1e5, positions=far, field_sizes=SIZES)[2].warnings)
@@ -421,7 +415,7 @@ def _demo_run(demo, hw, bc=None, local=True, **kw):
     lib = PatternLibrary()
     cal = _calibrated(bc, mag=500, fs="250 µm")
     cal["field_sizes"] = None  # the defaults: "250 µm" is ×500
-    r = ScheduleRunner(s, hw, library=lib, **cal, **kw)
+    r = ScheduleRunner(s, hw, library=lib, measured_pa=100.0, **cal, **kw)  # a current measured before
     state = r.run(N_FIXED)
     flds = exposure_fields(e, lib)
     order = assign_markers(flds, e, hw.field_um()).order
@@ -472,7 +466,7 @@ def test_global_align_holds_for_later_exposures_of_the_chip(demo):
     kw = _calibrated(mag=500, fs="250 µm")
     kw["field_sizes"] = None
     r = ScheduleRunner(s, hw, on_event=lambda k, d: events.append((k, d)), **kw)
-    assert r.run(N_FIXED) == "done" and r.states == ["pending"] * 2 + ["done"] * 2 and len(hw.exposures) == 9
+    assert r.run(N_FIXED) == "done" and r.states == ["pending"] * 3 + ["done"] * 2 and len(hw.exposures) == 9
     lib = PatternLibrary()
     flds = exposure_fields(s[3], lib)
     errs = [hw.placement_error(e, f.centre_ccs, chip.nominal(hw.axes)) for e, f in zip(hw.exposures, flds)]
@@ -676,6 +670,78 @@ def test_beam_calibration_on_the_calibration_sample():
                                                                    for m in log), log
 
 
+def _height_schedule(wds, mode="constant"):
+    """Column setting, Beam calibration (1000 px) and an Exposure of chip A whose height is *wds*
+    (constant: one WD2; map: WD2x at three points), recorded at Z_cal."""
+    if mode == "constant":
+        h = ChipHeight("constant", wd_mm=wds[0], z_um=CALS.z_um)
+    else:
+        h = ChipHeight("map", points=[(0, 0, wds[0]), (100, 0, wds[1]), (0, 100, wds[2])], z_um=CALS.z_um)
+    s = _schedule(Exposure(chip="A", path="x.gds"), chips=[Chip("A", ORIGIN, height=h)])
+    s[1].config = BeamCalConfig(pixels=1000)
+    return s
+
+
+def test_the_beam_is_calibrated_at_the_chips_wd():
+    # the mean of WD2x; the sample comes into focus 1.1 × faster with Z than nominal: a second try
+    s = _height_schedule([15.25, 15.30, 15.35], mode="map")
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    hw.focus_model = (15000.0, 15.02)  # in focus at WD 15.02 at Z_cal: WD1' = 15.02
+    hw.focus_gain = 1.1
+    events = []
+    r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, on_event=lambda k, d: events.append((k, d)))
+    assert r.target_wd() == pytest.approx(15.30)
+    tol = r.focus_tolerance_mm()
+    assert tol == pytest.approx(4 * hw.fine_step_mm)  # the fine-step floor beats DoF / 4
+    assert r.run(stop=2) == "done", [d for k, d in events if k == "log"][-3:]
+    focus = [c for c in hw.calls if c[0] == "focus"]
+    assert len(focus) >= 3  # WD1', then tries until within the tolerance
+    zs = [c[3] for c in hw.calls if c[0] == "move" and len(c) == 4]
+    assert zs[0] == 15000.0 and zs[1] == pytest.approx(15280.0) and zs[-1] == 15000.0  # Z' = Z_cal + (T − WD1')
+    bc = [d["result"] for k, d in events if k == "beamcal"][0]
+    assert abs(bc.condition.wd_mm - 15.30) < tol  # calibrated in focus at the chips' WD
+    assert bc.position[2] == pytest.approx(15000.0 + 280.0 / 1.1 * 1.0, abs=2.0)
+    back = [k for k, c in enumerate(hw.calls) if c[0] == "move" and len(c) == 4][-2]  # the last is the park
+    assert hw.calls[back][3] == 15000.0 and hw.calls[back + 1] == ("wd", 15.3)  # back at Z_cal, the focus at T
+    assert r.wd1 == 15.02  # WD1 is the first focus
+    # one WD2 within the tolerance of WD1: calibrated at Z_cal, no second focus
+    s = _height_schedule([15.0011])
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    hw.focus_model = (15000.0, 15.0)
+    assert ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES).run(stop=2) == "done"
+    assert len([c for c in hw.calls if c[0] == "focus"]) == 1
+    # no chip height: as before (WD1, Z_cal)
+    s = _height_schedule([15.3])
+    s.chips[0].height = ChipHeight()
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES)
+    assert r.target_wd() is None and r.run(stop=2) == "done"
+    assert not [c for c in hw.calls if c[0] == "move" and len(c) == 4 and c[3] != 15000.0]
+    # a disabled Exposure does not count
+    s = _height_schedule([15.3])
+    s[3].enabled = False
+    assert ScheduleRunner(s, SimulatedHardware(), positions=POS, field_sizes=SIZES).target_wd() is None
+
+
+def test_the_wd_search_fails_when_it_does_not_converge():
+    s = _height_schedule([15.3])
+    s[1].config.focus_iterations = 4
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    hw.focus_model = (15000.0, 15.0)
+    hw.focus_gain = 0.0  # the focus does not follow Z (wrong sample / stage)
+    log = []
+    r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, on_event=lambda k, d: log.append(str(d)))
+    assert r.run(stop=2) == "failed" and hw.images == 0
+    assert any("did not reach the chips' WD 15.3000 mm within 4 tries" in t for t in log)
+    assert len([c for c in hw.calls if c[0] == "focus"]) == 5
+    # the tolerance: DoF / 4 when larger than 4 fine steps
+    hw.dof_mm = 0.02
+    assert r.focus_tolerance_mm() == pytest.approx(0.005)
+    hw.fine_step_mm = None
+    hw.dof_mm = None
+    assert r.focus_tolerance_mm() == pytest.approx(0.002)
+
+
 def test_the_focus_confirmed_by_hand_is_wd1_and_the_z_must_stay():
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
     s = _schedule()
@@ -699,19 +765,17 @@ def test_the_focus_confirmed_by_hand_is_wd1_and_the_z_must_stay():
     hw.ask_focus = moved
     log = []
     r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, on_event=lambda k, d: log.append(str(d)))
-    assert r.run(stop=2) == "failed" and hw.images == 0 and any("not at the calibration sample's Z" in t for t in log)
+    assert r.run(stop=2) == "failed" and hw.images == 0 and any("the stage Z changed during the focus" in t
+                                                                 for t in log)
     # Abort at the prompt: back to the step's magnification
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0))
     hw.focus_answer = False
     r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES)
     assert r.run() == "aborted" and r.states[1] == "aborted" and hw.images == 0 and hw.mag == 1000
-    # off: no prompt
-    s[1].config.manual_focus = False
-    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0))
-    assert ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES).run(stop=2) == "done"
-    assert not any(c[0] == "focus" for c in hw.calls)
+    s[1].config.focus_iterations = 3
     t = Schedule.from_dict(s.to_dict())
-    assert t[1].config.manual_focus is False and t[1].config.focus_magnification == 10000
+    assert t[1].config.focus_iterations == 3 and t[1].config.focus_magnification == 10000
+    assert not hasattr(t[1].config, "manual_focus")
 
 
 # ====================================================================== settings, demo
@@ -797,10 +861,10 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
 
 def test_demo_files(demo):
     s = Schedule.load(demo["schedule"])
-    assert [o.TYPE for o in s] == ["column", "beam_calibration", "exposure"]
+    assert [o.TYPE for o in s] == ["column", "beam_calibration", "beam_current", "exposure"]
     assert s.chips[0].origin == ORIGIN and s.field_size == "250 µm"
     ps = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary())
-    p = ps[2]
+    p = ps[3]
     assert len(p.fields) == 9 and p.fields[0].is_global and sum(f.local_marker is not None for f in p.fields) == 8
     assert all(f.fov_check.ok for f in p.fields)
     d = Schedule.load(demo["dummy"])
@@ -812,7 +876,8 @@ def test_demo_files(demo):
     hw = SimulatedHardware(**DEMO_HW)
     d[1].reuse = True
     r = ScheduleRunner(d, hw, positions=POS, beamcals=[TRUE_BC], selected="250 µm")
-    assert r.run() == "done" and r.states == ["done"] * len(d) and len(hw.exposures) == 9
+    assert r.run() == "done" and len(hw.exposures) == 9
+    assert r.states == ["done", "done", "skipped"] + ["done"] * (len(d) - 3)  # the Column setting's 100 pA
     assert hw.calls[:3] == [("prepare",), ("mag", 500), ("wd", 15.0)]
     assert hw.calls[-2:] == [("move", 1000.0, 1000.0, 15000.0), ("wd", 15.0)]  # parked: Z_cal, WD1
 
@@ -852,21 +917,17 @@ def test_the_fixed_first_steps(tmp_path):
     s = Schedule()
     assert [type(o) for o in s] == list(FIXED_STEPS) and s.field_size == ""
     s.add(Exposure(chip="A"), Exposure(chip="B"))
-    assert [s.can_delete(i) for i in range(4)] == [False, False, True, True]
-    assert s.can_move(2, 3) and not s.can_move(2, 1) and not s.can_move(0, 1)
-    assert Schedule.is_fixed(1) and not Schedule.is_fixed(2)
-    off = Schedule([ColumnSetting(enabled=False), BeamCalibrationStep(enabled=False)])
-    assert all(o.enabled for o in off)  # the fixed steps always run
+    assert [s.can_delete(i) for i in range(5)] == [False, False, False, True, True]
+    assert s.can_move(3, 4) and not s.can_move(3, 2) and not s.can_move(0, 1)
+    assert Schedule.is_fixed(2) and not Schedule.is_fixed(3)
+    off = Schedule([ColumnSetting(enabled=False), BeamCalibrationStep(enabled=False), BeamCurrentStep(enabled=False)])
+    assert all(o.enabled for o in off)  # the fixed steps always run (Measure beam current: skippable)
+    assert s[0].current_pa == 0.0 and not s[2].skip  # no current by default: it is measured
     s.field_size = "250 µm"
+    s[2].skip, s[2].view_um = True, 30.0
     t = Schedule.from_dict(s.to_dict())
     assert t.field_size == "250 µm" and [o.TYPE for o in t] == [o.TYPE for o in s]
-    # version 3: [Column, Field calibration, …]
-    v3 = {"format": "easyebl-schedule", "version": 3, "name": "old",
-          "operations": [{"type": "column", "magnification": 1200},
-                         {"type": "field_correction", "position": "cup", "notes": "n"},
-                         {"type": "exposure", "chip": "A"}]}
-    t = Schedule.from_dict(v3)
-    assert [o.TYPE for o in t] == ["column", "beam_calibration", "exposure"] and t.field_size == "100 µm"
+    assert t[2].skip and t[2].view_um == 30.0
     # the calibration settings live in the step
     s[1].config = BeamCalConfig(pixels=3000)
     t = Schedule.load(s.save(str(tmp_path / "f.ebls.json")))
@@ -877,7 +938,7 @@ def test_the_focus_follows_each_chip_and_z_stays(frac_gds):
     m = ChipHeight("map", points=[(0, 0, 15.1), (100, 0, 15.11), (0, 100, 15.09)], z_um=15000.0)
     s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN, height=m)])
     ps = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), positions=POS, field_sizes=SIZES)
-    assert [f.wd for f in ps[2].fields] == pytest.approx([15.1, 15.112, 15.122])
+    assert [f.wd for f in ps[3].fields] == pytest.approx([15.1, 15.112, 15.122])
     hw = SimulatedHardware(start=ORIGIN)
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done" and len(hw.exposures) == 3
     moves = [c for c in hw.calls if c[0] == "move"]
@@ -935,7 +996,8 @@ def test_the_field_size_and_run_from_k(frac_gds):
     # a start within the fixed steps runs from the first step
     hw = SimulatedHardware(start=ORIGIN, wd_mm=13.0)
     r = ScheduleRunner(s, hw, **_runnable(s))
-    assert r.run(1) == "done" and hw.calls[1:3] == [("mag", 1000), ("wd", 15.0)] and r.states == ["done"] * 3
+    assert r.run(1) == "done" and hw.calls[1:3] == [("mag", 1000), ("wd", 15.0)]
+    assert r.states == ["done", "done", "skipped", "done"]
     # later Column settings change the beam only
     s.add(ColumnSetting(preset="default", current_pa=50.0), Exposure(chip="A", path=frac_gds))
     hw = SimulatedHardware(start=ORIGIN)

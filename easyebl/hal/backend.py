@@ -159,7 +159,9 @@ class DAQBackend(ABC):
     def open(self) -> None: ...
 
     @abstractmethod
-    def close(self) -> None: ...
+    def close(self, release_blanker: bool = False) -> None:
+        """Close the device; the beam blanked at the park position, or with *release_blanker*
+        handed to the SEM (:meth:`released_state`)."""
 
     @abstractmethod
     def capabilities(self) -> BackendCapabilities: ...
@@ -188,6 +190,17 @@ class DAQBackend(ABC):
         with no output stream – the outputs keep their static values.  Returns volts,
         shape ``(len(channels), samples)``."""
         raise NotImplementedError(f"{type(self).__name__} cannot read AI statically")
+
+    def read_ai_physical(self, physical: Sequence[str], samples: int, rate: float,
+                         ai_range_v: float | None = None) -> np.ndarray:
+        """Diagnostic static read of *physical* AI channels (``"ai0"`` …, configured or not),
+        in the configured input mode.  Returns volts, shape ``(len(physical), samples)``."""
+        raise NotImplementedError(f"{type(self).__name__} cannot read raw AI channels")
+
+    def read_ao_readback(self, physical: Sequence[str]) -> dict | None:
+        """Measured voltage of each AO channel (``"ao0"`` …) now, ``{channel: volts}``, or None
+        when the backend cannot measure its outputs."""
+        return None
 
     # ------------------------------------------------------------------ streams
     @abstractmethod
@@ -302,3 +315,8 @@ class DAQBackend(ABC):
 
     def safe_state(self) -> None:
         self.write_static(self.config.park_x_v, self.config.park_y_v, True)
+
+    def released_state(self) -> None:
+        """The beam handed to the SEM: at the park position, the blanker at the beam-on level (the
+        state easyEBL leaves behind when it shuts down, so the SEM images as normal)."""
+        self.write_static(self.config.park_x_v, self.config.park_y_v, False)

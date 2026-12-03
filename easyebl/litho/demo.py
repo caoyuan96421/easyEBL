@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import sys
 
-from .schedule import BeamCalibrationStep, Chip, ColumnSetting, Exposure, Schedule
+from .schedule import BeamCalibrationStep, BeamCurrentStep, Chip, ColumnSetting, Exposure, Schedule
 
 __all__ = ["make_demo_gds", "make_multifield_gds", "make_demo_files", "DEMO_ORIGIN", "FIELD_PITCH", "DEMO_FIELD_SIZE"]
 
@@ -89,18 +89,18 @@ def make_demo_files(folder: str) -> dict:
     gds = os.path.abspath(make_multifield_gds(os.path.join(folder, "multifield_demo.gds")))
     chip = Chip("Demo chip", DEMO_ORIGIN)
 
-    def fixed(**column):
-        return [ColumnSetting(field_size=DEMO_FIELD_SIZE, **column), BeamCalibrationStep()]
+    def fixed(skip=False, **column):
+        return [ColumnSetting(field_size=DEMO_FIELD_SIZE, **column), BeamCalibrationStep(), BeamCurrentStep(skip=skip)]
 
     s = Schedule(fixed() + [
-                  Exposure(chip=chip.name, path=gds, layers=[1], dwell_us=2.0, step_nm=20.0,
+                  Exposure(chip=chip.name, path=gds, layers=[1], dose_uC_cm2=300.0, step_nm=20.0,
                            global_align=True, global_markers=[(-MARK, -MARK), (MARK, MARK)],
                            local_align=True, local_markers=demo_local_markers(), view_um=10.0)],
                  name="multifield demo", chips=[chip])
     s.save(os.path.join(folder, "multifield_demo.ebls.json"))
 
-    d = Schedule(fixed(current_pa=100.0) + [
-                  Exposure(label="no alignment", chip=chip.name, path=gds, layers=[1], dwell_us=0.5),
+    d = Schedule(fixed(skip=True, current_pa=100.0) + [
+                  Exposure(label="no alignment", chip=chip.name, path=gds, layers=[1], dose_uC_cm2=300.0),
                   Exposure(label="align only", chip=chip.name, global_align=True,
                            global_markers=[(-MARK, -MARK), (MARK, MARK)])],
                  name="dummy demo", chips=[Chip("Demo chip", DEMO_ORIGIN)])

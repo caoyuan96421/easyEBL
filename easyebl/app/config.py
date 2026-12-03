@@ -16,7 +16,7 @@ import os
 
 from ..hal.wiring import Wiring
 
-__all__ = ["Wiring", "DAQSection", "AI_RANGES_V", "EDSSection", "MicroscopeSection", "ScanMonitorSection", "SystemConfig", "default_config_path",
+__all__ = ["Wiring", "DAQSection", "AI_RANGES_V", "EDSSection", "MicroscopeSection", "PicoammeterSection", "ScanMonitorSection", "SystemConfig", "default_config_path",
            "AI_TERMINALS", "BAUD_RATES"]
 
 AI_TERMINALS = ("DIFF", "RSE", "NRSE", "PSEUDO_DIFF")
@@ -77,6 +77,14 @@ class MicroscopeSection:
 
 
 @dataclass
+class PicoammeterSection:
+    """Beam current: Keithley 486 picoammeter on the NI GPIB-USB adapter (VISA)."""
+
+    kind: str = "sim"  # "keithley486", "sim" (simulated beam current) or "none"
+    resource: str = "GPIB0::22::INSTR"  # VISA resource (the 486's factory address is 22)
+
+
+@dataclass
 class ScanMonitorSection:
     """X/Y/blanker monitor in the menu window (oscilloscope XY mode with persistence)."""
 
@@ -94,10 +102,11 @@ class SystemConfig:
     monitor: ScanMonitorSection = field(default_factory=ScanMonitorSection)
     #: signal → channel map; None = the preset's / config file's wiring (files without a wiring section)
     wiring: Wiring | None = None
+    picoammeter: PicoammeterSection = field(default_factory=PicoammeterSection)
     path: str = field(default="", repr=False, compare=False)
 
     _SECTIONS = {"daq": DAQSection, "eds": EDSSection, "microscope": MicroscopeSection,
-                 "monitor": ScanMonitorSection}
+                 "monitor": ScanMonitorSection, "picoammeter": PicoammeterSection}
 
     @classmethod
     def simulators(cls) -> "SystemConfig":
@@ -106,16 +115,18 @@ class SystemConfig:
 
     @classmethod
     def hardware(cls, device: str = "Dev1", port: str = "COM4") -> "SystemConfig":
-        """The instrument: NI USB-6363, DP5 over USB, S-3000 on a serial port."""
+        """The instrument: NI USB-6363, DP5 over USB, S-3000 on a serial port, Keithley 486 on GPIB."""
         return cls(DAQSection(backend="nidaqmx", device=device), EDSSection(mca="dp5"),
-                   MicroscopeSection(port=port))
+                   MicroscopeSection(port=port), picoammeter=PicoammeterSection(kind="keithley486"))
 
     def as_simulated(self) -> "SystemConfig":
         """The same settings with every device replaced by its simulator."""
         return replace(self, daq=replace(self.daq, backend="sim"),
                        eds=replace(self.eds, mca="none" if self.eds.mca == "none" else "mock"),
                        microscope=replace(self.microscope,
-                                          port="none" if self.microscope.port == "none" else "sim"))
+                                          port="none" if self.microscope.port == "none" else "sim"),
+                       picoammeter=replace(self.picoammeter,
+                                           kind="none" if self.picoammeter.kind == "none" else "sim"))
 
     # ---------------------------------------------------------------- DAQ wiring
     def base_daq_config(self, preset: str | None = None, config_file: str | None = None):
@@ -160,7 +171,8 @@ class SystemConfig:
 
     @property
     def simulated(self) -> bool:
-        return self.daq.simulated and self.eds.mca != "dp5" and self.microscope.port.lower() in ("sim", "none")
+        return (self.daq.simulated and self.eds.mca != "dp5" and self.microscope.port.lower() in ("sim", "none")
+                and self.picoammeter.kind != "keithley486")
 
     # ---------------------------------------------------------------- JSON
     def to_dict(self) -> dict:

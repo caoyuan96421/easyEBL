@@ -70,6 +70,9 @@ class SEMWindow(QtWidgets.QMainWindow):
     autoFinished = QtCore.Signal(str, str, bool)
 
     REFRESH_MS = 16  # display poll (≈60 Hz); frames are shown as soon as they are published
+    #: how long a routine of the SEM's own (ABC, AGA) waits for the stopped scan to hand the
+    #: external scan / the DAQ over before the blanker release counts as failed (s)
+    SEM_RELEASE_WAIT_S = 10.0
 
     def __init__(
         self,
@@ -276,6 +279,7 @@ class SEMWindow(QtWidgets.QMainWindow):
                                 "this window full screen")
         self.a_fullscreen.setObjectName("full_screen")
         self.tune_actions = (self.a_af, self.a_as)
+        self.run_lock = ""  # set_run_lock
 
     def _busy(self, title: str, text: str, **kw):
         """The modal window of an automatic function (the program waits until it closes)."""
@@ -312,13 +316,29 @@ class SEMWindow(QtWidgets.QMainWindow):
                     self.engine.run()
                 except Exception as e:  # noqa: BLE001
                     self.notify(f"{st.get('title', kind)}: the live scan did not restart: {e}")
+                    self._blank_after_sem(st, kind)
             elif kind == "abc" and ok and not st.get("esc"):
+                self._blank_after_sem(st, kind)  # the single image for Auto levels uses the beam anyway
                 try:
                     self.engine.single()  # an image for Auto levels
                 except Exception as e:  # noqa: BLE001
                     self.notify(f"Auto C/B: no image for Auto levels: {e}")
+            else:  # our scan stays stopped: the beam blanked again (unless released before)
+                self._blank_after_sem(st, kind)
             if kind == "abc" and ok and not st.get("esc"):
                 self._acb_pending = True  # Auto levels (the Image group) on the next image
+
+    def set_run_lock(self, mode: str) -> None:
+        """A lithography schedule runs (*mode* "run" / "focus", see the Column panel): auto focus,
+        auto stigmation and AGA locked here and in the Column panel; ABC, brightness / contrast and
+        the scan zoom stay free."""
+        self.run_lock = mode or ""
+        self.column.set_run_lock(self.run_lock)
+        try:
+            self._sync_tools(self.engine.state)
+        except Exception:  # noqa: BLE001
+            for x in self.tune_actions + (self.a_aga,):
+                x.setEnabled(not self.run_lock)
 
     def _tune_busy(self, ev: dict) -> None:
         """Our auto focus / stigmation: progress in the modal window; it closes at the end."""
@@ -340,10 +360,10 @@ class SEMWindow(QtWidgets.QMainWindow):
             a.setText("Stop" if live else "Run")
             a.setIcon(icon("stop" if live else "run"))
         t = self.autotune
-        ok = t is not None and t.available and not t.busy
+        ok = t is not None and t.available and not t.busy and not self.run_lock
         for x in self.tune_actions:
             x.setEnabled(ok)
-        self.a_aga.setEnabled(self.abc_available)
+        self.a_aga.setEnabled(self.abc_available and not self.run_lock)
         self.a_acb.setEnabled(self.abc_available)
 
     def _make_status(self):
@@ -461,7 +481,11 @@ class SEMWindow(QtWidgets.QMainWindow):
         """A routine of the SEM's own needs the SEM's scan: our scan stops (the engine gives the scan
         back to the SEM), *request* is sent – the S-3000 answers it when the routine has finished,
         which ends the request (at most 240 s) – and a live scan resumes (unless Esc meanwhile).  A
-        modal window meanwhile; the SEM's routine cannot be interrupted."""
+        modal window meanwhile; the SEM's routine cannot be interrupted.
+
+        The routine images with the beam, so the beam blanker is released first (not sent if that
+        fails); afterwards our scan takes the beam again, or – no resume – the beam is blanked again
+        (left released if it was released before)."""
         import threading
 
         if not self.abc_available:
@@ -472,7 +496,11 @@ class SEMWindow(QtWidgets.QMainWindow):
         self._abc = {"kind": kind, "title": title, "esc": False,
                      "resume": st in (EngineState.LIVE, EngineState.STARTING, EngineState.FREEZING)}
         self.notify(f"{title}: the scan goes back to the SEM until it has finished")
+        if self._blanker_manager() is not None:
+            text += " The beam blanker is released for it."
         self._busy(title, text, esc=self.cancel_abc_resume, esc_text=esc_text)
+
+        state = self._abc
 
         def job():
             msg, ok = f"{title}: done", True
@@ -480,6 +508,7 @@ class SEMWindow(QtWidgets.QMainWindow):
                 self.engine.stop()
                 if hasattr(self.engine, "wait_idle"):
                     self.engine.wait_idle(10.0)
+                self._release_for_sem(state, title)  # the SEM images with the beam: blanker released
                 got = request().result(240.0)
                 if isinstance(got, dict) and got:
                     msg += " – " + ", ".join(f"{k} {v}" for k, v in got.items())
@@ -491,6 +520,48 @@ class SEMWindow(QtWidgets.QMainWindow):
         self._abc_thread = t
         t.start()
         return t
+
+    def _blanker_manager(self):
+        """The DAQ manager behind the scan engine (None: no blanker to release, e.g. a test engine)."""
+        h = getattr(self.engine, "handle", None)
+        return getattr(h, "manager", None) if h is not None else None
+
+    def _release_for_sem(self, state: dict, title: str) -> None:
+        """Worker thread, before a routine of the SEM's own: release the beam blanker (beam on, the
+        SEM's own scan) – the routine images with the beam.  Raises (the routine is then not sent)
+        if the blanker cannot be released."""
+        mgr = self._blanker_manager()
+        if mgr is None or not hasattr(mgr, "release_blanker"):
+            return
+        if mgr.blanker_released:
+            return  # released already (by the user): left as it is afterwards
+        # the scan thread gives the external-scan switch back (and ends its stream) a moment after
+        # the engine has stopped – on the real DAQ this can take a while: retry until it has
+        from ...hal.backend import DeviceBusyError, ResourceConflictError
+
+        deadline = time.monotonic() + self.SEM_RELEASE_WAIT_S
+        while True:
+            try:
+                mgr.release_blanker()
+                break
+            except (DeviceBusyError, ResourceConflictError) as e:  # LeaseHeldError is a DeviceBusyError
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"the beam blanker could not be released – {e}") from e
+                time.sleep(0.05)
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"the beam blanker could not be released – {e}") from e
+        state["released"] = True
+
+    def _blank_after_sem(self, st: dict, kind: str) -> None:
+        """GUI thread, after a routine of the SEM's own that does not resume our scan: blank the beam
+        again if the routine released it (a live scan blanks by itself)."""
+        if not st.get("released"):
+            return
+        h = getattr(self.engine, "handle", None)
+        try:
+            h.set_blank(True)
+        except Exception as e:  # noqa: BLE001
+            self.notify(f"{st.get('title', kind)}: the beam could not be blanked again: {e}")
 
     def cancel_abc_resume(self) -> None:
         """Esc during ABC / AGA: the SEM finishes its routine, but our live scan does not restart."""

@@ -18,8 +18,9 @@ from ..coords import stage_rotation
 from ..fieldcal import Condition
 from ..height import Z_MATCH_UM
 from ..runner import LithoHardware, ScheduleRunner
-from ..schedule import (FIXED_STEPS, ColumnSetting, Exposure, PatternLibrary, Schedule, ScheduleError,
-                        assign_markers, calibration_problem, exposure_fields, field_size_of, find_beamcal, plan)
+from ..schedule import (FIXED_STEPS, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary, Schedule,
+                        ScheduleError, assign_markers, beam_current_for, calibration_problem, column_current_measured,
+                        exposure_fields, field_size_of, find_beamcal, plan)
 from ..settings import LithoSettings
 from .beamcal_window import BeamCalWindow
 from .dialogs import FieldCalSetupDialog, FieldSizesDialog, MoveFieldsDialog, MoveStageDialog, StageAxesDialog
@@ -40,12 +41,17 @@ class _RunSignals(QtCore.QObject):
 
 
 class LithoWindow(QtWidgets.QMainWindow):
+    #: the microscope controls a run leaves to the user: "" (no run), "run" (the column locked) or
+    #: "focus" (the run asks for a focus by hand: focus and stigmation free)
+    runLock = QtCore.Signal(str)
+
     def __init__(self, hardware=None, settings: LithoSettings | None = None, parent=None):
         super().__init__(parent)
         self.settings = settings or LithoSettings.shared()  # shared with the Microscope window
         self.bridge = GuiBridge(self)
         self.sig = _RunSignals(self)
         self.sig.event.connect(self._on_event)
+        self.measured_pa = None  # the beam current measured last (pA), for a run after the fixed steps
         if hardware is not None and not isinstance(hardware, LithoHardware) and callable(hardware):
             hardware = hardware(self)  # a factory: (window) -> LithoHardware (uses window.bridge)
         self.hw: LithoHardware = hardware or LithoHardware()
@@ -53,6 +59,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.hw.status = lambda text: self.sig.event.emit("status", {"text": text})
         if hasattr(self.hw, "progress"):
             self.hw.progress = self.sig.progress.emit
+        if hasattr(self.hw, "on_focus_prompt"):  # the focus prompt (GUI thread): focus and stigmation free
+            self.hw.on_focus_prompt = lambda on: self._set_run_lock("focus" if on else "run")
+        self.run_lock = ""
         self.axes = self.hw.stage_axes()  # Hardware → Configure… → Microscope
         self.library = PatternLibrary()
         self.schedule = Schedule()
@@ -100,6 +109,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         ed.dose_text = self._dose_text
         ed.local_fields = self._local_fields
         ed.current_for = self._current_for
+        ed.column_measured = self._column_measured
         ed.fields_info = self._fields_info
         ed.field_centres = self._field_centres
         ed.field_sizes = lambda: self.settings.field_sizes
@@ -192,6 +202,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.a_add_gds = act(m, "Add Exposure of a GDS file…", self.add_exposure_dialog, "Ctrl+I")
         self.a_add_column = act(m, "Add Column setting", lambda: tab.add_op(ColumnSetting()))
         self.a_add_beam = act(m, "Add Beam calibration", lambda: tab.add_op(tab._new_beamcal()))
+        self.a_add_current = act(m, "Add Measure beam current", lambda: tab.add_op(tab._new_beam_current()))
         m.addSeparator()
         self.a_dup = act(m, "Duplicate", tab.duplicate, "Ctrl+D")
         self.a_del = act(m, "Delete", tab.delete)
@@ -199,12 +210,12 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.a_down = act(m, "Move down", lambda: tab.move(+1), "Ctrl+Down")
         m.addSeparator()
         self.a_move = act(m, "Move pattern…", lambda: self.move_chip_dialog(), "Ctrl+M")
-        self.field_actions = [self.a_add_exp, self.a_add_gds, self.a_add_column, self.a_add_beam,
+        self.field_actions = [self.a_add_exp, self.a_add_gds, self.a_add_column, self.a_add_beam, self.a_add_current,
                               self.a_dup,
                               self.a_del, self.a_up, self.a_down, self.a_move]
 
         m = mb.addMenu("&Calibration")
-        self.a_run_cal = act(m, "Run the fixed steps only (column setting, beam calibration)",
+        self.a_run_cal = act(m, "Run the fixed steps only (column setting, beam calibration, beam current)",
                              self.run_calibration_steps, "Ctrl+K")
         self.a_fieldcal = act(m, "Field calibration…", lambda: self.field_calibration_dialog())
         self.a_sizes = act(m, "Field sizes…", lambda: self.field_sizes_dialog())
@@ -417,14 +428,16 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"easyEBL – Lithography – {name}{' *' if self.modified else ''}")
 
     # ================================================================ model
-    def _current_for(self, op) -> float | None:
-        cur = None
-        for o in self.schedule.operations:
-            if isinstance(o, ColumnSetting) and o.enabled and o.current_pa:
-                cur = o.current_pa
-            if o is op:
-                break
-        return cur
+    def _index_of(self, op) -> int:
+        return next((k for k, o in enumerate(self.schedule.operations) if o is op), len(self.schedule.operations))
+
+    def _current_for(self, op) -> tuple:
+        """(current pA, measured) in force for *op* (see :func:`~easyebl.litho.schedule.beam_current_for`)."""
+        return beam_current_for(self.schedule, self._index_of(op))
+
+    def _column_measured(self, op) -> bool:
+        """Column setting *op*'s current is replaced by a Measure beam current step."""
+        return column_current_measured(self.schedule, self._index_of(op))
 
     def _plan_of(self, op):
         if self.plans is None:
@@ -942,7 +955,16 @@ class LithoWindow(QtWidgets.QMainWindow):
             wd = plans[i].fields[0].wd
             self.goto_stage(*plans[i].target, self.settings.calibration.z_um if wd is not None else None, wd)
 
+    def _set_run_lock(self, mode: str) -> None:
+        if mode and not self._running_ui:
+            mode = ""  # a prompt outside a run (e.g. Run calibration steps ended)
+        if mode != self.run_lock:
+            self.run_lock = mode
+            self.runLock.emit(mode)
+
     def _set_running_ui(self, on: bool):
+        self._running_ui = on
+        self._set_run_lock("run" if on else "")
         if on and self._picking is not None:
             self.stop_pick()
         self.tab_schedule.set_running(on)
@@ -1075,7 +1097,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                               stage_tolerance_um=self.settings.stage_tolerance_um,
                               review=self._review_calibration, beamcals=self.settings.beamcals,
                               review_beam=self._review_beamcal, field_sizes=self.settings.field_sizes,
-                              selected=self.settings.field_size)
+                              selected=self.settings.field_size, measured_pa=self.measured_pa)
 
     # ---------------------------------------------------------------- calibration windows
     def _calwin(self) -> FieldCalWindow:
@@ -1320,6 +1342,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.log(f"beam calibration: {data['result'].describe()} (saved for {data['result'].condition.describe()})")
             self._update_status()
             self._replan_soon()
+        elif kind == "beam_current":
+            self.measured_pa = float(data["current_pa"])
+            self.log(f"beam current measured: {self.measured_pa:.4g} pA (the following Exposures' dwell)")
         elif kind == "focus_request":
             self.l_run.setText(f"focus and stigmate by hand at ×{data['magnification']:,}")
         elif kind == "wd1":

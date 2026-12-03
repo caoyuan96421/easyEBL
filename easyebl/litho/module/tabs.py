@@ -5,8 +5,8 @@ import os
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..schedule import (KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, ColumnSetting, Exposure, Operation,
-                        dose_readout)
+from ..schedule import (KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure,
+                        Operation, dose_readout)
 
 __all__ = ["StagePositionsTab", "PositionsHub", "ChipsTab", "HeightDialog", "ScheduleTab", "OpEditor"]
 
@@ -79,9 +79,13 @@ def _here(stage_position, stage_z):
     return float(pos[0]), float(pos[1]), float(z)
 
 
+#: Record calibration WD & Z: the stage XY must be this close to the calibration sample's (µm)
+RECORD_XY_TOL_UM = 1.0
+
+
 class StagePositionsTab(QtWidgets.QWidget):
     """Named stage positions: X, Y and ΔZ (µm, relative to the calibration sample's Z; positive
-    away from the gun).  The *Calibration sample* (its Z_cal and WD1: *Record WD*) and the *Faraday
+    away from the gun).  The *Calibration sample* (its Z_cal and WD1: *Record calibration WD & Z*) and the *Faraday
     cup* are always there (replaced, not deleted).  *Go to* moves to X, Y, Z_cal + ΔZ and sets the
     focus to WD1.  Saved at once; every tab on the same settings follows."""
 
@@ -110,11 +114,12 @@ class StagePositionsTab(QtWidgets.QWidget):
         self.b_replace.setToolTip("the selected position becomes the stage's X, Y, Z now (the calibration sample: "
                                   "its Z becomes Z_cal, every other ΔZ follows so their Z stays)")
         self.b_replace.clicked.connect(self.replace_selected)
-        self.b_record = QtWidgets.QPushButton("Record WD")
-        self.b_record.setToolTip("WD1 and Z_cal of the selected field size: the WD in focus on the calibration sample "
-                                 "now and the stage Z – focus and stigmate on it at a high magnification first; no "
-                                 "other ΔZ changes")
-        self.b_record.clicked.connect(self.record_wd)
+        self.b_record = QtWidgets.QPushButton("Record calibration WD && Z")
+        self._record_tip = ("WD1 and Z_cal of the selected field size: the WD in focus on the calibration sample "
+                            "now and the stage Z – focus and stigmate on it at a high magnification first; no "
+                            "other ΔZ changes")
+        self.b_record.setToolTip(self._record_tip)
+        self.b_record.clicked.connect(lambda: self.record_wd())
         self.b_del = QtWidgets.QPushButton("Delete")
         self.b_del.clicked.connect(self.delete_selected)
         self.b_go = QtWidgets.QPushButton("Go to XYZ")
@@ -140,6 +145,11 @@ class StagePositionsTab(QtWidgets.QWidget):
         lay.addLayout(left, 1)
         lay.addLayout(col)
         PositionsHub.instance().changed.connect(self._hub_changed)
+        # Record calibration WD & Z follows the stage: enabled only at the calibration sample's XY
+        self._xy_timer = QtCore.QTimer(self)
+        self._xy_timer.setInterval(500)
+        self._xy_timer.timeout.connect(self._sync_record)
+        self._xy_timer.start()
         self.refresh()
 
     def _hub_changed(self, settings) -> None:
@@ -177,14 +187,32 @@ class StagePositionsTab(QtWidgets.QWidget):
         if cal.z_um is None or cal.wd_mm is None:
             self.l_cal.setText(f"{cal.name} ({fs}): " + ("Z_cal not recorded" if cal.z_um is None else
                                                          f"Z_cal {cal.z_um:.1f} µm")
-                               + ", WD1 not recorded – focus on it, then Record WD")
+                               + ", WD1 not recorded – focus on it, then Record calibration WD & Z")
             self.l_cal.setStyleSheet("color:#fb4")
         else:
             self.l_cal.setText(f"{cal.name} ({fs}): Z_cal {cal.z_um:.1f} µm, WD1 {cal.wd_mm:.4f} mm")
             self.l_cal.setStyleSheet("")
         self._sync_buttons()
 
+    def at_calibration_sample(self) -> tuple:
+        """(the stage XY is within :data:`RECORD_XY_TOL_UM` of the calibration sample's, why not)."""
+        cal = self.settings.calibration
+        pos = self.stage_position()
+        if pos is None:
+            return False, "the stage position is not known"
+        d = ((pos[0] - cal.x) ** 2 + (pos[1] - cal.y) ** 2) ** 0.5
+        if d > RECORD_XY_TOL_UM:
+            return False, (f"the stage is {d:.1f} µm from the calibration sample ({cal.x:.1f}, {cal.y:.1f}) µm: "
+                           f"go there first (within {RECORD_XY_TOL_UM:g} µm)")
+        return True, ""
+
+    def _sync_record(self) -> None:
+        ok, why = self.at_calibration_sample()
+        self.b_record.setEnabled(ok)
+        self.b_record.setToolTip(self._record_tip if ok else f"{self._record_tip}\n\nNot now: {why}")
+
     def _sync_buttons(self) -> None:
+        self._sync_record()
         p = self._selected()
         for b in (self.b_replace, self.b_go_xy):
             b.setEnabled(p is not None)
@@ -266,7 +294,7 @@ class StagePositionsTab(QtWidgets.QWidget):
         x, y, z = here
         cal = p.role == "calibration"
         if cal:
-            what = (f"Z_cal {z:.1f} µm; every other ΔZ changes so their Z stays (record the WD again: Record WD)"
+            what = (f"Z_cal {z:.1f} µm; every other ΔZ changes so their Z stays (record the WD again: Record calibration WD & Z)"
                     if p.z_um is None or abs(z - p.z_um) > 1e-6 else f"Z_cal {z:.1f} µm (unchanged)")
         else:
             dz = self.settings.dz_here(z)
@@ -281,8 +309,13 @@ class StagePositionsTab(QtWidgets.QWidget):
         self.table.selectRow(r)
 
     def record_wd(self, confirm: bool = True) -> bool:
-        """WD1 and Z_cal from the column and the stage now (no other ΔZ changes)."""
+        """WD1 and Z_cal from the column and the stage now (no other ΔZ changes); the stage XY must be
+        at the calibration sample's."""
         cal = self.settings.calibration
+        ok, why = self.at_calibration_sample()
+        if not ok:
+            self._error(why)
+            return False
         wd, z = self.wd(), self.stage_z()
         if wd is None:
             self._error("the working distance is not known (microscope not connected?)")
@@ -291,8 +324,10 @@ class StagePositionsTab(QtWidgets.QWidget):
             self._error("the stage Z is not known (microscope not connected?)")
             return False
         if confirm and QtWidgets.QMessageBox.question(
-                self, "Record WD", f"WD1 = {wd:.4f} mm at Z {z:.1f} µm for {cal.name!r}?\n\n(Focused and stigmated "
-                                   "on it at a high magnification?  The chip heights must be recorded at this Z.)") \
+                self, "Record calibration WD & Z",
+                "Make sure the calibration sample is in focus.\n\n"
+                f"WD1 = {wd:.4f} mm at Z_cal {z:.1f} µm for {cal.name!r}?  (Focused and stigmated on it at a high "
+                "magnification?  The chip heights must be recorded at this Z.)") \
                 != QtWidgets.QMessageBox.Yes:
             return False
         r = _selected_row(self.table)
@@ -339,7 +374,7 @@ class StagePositionsTab(QtWidgets.QWidget):
         if xyz:
             z = self.settings.z_of(p)
             if z is None:
-                return self._error(f"{p.name!r}: Z not known (" + ("Record WD on the calibration sample"
+                return self._error(f"{p.name!r}: Z not known (" + ("Record calibration WD & Z on the calibration sample"
                                    if self.settings.calibration.z_um is None else "no ΔZ: Replace with current") + ")")
             wd = self.settings.calibration.wd_mm
         self.gotoRequested.emit(p.x, p.y, z, wd)
@@ -526,7 +561,7 @@ class HeightDialog(QtWidgets.QDialog):
         self.z_cal, self.nominal_wd, self.wd1 = z_cal, nominal_wd, wd1
         intro = QtWidgets.QLabel(
             "The WD in focus on the chip (WD2), with the stage Z left at the calibration sample's Z_cal"
-            + (f" ({z_cal:.1f} µm)" if z_cal is not None else " (not recorded: Stage positions → Record WD)")
+            + (f" ({z_cal:.1f} µm)" if z_cal is not None else " (not recorded: Stage positions → Record calibration WD & Z)")
             + ".  During the run Z stays at Z_cal and the focus is set to the chip's WD at each field.")
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#9aa")
@@ -745,7 +780,8 @@ class OpEditor(QtWidgets.QWidget):
     The window sets the providers: ``presets()`` (beam preset names | None), ``positions()``
     ({name: StagePosition}), ``chips()`` (chip names), ``top_cells(path)``, ``dose_text(op)`` (the
     doses per layer), ``local_fields(op)`` (the field name of each Local marker | None), ``current_for(op)``
-    (nominal current at that step | None), ``fields_info(op)`` (text about the Exposure's fields
+    ((current pA, measured) in force at that step), ``column_measured(op)`` (a Column setting's
+    current is replaced by a Measure beam current step), ``fields_info(op)`` (text about the Exposure's fields
     and markers), ``field_centres(op)`` (CCS centres of its fields), ``field_sizes()``
     ([FieldSize]) and ``stored_beamcal()`` (the beam calibration stored for the schedule's field
     size | None)."""
@@ -767,7 +803,8 @@ class OpEditor(QtWidgets.QWidget):
         self.top_cells = lambda path: []
         self.dose_text = lambda op: ""
         self.local_fields = lambda op: []
-        self.current_for = lambda op: None
+        self.current_for = lambda op: (0.0, False)
+        self.column_measured = lambda op: False
         self.fields_info = lambda op: ""
         self.field_centres = lambda op: []
         self.field_sizes = lambda: []
@@ -866,6 +903,8 @@ class OpEditor(QtWidgets.QWidget):
             self._column(top, first=idx == 0)
         elif isinstance(op, BeamCalibrationStep):
             self._beamcal(top)
+        elif isinstance(op, BeamCurrentStep):
+            self._beam_current(top, fixed)
         elif isinstance(op, Exposure):
             self._exposure(v)
 
@@ -896,7 +935,9 @@ class OpEditor(QtWidgets.QWidget):
     def _beamcal(self, f) -> None:
         op = self.op
         info = QtWidgets.QLabel(
-            "On the calibration sample (Stage positions; the stage at Z_cal, the focus at WD1): one image of its "
+            "On the calibration sample (Stage positions; the stage at Z_cal, the focus at WD1), focused by hand, "
+            "then – when the run's chips have heights – Z moved and focused by hand again until the beam is in focus "
+            "at their WD (the mean of WD2 / WD2x); the stage goes back to Z_cal afterwards.  One image of its "
             "square grid over the whole field of view, at ≤ 0.1 µm pixels (5000 × 5000 for a 500 µm field).  The "
             "fit gives the beam's X / Y scale, shear and pincushion distortion; valid for the field size, at any WD.")
         info.setWordWrap(True)
@@ -908,17 +949,15 @@ class OpEditor(QtWidgets.QWidget):
         self._cfg_spin(f, "refuse a fit worse than", "max_rms_um", 1e3, lo=1, hi=5000, decimals=0, suffix=" nm",
                        step=10)
         self._cfg_spin(f, "low-pass", "filter_periods", lo=0.5, hi=20, decimals=1, suffix=" periods", step=0.5)
-        mf = QtWidgets.QCheckBox("confirm the focus by hand first, at")
-        mf.setChecked(bool(op.config.manual_focus))
-        mf.setToolTip("before the image: zoom in on the grid (the focus at WD1 – it should be very close) and wait for "
-                      "you to focus and stigmate; the WD then is WD1 from there on")
         mm = mag_combo(op.config.focus_magnification, lambda m: self._cfg("focus_magnification", int(m)))
-        mm.setEnabled(mf.isChecked())
-        mf.toggled.connect(lambda on: (self._cfg("manual_focus", bool(on)), mm.setEnabled(on)))
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(mf)
-        row.addWidget(mm, 1)
-        f.addRow(row)
+        mm.setToolTip("each focus by hand: zoomed in on the grid at this magnification (the focus at WD1, or at the "
+                      "chips' WD – it should be close); the WD then is WD1 / the one the beam is calibrated at")
+        self.focus_mag = mm
+        f.addRow("focus by hand at", mm)
+        it = self._int_spin(f, "focus tries at the chips' WD", "focus_iterations", 1, 20)
+        it.setToolTip("Z moved and focused by hand at most this many times to bring the focus to the chips' WD "
+                      "(within depth of focus / 4, at least 4 fine-focus steps); more: the step fails")
+        self.focus_tries = it
         ru = QtWidgets.QCheckBox("use a stored calibration of the field size (else measure)")
         ru.setChecked(op.reuse)
         ru.setToolTip("beam calibrations are stored per field size (litho.json, every accepted one); with this on "
@@ -930,6 +969,44 @@ class OpEditor(QtWidgets.QWidget):
         self.stored.setWordWrap(True)
         f.addRow(self.stored)
         self._stored_text()
+
+    def _beam_current(self, f, fixed: bool) -> None:
+        op = self.op
+        info = QtWidgets.QLabel("The stage goes to the Faraday cup's X / Y (Stage positions; Z is not moved), one "
+                                "image finds the cup's centre, the beam is parked there and the picoammeter read. "
+                                "The following Exposures calculate their dwell from that current.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#9aa")
+        f.addRow(info)
+        sk = QtWidgets.QCheckBox("skip: use the Column setting's beam current")
+        sk.setChecked(op.skip)
+        sk.toggled.connect(lambda on: self._set("skip", bool(on)))
+        f.addRow(sk)
+        s = _spin(op.view_um, 1, 5000, 1, " µm", 5)
+        s.setToolTip("width of the image the cup is found in (the cup must be fully inside)")
+        s.valueChanged.connect(lambda v: self._set("view_um", float(v)))
+        f.addRow("image width", s)
+        px = QtWidgets.QSpinBox()
+        px.setRange(16, 4096)
+        px.setValue(op.pixels)
+        px.setSuffix(" px")
+        px.setKeyboardTracking(False)
+        px.valueChanged.connect(lambda v: self._set("pixels", int(v)))
+        f.addRow("image", px)
+        st = _spin(op.settle_s, 0, 60, 2, " s", 0.1)
+        st.valueChanged.connect(lambda v: self._set("settle_s", float(v)))
+        f.addRow("settle", st)
+        n = QtWidgets.QSpinBox()
+        n.setRange(1, 1000)
+        n.setValue(op.samples)
+        n.setKeyboardTracking(False)
+        n.valueChanged.connect(lambda v: self._set("samples", int(v)))
+        f.addRow("readings averaged", n)
+        fc = next((p for p in (self.positions() or {}).values() if getattr(p, "role", "") == "faraday"), None)
+        lab = QtWidgets.QLabel(f"Faraday cup at ({fc.x:.1f}, {fc.y:.1f}) µm" if fc is not None
+                               else "the Faraday cup's position is not recorded (Stage positions)")
+        lab.setStyleSheet("color:#9aa" if fc is not None else "color:#f88")
+        f.addRow(lab)
 
     def _stored_text(self) -> None:
         """What is stored for the schedule's field size (and what the step will do)."""
@@ -975,11 +1052,19 @@ class OpEditor(QtWidgets.QWidget):
         pr.setToolTip("a beam preset of the microscope module (Microscope → Beam presets…)")
         pr.currentIndexChanged.connect(lambda _: self._set("preset", pr.currentData()))
         f.addRow("beam", pr)
-        cs = _spin(op.current_pa or 0.0, 0, 1e6, 2, " pA", 10)
-        cs.setSpecialValueText("unknown")
-        cs.setToolTip("nominal beam current: only for the dose readout of the fields")
-        cs.valueChanged.connect(lambda val: self._set("current_pa", float(val) or None))
-        f.addRow("nominal current", cs)
+        if self.column_measured(op):
+            cs = QtWidgets.QLineEdit("Using measured value")
+            cs.setEnabled(False)
+            cs.setToolTip("the Measure beam current step after this one measures the beam current: the Exposures "
+                          "calculate their dwell from it (skip that step to use a current typed here)")
+        else:
+            cs = _spin(op.current_pa, 0, 1e6, 2, " pA", 10)
+            cs.setToolTip("beam current the following Exposures calculate their dwell from (dose · step² / I); "
+                          "0 pA: not set – an Exposure cannot run" + ("" if first else
+                          ".  With 'Keep as is', 0 keeps the current in force"))
+            cs.valueChanged.connect(lambda val: self._set("current_pa", float(val)))
+        self.current_field = cs
+        f.addRow("beam current", cs)
         if not first:
             note = QtWidgets.QLabel("The field size is the schedule's (the first Column setting).")
             note.setStyleSheet("color:#9aa")
@@ -1057,7 +1142,9 @@ class OpEditor(QtWidgets.QWidget):
                                        "uniform (factor 1); otherwise factor = datatype / 1000 (2/500 → 0.500); "
                                        "datatype 0 on such a layer is dose 0 (not written)")
             f.addRow("dose factor", self.dose_label)
-            d = self._spin_for(f, "dwell / point", "dwell_us", lo=0.001, hi=1e6, decimals=3, suffix=" µs", step=0.1)
+            d = self._spin_for(f, "dose", "dose_uC_cm2", lo=0.001, hi=1e6, decimals=2, suffix=" µC/cm²", step=10)
+            d.setToolTip("area dose (× the dose factor of the GDS datatype); the dwell per point is calculated from "
+                         "the beam current: dwell = dose · step² / I")
             st = self._spin_for(f, "point step", "step_nm", lo=0.1, hi=1e5, decimals=2, suffix=" nm", step=1)
             d.valueChanged.connect(self._readout)
             st.valueChanged.connect(self._readout)
@@ -1148,7 +1235,9 @@ class OpEditor(QtWidgets.QWidget):
     def _readout(self, *_):
         op = self.op
         if isinstance(op, Exposure) and self.readout is not None:
-            self.readout.setText(dose_readout(op.dwell_us, op.step_nm, self.current_for(op)))
+            cur, measured = self.current_for(op)
+            self.readout.setText(dose_readout(op.dose_uC_cm2, op.step_nm, cur, measured))
+            self.readout.setStyleSheet("color:#9aa" if measured or cur > 0 else "color:#f88")
 
     def _set_layers(self, text: str) -> None:
         try:
@@ -1266,6 +1355,7 @@ class ScheduleTab(QtWidgets.QWidget):
         m.addAction(Exposure.TITLE, lambda: self.add_op(self.new_exposure()))
         m.addAction(ColumnSetting.TITLE, lambda: self.add_op(ColumnSetting()))
         m.addAction(BeamCalibrationStep.TITLE, lambda: self.add_op(self._new_beamcal()))
+        m.addAction(BeamCurrentStep.TITLE, lambda: self.add_op(self._new_beam_current()))
         add.setMenu(m)
         self.add_menu = m
         self.b_add = add
@@ -1476,6 +1566,14 @@ class ScheduleTab(QtWidgets.QWidget):
         from ..beamcal import BeamCalConfig
 
         return BeamCalibrationStep(config=BeamCalConfig.from_dict(self.schedule[1].config.to_dict()))
+
+    def _new_beam_current(self) -> BeamCurrentStep:
+        from ..schedule import op_from_dict
+
+        fixed = self.schedule[2]
+        op = op_from_dict(fixed.to_dict())
+        op.skip, op.label, op.enabled = False, "", True
+        return op
 
     # ---------------------------------------------------------------- edits
     def add_op(self, op: Operation) -> None:
