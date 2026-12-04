@@ -51,6 +51,11 @@ easyebl --open litho     # bring this forward: sem, eds, litho (tabs) or microsc
 python -m easyebl        # the same as easyebl
 ```
 
+While it starts, a **splash screen** shows the easyEBL logo and, in a line at the bottom, each step:
+the DAQ, the EDS, the microscope and the picoammeter as they are opened (with the device from the
+configuration, e.g. "Connecting to the microscope (COM4)…"; a device that fails is reported and the
+start goes on), then the windows being built.  It closes when the main window shows.
+
 It opens the **main window** (laid out for a 1920 × 1080 screen, one font size throughout) – the one
 window of the program, which runs in the foreground:
 
@@ -503,8 +508,10 @@ image*).  It shows:
   to 50 × 50 µm or less, only the points in the region shown – computed again as it moves; above
   400 000 points every n-th is drawn);
 - the **sample stage** (*Show Stage*, on by default): the mount as a thin grey circle, centred where
-  it is under the beam – stage (60 mm, 25 mm).  *Stage → Sample stage…* chooses it: 15mm Hitachi
-  mount (default), 40mm Hitachi mount, 150mm Wafer mount (all round) or none; kept in litho.json.
+  it is under the beam – stage (60 mm, 25 mm).  The stage list next to *Show Stage* in the toolbar
+  chooses it (or *No stage*); *Stage → Sample stages…* configures the list (name, diameter; all
+  round) – at first 15mm Hitachi mount (chosen), 40mm Hitachi mount, 150mm Wafer mount.  Kept in
+  litho.json.
   Display only: no effect on exposure, and not part of *Zoom to all*;
 - the alignment markers (Global: magenta, Local: cyan);
 - the named stage positions, and the stage with its current field of view: the full deflection

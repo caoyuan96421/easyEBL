@@ -410,8 +410,12 @@ class EasyEBLApp(QtCore.QObject):
         self.timer.timeout.connect(self.refresh_status)
 
     # ------------------------------------------------------------------ lifecycle
-    def start(self) -> "EasyEBLApp":
-        self.backend.start()
+    def start(self, progress=None) -> "EasyEBLApp":
+        """Open the hardware and show the main window; *progress* (text) reports each step (the
+        splash screen)."""
+        self.backend.start(progress=progress)
+        if progress is not None:
+            progress("Building the windows…")
         self.main.build()
         self.main.restore_layout()
         self._wire_backend()

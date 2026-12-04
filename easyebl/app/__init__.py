@@ -129,6 +129,11 @@ def main(argv=None) -> int:
     font = app.font()  # one font size everywhere (small enough for a 1080p screen)
     font.setPointSizeF(UI_POINT_SIZE)
     app.setFont(font)
+    from ..gui.splash import Splash
+
+    splash = Splash()  # the logo and each step of the start, until the main window shows
+    splash.show()
+    splash.step("Reading the configuration…")
     config = SystemConfig.load(args.config)
     if args.sim:
         config = config.as_simulated()
@@ -137,9 +142,11 @@ def main(argv=None) -> int:
     from .config import default_config_path
 
     layout = os.path.join(os.path.dirname(args.config or default_config_path()), "mainwindow.ini")
+    splash.step("Loading the settings…")
     ui = EasyEBLApp(config, persistent=not args.sim, layout_path=layout)
     server = _listen(name, ui)
-    ui.start()
+    ui.start(progress=splash.step)
+    splash.finish(ui.main)
     for k in opens:
         ui.open(k)
     try:

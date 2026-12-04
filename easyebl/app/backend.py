@@ -81,17 +81,37 @@ class SystemBackend:
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ start / stop
-    def start(self) -> "SystemBackend":
-        """Open everything the configuration names; failures are recorded per component."""
+    def start(self, progress=None) -> "SystemBackend":
+        """Open everything the configuration names; failures are recorded per component.
+        *progress*: called with a line of text before each component (and after a failure) – the
+        splash screen shows it."""
         with self._lock:
             if self.started:
                 return self
             self.started = True
-            self._open_daq()
-            self._open_eds()
-            self._open_microscope()
-            self._open_picoammeter()
+            for key, name, text, fn in self.start_steps():
+                if text and progress is not None:
+                    progress(text)
+                fn()
+                if key in self.errors and progress is not None:
+                    progress(f"{name}: failed – {self.errors[key]}")
             return self
+
+    def start_steps(self) -> list:
+        """[(component key, name, progress text, open function)] in the order :meth:`start` opens
+        them (no text: nothing configured to open)."""
+        c = self.config
+        daq = "simulated" if c.daq.simulated else c.daq.device
+        mca = {"dp5": "DP5", "mock": "simulated"}.get(c.eds.mca)
+        port = c.microscope.port
+        mic = None if port == "none" else ("simulated" if port == "sim" else port)
+        pico = {"keithley486": f"Keithley 486, {c.picoammeter.resource}", "sim": "simulated"}.get(c.picoammeter.kind)
+        return [("daq", "DAQ", f"Opening the DAQ ({daq})…", self._open_daq),
+                ("eds", "EDS", f"Opening the EDS ({mca})…" if mca else "", self._open_eds),
+                ("microscope", "Microscope", f"Connecting to the microscope ({mic})…" if mic else "",
+                 self._open_microscope),
+                ("picoammeter", "Picoammeter", f"Opening the picoammeter ({pico})…" if pico else "",
+                 self._open_picoammeter)]
 
     def _fail(self, key: str, e: BaseException) -> None:
         self.errors[key] = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__

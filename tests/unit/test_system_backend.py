@@ -52,3 +52,22 @@ def test_a_failing_device_does_not_stop_the_others(tmp_path):
         assert not b.microscope.connected and b.engine is not None
     finally:
         b.close()
+
+
+def test_start_reports_each_step(tmp_path):
+    """The splash screen's text: one line per component the configuration opens, in order; a failure
+    is reported after its step."""
+    c = SystemConfig()
+    c.microscope.port = "COM_DOES_NOT_EXIST"
+    c.picoammeter.kind = "none"
+    seen = []
+    b = SystemBackend(c, eds_settings_path=str(tmp_path / "eds.json")).start(progress=seen.append)
+    try:
+        assert seen[:3] == ["Opening the DAQ (simulated)…", "Opening the EDS (simulated)…",
+                            "Connecting to the microscope (COM_DOES_NOT_EXIST)…"]
+        assert seen[3].startswith("Microscope: failed – ") and len(seen) == 4  # no picoammeter configured
+    finally:
+        b.close()
+    hw = SystemBackend(SystemConfig.hardware(device="Dev2", port="COM7"))
+    texts = [t for _, _, t, _ in hw.start_steps()]
+    assert texts[0] == "Opening the DAQ (Dev2)…" and texts[2] == "Connecting to the microscope (COM7)…"

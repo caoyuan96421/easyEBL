@@ -275,3 +275,23 @@ def test_only_the_four_subsystems():
     from easyebl.app.gui import SUBSYSTEMS
 
     assert [s.key for s in SUBSYSTEMS] == ["sem", "eds", "microscope", "litho"]
+
+
+def test_the_splash_screen(qtbot):
+    """The logo and one line per step of the start, closed when the main window shows."""
+    from easyebl.gui.splash import Splash, logo_pixmap
+
+    pm = logo_pixmap()
+    assert (pm.width(), pm.height()) == (480, 280) and not pm.toImage().isNull()
+    s = Splash()
+    qtbot.addWidget(s)
+    s.show()
+    s.step("Opening the DAQ (simulated)…")
+    s.step("Building the windows…")
+    assert s.messages == ["Opening the DAQ (simulated)…", "Building the windows…"]
+    assert s.message().strip() == "Building the windows…"  # the last step on screen
+    w = QtWidgets.QWidget()
+    qtbot.addWidget(w)
+    w.show()
+    s.finish(w)
+    qtbot.waitUntil(lambda: not s.isVisible())

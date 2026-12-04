@@ -74,7 +74,8 @@ class FieldSize:
         return cls(d["name"], d["magnification"], d["wd_mm"])
 
 
-#: the sample stages (mounts) the Litho window can outline: {name: diameter (mm)} – all round
+#: the sample stages (mounts) configured at first: {name: diameter (mm)} – all round (the list is
+#: edited in Stage → Sample stages… and kept in litho.json)
 SAMPLE_STAGES: dict = {"15mm Hitachi mount": 15.0, "40mm Hitachi mount": 40.0, "150mm Wafer mount": 150.0}
 #: the stage position (µm) a mount's centre is under the beam at
 SAMPLE_STAGE_CENTRE_UM: tuple = (60000.0, 25000.0)
@@ -136,6 +137,7 @@ class LithoSettings:
     fieldcals: dict = field(default_factory=dict)  # {field size name: FieldCalResult}
     fieldcal_config: FieldCalConfig = field(default_factory=FieldCalConfig)
     last_dir: str = ""
+    sample_stages: dict = field(default_factory=lambda: dict(SAMPLE_STAGES))  # {name: diameter mm}
     sample_stage: str = "15mm Hitachi mount"  # the mount outlined in the Litho window ("": none)
     show_stage: bool = True  # Show Stage (toolbar)
     path: str = field(default="", repr=False, compare=False)
@@ -322,7 +324,8 @@ class LithoSettings:
                 "fieldcals": {k: v.to_dict() for k, v in self.fieldcals.items()},
                 "fieldcal_config": self.fieldcal_config.to_dict(),
                 "last_dir": self.last_dir,
-                "sample_stage": self.sample_stage, "show_stage": self.show_stage}
+                "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage,
+                "show_stage": self.show_stage}
 
     @classmethod
     def load(cls, path: str | None = None) -> "LithoSettings":
@@ -342,7 +345,8 @@ class LithoSettings:
                 ("fieldcals", lambda v: {str(k): FieldCalResult.from_dict(c) for k, c in v.items()}),
                 ("fieldcal_config", FieldCalConfig.from_dict),
                 ("last_dir", str),
-                ("sample_stage", lambda v: str(v) if str(v) in SAMPLE_STAGES else ""),
+                ("sample_stages", lambda v: {str(k): float(x) for k, x in v.items() if float(x) > 0}),
+                ("sample_stage", str),
                 ("show_stage", bool)):
             if key in d:
                 try:  # as stored: the sync to the selected field size comes after the migration below
@@ -350,6 +354,8 @@ class LithoSettings:
                 except (ValueError, KeyError, TypeError, AttributeError):
                     pass
         s._ensure_fixed()
+        if s.sample_stage not in s.sample_stages:
+            s.sample_stage = ""
         if s.field_size and s.find_field_size(s.field_size) is None:
             s.field_size = ""
         s._sync_wd1()

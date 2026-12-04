@@ -7,42 +7,103 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..coords import StageAxes
 from .tabs import _selected_row, _spin, _table
 
-__all__ = ["SampleStageDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
+__all__ = ["SampleStagesDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
 
 
-class SampleStageDialog(QtWidgets.QDialog):
-    """The sample stage (mount) Show Stage outlines – one of :data:`~easyebl.litho.settings.SAMPLE_STAGES`
-    or none.  Display only: no effect on exposure."""
+class SampleStagesDialog(QtWidgets.QDialog):
+    """The sample stages (mounts) the toolbar's stage list offers: name and diameter (mm), all round,
+    centred under the beam at :data:`~easyebl.litho.settings.SAMPLE_STAGE_CENTRE_UM`.  :meth:`value`
+    is the edited ``{name: diameter mm}`` (ValueError for a bad row).  Display only."""
 
-    def __init__(self, current: str = "", parent=None):
+    COLS = ["Name", "Diameter (mm)"]
+
+    def __init__(self, stages: dict, parent=None):
         super().__init__(parent)
-        from ..settings import SAMPLE_STAGE_CENTRE_UM, SAMPLE_STAGES
+        from ..settings import SAMPLE_STAGE_CENTRE_UM
 
-        self.setWindowTitle("Sample stage")
+        self.setWindowTitle("Sample stages")
         cx, cy = SAMPLE_STAGE_CENTRE_UM
-        info = QtWidgets.QLabel(f"Show Stage (toolbar) outlines the mount in grey; its centre is under the beam "
-                                f"at stage ({cx / 1000:g} mm, {cy / 1000:g} mm).  Display only: no effect on "
-                                "exposure.")
+        info = QtWidgets.QLabel(f"The stages the toolbar's stage list offers.  Show Stage outlines the chosen one in "
+                                f"grey, centred where it is under the beam: stage ({cx / 1000:g} mm, "
+                                f"{cy / 1000:g} mm).  Display only: no effect on exposure.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
-        self.group = QtWidgets.QButtonGroup(self)
-        self.buttons = {}
+        self.table = _table(self.COLS)
+        for n, d in stages.items():
+            self._add_row(n, d)
+        self.table.itemChanged.connect(self._update)
+        b_add = QtWidgets.QPushButton("Add")
+        b_add.clicked.connect(lambda: self._add_row(self._new_name(), 25.0))
+        b_del = QtWidgets.QPushButton("Delete")
+        b_del.clicked.connect(self._delete)
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(b_add)
+        h.addWidget(b_del)
+        h.addStretch(1)
+        self.msg = QtWidgets.QLabel()
+        self.msg.setStyleSheet("color:#f66")
+        self.bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        self.bb.accepted.connect(self.accept)
+        self.bb.rejected.connect(self.reject)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(info)
-        for name, label in [("", "None")] + [(n, f"{n}  (⌀ {d:g} mm)") for n, d in SAMPLE_STAGES.items()]:
-            b = QtWidgets.QRadioButton(label)
-            self.group.addButton(b)
-            self.buttons[name] = b
-            lay.addWidget(b)
-        self.buttons.get(current, self.buttons[""]).setChecked(True)
-        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
+        lay.addWidget(self.table, 1)
+        lay.addLayout(h)
+        lay.addWidget(self.msg)
+        lay.addWidget(self.bb)
+        self._update()
+        self.resize(460, 300)
 
-    def value(self) -> str:
-        """The chosen mount's name ("": none)."""
-        return next((n for n, b in self.buttons.items() if b.isChecked()), "")
+    def _new_name(self) -> str:
+        names = {self.table.item(r, 0).text() for r in range(self.table.rowCount())}
+        k = 1
+        while f"Stage {k}" in names:
+            k += 1
+        return f"Stage {k}"
+
+    def _add_row(self, name: str, diameter_mm: float) -> None:
+        self.table.blockSignals(True)
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(str(name)))
+        self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(f"{float(diameter_mm):g}"))
+        self.table.blockSignals(False)
+        self._update()
+
+    def _delete(self) -> None:
+        r = _selected_row(self.table)
+        if r >= 0:
+            self.table.removeRow(r)
+            self._update()
+
+    def value(self) -> dict:
+        out = {}
+        for r in range(self.table.rowCount()):
+            name = (self.table.item(r, 0).text() or "").strip()
+            if not name:
+                raise ValueError(f"Row {r + 1}: a name")
+            try:
+                d = float(self.table.item(r, 1).text())
+            except (ValueError, AttributeError) as e:
+                raise ValueError(f"Row {r + 1}: the diameter is a number in mm") from e
+            if not d > 0:
+                raise ValueError(f"Row {r + 1}: the diameter is above 0")
+            if name in out:
+                raise ValueError(f"Two stages are named {name!r}")
+            out[name] = d
+        return out
+
+    def _update(self, *_):
+        if not hasattr(self, "bb"):
+            return
+        try:
+            self.value()
+            self.msg.clear()
+            ok = True
+        except ValueError as e:
+            self.msg.setText(str(e))
+            ok = False
+        self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(ok)
 
 
 class StageAxesDialog(QtWidgets.QDialog):
