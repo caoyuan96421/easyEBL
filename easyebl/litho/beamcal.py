@@ -94,6 +94,7 @@ class BeamCalibration:
     created: str = field(default_factory=_now)
     position: object = None
     name: str = ""
+    typed: bool = False  # typed or edited in Field sizes… (not as measured)
 
     # ------------------------------------------------------------------ the map
     @property
@@ -144,12 +145,14 @@ class BeamCalibration:
         return float(self.distortion_at(self.field_um / math.sqrt(2.0)))
 
     def describe(self) -> str:
-        if self.is_identity:
+        if self.is_identity and not self.typed:
             return "identity (no beam calibration)"
         text = (f"sx {(self.sx - 1) * 1e6:+.0f} ppm, sy {(self.sy - 1) * 1e6:+.0f} ppm, "
                 f"shear {self.shear * 1e3:+.3f} mrad, k {self.k:.3g} µm⁻²")
         if self.field_um:
             text += f" ({self.edge_distortion_um() * 1e3:+.0f} nm at the corner)"
+        if self.typed:
+            return text + " (typed)"
         if self.rms_um:
             text += f", rms {self.rms_um * 1e3:.1f} nm"
         return text

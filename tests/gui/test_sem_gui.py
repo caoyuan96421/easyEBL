@@ -470,3 +470,29 @@ def test_corrected_view(qtbot, sem):
         assert v._field_at(inner) is not None
     w.set_corrected_view(None)
     assert v.display_transform() is None and w.l_corr.text() == "Raw view (beam)"
+
+
+def test_a_pick_near_the_field_edge_centres_there_and_narrows_the_scan(qtbot, sem):
+    """Centring pick (marker alignment): a click near the field edge moves the scan centre right there
+    and narrows the scan to fit – it does not stop short; away from the edge the asked width is back."""
+    eng = sem.engine
+    half = eng.calibration.field_size_um / 2.0
+    cfg = eng.center_and_fit((half - 1.0, 0.0), 20.0)  # a predicted mark near the edge
+    assert cfg.center_um == pytest.approx((half - 1.0, 0.0)) and cfg.width_um <= 2.0 + 1e-6
+    picked = []
+    sem.request_pick("a mark", picked.append, targets=[(half - 1.0, 0.0)], width_um=20.0)
+    assert sem._pick_clamped and "narrowed" in sem.l_pick.text()
+    sem._picked(half - 2.0, 0.0)
+    c = eng.config
+    assert c.center_um == pytest.approx((half - 2.0, 0.0)) and 2.5 < c.width_um <= 4.0 + 1e-6  # (the overscan)
+    sem._picked(0.0, 5.0)  # away from the edge: the asked width again
+    c = eng.config
+    assert c.center_um == pytest.approx((0.0, 5.0)) and c.width_um == pytest.approx(20.0)
+    assert not sem._pick_clamped and "narrowed" not in sem.l_pick.text()
+    sem._picked(half, half)  # the very corner: the smallest scan, just inside
+    c = eng.config
+    assert c.width_um == pytest.approx(eng.min_width_um()) and half - 0.2 < c.center_um[0] < half
+    sem.reset_pick()
+    assert eng.config.center_um == pytest.approx((half - 1.0, 0.0))
+    sem.confirm_pick()
+    assert picked == [pytest.approx((half - 1.0, 0.0))]

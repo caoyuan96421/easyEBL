@@ -800,21 +800,28 @@ class SEMWindow(QtWidgets.QMainWindow):
         bar.hide()
         return bar
 
-    def request_pick(self, prompt: str, callback, targets=(), centre: bool = True) -> None:
+    def request_pick(self, prompt: str, callback, targets=(), centre: bool = True,
+                     width_um: float | None = None) -> None:
         """Ask the user for a point: ``callback((x_um, y_um))`` with the field position, or
         ``callback(None)`` when cancelled (Esc, another request, window closed).  *targets* are drawn
         as magenta crosses (e.g. the predicted mark position).
 
-        *centre* (default): every click moves the scan centre there (beam shift, clamped to the
-        field) so the mark comes under the green centre cross, as often as wanted; *Confirm*
-        (Enter) answers the scan centre, *Reset* goes back to the first target.  Otherwise the
-        first click answers."""
+        *centre* (default): every click moves the scan centre there (beam shift; near the field edge
+        the scan narrows to fit rather than the centre stopping short) so the mark comes under the
+        green centre cross, as often as wanted; *Confirm*
+        (Enter) answers the scan centre, *Reset* goes back to the first target.  *width_um*: the scan
+        width asked for (default the current one; the scan may be narrower now near the edge).
+        Otherwise the first click answers."""
         self.cancel_pick()
         self._pick_cb = callback
         self._pick_centre = bool(centre)
         self._pick_home = tuple(map(float, targets[0])) if len(targets) else tuple(self.engine.config.center_um)
         self._pick_clicks = 0
         self._pick_clamped = False
+        now = float(self.engine.config.width_um)
+        self._pick_width = float(width_um) if width_um else now  # the width asked for
+        self._pick_set_width = now
+        self._pick_clamped = now < self._pick_width * (1 - 1e-6)
         self._pick_prompt = prompt
         self.view.pointPicked.connect(self._picked)
         hint = ("click the mark to centre it, again to refine · Enter confirms · Esc cancels" if centre
@@ -831,7 +838,8 @@ class SEMWindow(QtWidgets.QMainWindow):
         txt = (f"<b>{self._pick_prompt}</b><br>scan centre ({c[0]:+.3f}, {c[1]:+.3f}) µm · "
                f"({dx:+.3f}, {dy:+.3f}) µm from the prediction · {self._pick_clicks} click(s)")
         if self._pick_clamped:
-            txt += " · <span style='color:#fc6'>centre limited by the field edge</span>"
+            txt += (f" · <span style='color:#fc6'>scan narrowed to {self.engine.config.width_um:.3g} µm to fit the "
+                    "field</span>")
         self.l_pick.setText(txt)
 
     def _picked(self, x: float, y: float) -> None:
@@ -842,14 +850,23 @@ class SEMWindow(QtWidgets.QMainWindow):
                 cb((x, y))
             return
         try:
-            c = self.engine.set_beam_shift(x, y).center_um
+            self._pick_move(x, y)
         except Exception as e:  # noqa: BLE001
             self.notify(f"error: {e}")
             return
         self._pick_clicks += 1
-        self._pick_clamped = abs(c[0] - x) > 1e-6 or abs(c[1] - y) > 1e-6
-        self.fov.sync()
         self._update_pick_bar()
+
+    def _pick_move(self, x: float, y: float) -> None:
+        """The scan centre to (x, y) at the pick's width – narrowed where it would cross the field
+        edge (zoomed by hand meanwhile: that width from now on)."""
+        w = float(self.engine.config.width_um)
+        if abs(w - self._pick_set_width) > 1e-9 * max(w, 1.0):
+            self._pick_width = w  # zoomed by hand
+        cfg = self.engine.center_and_fit((x, y), self._pick_width)
+        self._pick_set_width = float(cfg.width_um)
+        self._pick_clamped = cfg.width_um < self._pick_width * (1 - 1e-6)
+        self.fov.sync()
 
     def confirm_pick(self) -> None:
         """(centring pick) Answer the scan centre."""
@@ -864,11 +881,9 @@ class SEMWindow(QtWidgets.QMainWindow):
         if getattr(self, "_pick_cb", None) is None:
             return
         try:
-            self.engine.set_beam_shift(*self._pick_home)
-            self.fov.sync()
+            self._pick_move(*self._pick_home)
         except Exception as e:  # noqa: BLE001
             self.notify(f"error: {e}")
-        self._pick_clamped = False
         self._update_pick_bar()
 
     def _end_pick(self):

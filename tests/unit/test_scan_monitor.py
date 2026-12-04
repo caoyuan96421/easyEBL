@@ -353,3 +353,26 @@ def test_nidaq_reports_generated_samples(monkeypatch):
     assert calls and calls == sorted(calls) and calls[-1] >= 9000
     assert tap.position() == (mgr.config.park_x_v, mgr.config.park_y_v, True)
     mgr.close()
+
+
+def test_the_rate_is_what_the_device_generates_not_what_was_written():
+    """A 1 s pre-fill written at once does not show as a burst: the rate is the device's generated
+    count over the last second; 0 once nothing is generated."""
+    tap = ScanTap(1 << 16)
+    tap.enabled = True
+    w = ScanMonitorWorker(tap, lambda f, s: None)
+    tap.begin_stream()
+    z = np.zeros(2_000_000, np.float32)
+    tap.push(z, z, np.zeros(len(z), bool))  # the pre-fill: 1 s at 2 MS/s, written in no time
+    assert w.output_rate(0.0) == 0.0
+    for k in range(1, 21):  # the device plays it at 2 MS/s
+        tap.set_generated(k * 100_000)
+        r = w.output_rate(k * 0.05)
+    assert r == pytest.approx(2e6)
+    tap.end_stream()
+    tap.begin_stream()  # a new stream counts on (its generated count starts again at 0)
+    tap.set_generated(100_000)
+    assert w.output_rate(1.05) == pytest.approx(2e6, rel=0.05)
+    for t in (1.5, 2.0, 2.6):  # idle
+        r = w.output_rate(t)
+    assert r == 0.0

@@ -682,6 +682,34 @@ class ImagingEngine:
             changes["height_um"] = cfg.height_um * w / cfg.width_um
         return self.update(**changes)
 
+    def center_and_fit(self, center_um, width_um: float | None = None) -> RasterConfig:
+        """The scan centred at *center_um* (µm, kept inside the field) at *width_um* (default the
+        current width) – narrowed where that scan would cross the field edge, so the centre is not
+        pulled away (as :meth:`set_beam_shift` / :meth:`set_field_of_view` do).  Never narrower than
+        :meth:`min_width_um`: right at the edge the centre moves in just enough for that."""
+        cfg = self.config
+        half = 0.5 * self.calibration.field_size_um
+        c = np.clip(np.asarray(center_um, float), -half, half)
+        w = min(max(float(cfg.width_um if width_um is None else width_um), self.min_width_um()),
+                self.max_width_um(cfg))
+        scale = (lambda w_: {"height_um": cfg.height_um * w_ / cfg.width_um} if cfg.height_um is not None else {})
+        trial = cfg.with_(width_um=w, center_um=(float(c[0]), float(c[1])), **scale(w))
+        if not self._fits(trial):
+            w_fit = self._fit_width(trial, w)
+            w = max(w_fit, self.min_width_um())
+            trial = cfg.with_(width_um=w, **scale(w))
+            if w_fit < self.min_width_um():  # at the very edge: the smallest scan, its centre just inside
+                lo, hi = 0.0, 1.0
+                for _ in range(30):
+                    mid = 0.5 * (lo + hi)
+                    if self._fits(trial.with_(center_um=tuple(c * mid))):
+                        lo = mid
+                    else:
+                        hi = mid
+                c = c * lo
+        changes = {"width_um": w, "center_um": (float(c[0]), float(c[1])), **scale(w)}
+        return self.update(**changes)
+
     def full_field(self) -> RasterConfig:
         """The whole field of view: largest scan, centred."""
         return self.set_field_of_view(self.max_width_um(), (0.0, 0.0))

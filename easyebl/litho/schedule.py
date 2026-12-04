@@ -2,7 +2,7 @@
 
 * **Field size** – one per schedule (in its first Column setting): a magnification and a nominal
   WD (:class:`~easyebl.litho.settings.FieldSize`).  A schedule runs only at the field size
-  selected in the Microscope window.
+  selected in the Microscope window (a run switches to it, asked first).
 * **Focus** – the stage Z stays at the calibration sample's ``Z_cal``; the focus (WD) does the
   rest: ``WD1`` on the calibration sample, ``WD2`` (or a plane through ``WD2x``) on a chip
   (:mod:`easyebl.litho.height`), all recorded with the stage at ``Z_cal``.
@@ -1095,6 +1095,11 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
     mag = fs.magnification if fs is not None else None
     field_um = float(field_at_1x_um) / (mag or 1000)
     cal_pos = _calibration_of(positions)
+    if cal_pos is not None and fs is not None and selected is not None and selected != fs.name:
+        # another field size selected now: the run switches to the schedule's (its Z, its nominal WD)
+        from dataclasses import replace as _replace
+
+        cal_pos = _replace(cal_pos, z_um=1000.0 * fs.wd_mm, wd_mm=fs.wd_mm)
     z_cal = cal_pos.z_um if cal_pos is not None else None
     cur, measured = 0.0, False
     beams = list(beamcals or [])
@@ -1128,14 +1133,11 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                         if fs.magnification not in MAGNIFICATIONS:
                             sp.warnings.append(f"field size {fs.name}: ×{fs.magnification:g} is not a magnification "
                                                f"the SEM accepts (nearest: ×{nearest_magnification(fs.magnification)})")
-                        if selected is not None and selected != fs.name:
-                            sp.warnings.append(f"the Microscope window is at field size {selected or 'none'!s}, not "
-                                               f"{fs.name}: the schedule cannot run")
                     w = calibration_problem(cal_pos)
                     if w:
                         sp.warnings.append(w)
                 elif find_beamcal(beams, cond) is None and not any(c.matches(cond, False) for c in beam_measured):
-                    sp.warnings.append(f"no beam calibration for {cond.describe()}: nominal beam")
+                    sp.warnings.append(f"no beam calibration for {cond.describe()} (an Exposure needs one)")
             elif isinstance(op, BeamCalibrationStep):
                 w = calibration_problem(cal_pos)
                 if w and not (op.reuse and find_beamcal(beams, cond) is not None):
@@ -1157,8 +1159,15 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                 bmat = stage_rotation(b, axes) if b is not None else axes.matrix
                 sp.calibrated, sp.beamcal, sp.condition, sp.stage_to_beam = ok, bc, cond, bmat
                 if not ok:
-                    sp.warnings.append(f"no field calibration for field size {schedule.field_size or '?'} "
-                                       "(Calibration → Field calibration…): nominal stage ↔ beam rotation")
+                    e = (f"no field calibration for field size {schedule.field_size or '?'}: measure it "
+                         "(Calibration → Field calibration…) or type its rotation (Field sizes…)")
+                    sp.errors.append(e)
+                    sp.warnings.append("ERROR: " + e)
+                if bc is None and not any(c.matches(cond, False) for c in beam_measured):
+                    e = (f"no beam calibration for {cond.describe()}: add a Beam calibration step or type it "
+                         "(Field sizes…)")
+                    sp.errors.append(e)
+                    sp.warnings.append("ERROR: " + e)
                 if op.array and not op.alignment_only and op.array_dose_factors()[0] < 0:
                     e = "the array's dose factors go below 0 (dose factor increment)"
                     sp.errors.append(e)

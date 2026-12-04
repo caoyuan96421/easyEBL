@@ -2,7 +2,7 @@
 field calibration."""
 from __future__ import annotations
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..coords import StageAxes
 from .tabs import _selected_row, _spin, _table
@@ -47,12 +47,20 @@ class MoveFieldsDialog(QtWidgets.QDialog):
 
     *anchors*: {key: (label, (x, y) | None)} – e.g. the first field's centre, the centre of the
     bbox of all fields, marker 1 of the first field with Global Align (None: not available).
-    *stage* / *click*: the current stage position and the clicked plot position (None: unknown)."""
+    *stage* / *click*: the current stage position and the clicked plot position (None: unknown).
 
-    def __init__(self, anchors: dict, stage=None, click=None, parent=None):
+    *Select on screen* (the Move group): the dialog closes with :attr:`PICK` – the window then picks a
+    point on the stage plot (snapping to the chip's polygons) and opens the dialog again with it
+    (*picked*, stage µm) and the choices as they were (*state*, from :meth:`state`)."""
+
+    PICK = 2  # exec() result: pick the reference point on screen
+
+    def __init__(self, anchors: dict, stage=None, click=None, parent=None, picked=None, state: dict | None = None):
         super().__init__(parent)
         self.setWindowTitle("Move pattern")
-        self.anchors = anchors
+        self.picked = None if picked is None else (float(picked[0]), float(picked[1]))
+        self.anchors = dict(anchors)
+        self.anchors["screen"] = ("Select on screen", self.picked)
         self.targets = {"stage": ("current stage position", stage), "click": ("the clicked position", click),
                         "abs": ("stage coordinate", None)}
         self.from_group = QtWidgets.QButtonGroup(self)
@@ -60,9 +68,16 @@ class MoveFieldsDialog(QtWidgets.QDialog):
         gf = QtWidgets.QGroupBox("Move")
         lf = QtWidgets.QVBoxLayout(gf)
         self.from_buttons = {}
-        for k, (label, pt) in anchors.items():
-            b = QtWidgets.QRadioButton(label + (f"  ({pt[0]:.2f}, {pt[1]:.2f})" if pt is not None else "  (none)"))
-            b.setEnabled(pt is not None)
+        for k, (label, pt) in self.anchors.items():
+            if k == "screen":
+                b = QtWidgets.QRadioButton(label + (f"  ({pt[0]:.2f}, {pt[1]:.2f})" if pt is not None else
+                                                    "  (click a point on the stage plot)"))
+                b.setToolTip("pick the reference point on the stage plot: a click snaps to the nearest corner or "
+                             "centre of the chip's polygons; Shift-click: the point itself; Esc: back")
+                b.clicked.connect(lambda *_: self.done(self.PICK))  # also when chosen already: pick again
+            else:
+                b = QtWidgets.QRadioButton(label + (f"  ({pt[0]:.2f}, {pt[1]:.2f})" if pt is not None else "  (none)"))
+                b.setEnabled(pt is not None)
             self.from_group.addButton(b)
             self.from_buttons[k] = b
             lf.addWidget(b)
@@ -88,17 +103,24 @@ class MoveFieldsDialog(QtWidgets.QDialog):
             b.toggled.connect(self._update)
         self.ax.valueChanged.connect(self._update)
         self.ay.valueChanged.connect(self._update)
-        for k, b in self.from_buttons.items():
-            if b.isEnabled():
-                b.setChecked(True)
-                pt = anchors[k][1]
-                self.ax.setValue(pt[0])
-                self.ay.setValue(pt[1])
-                break
-        for k in ("click", "stage", "abs"):
+        first = "screen" if self.picked is not None else next(
+            (k for k, b in self.from_buttons.items() if k != "screen" and b.isEnabled()), None)
+        if (state and self.picked is None and state.get("from") in self.from_buttons
+                and self.anchors[state["from"]][1] is not None):
+            first = state["from"]
+        if first is not None:
+            self.from_buttons[first].setChecked(True)
+            pt = self.anchors[first][1]
+            self.ax.setValue(pt[0])
+            self.ay.setValue(pt[1])
+        to = state.get("to") if state else None
+        for k in ((to,) if to in self.to_buttons else ()) + ("click", "stage", "abs"):
             if self.to_buttons[k].isEnabled():
                 self.to_buttons[k].setChecked(True)
                 break
+        if state and "abs" in state:
+            self.ax.setValue(state["abs"][0])
+            self.ay.setValue(state["abs"][1])
         self.bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         self.bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Move")
         self.bb.accepted.connect(self.accept)
@@ -109,6 +131,11 @@ class MoveFieldsDialog(QtWidgets.QDialog):
         lay.addWidget(self.shift)
         lay.addWidget(self.bb)
         self._update()
+
+    def state(self) -> dict:
+        """The choices (for opening the dialog again after Select on screen)."""
+        return {"from": self._key(self.from_buttons), "to": self._key(self.to_buttons),
+                "abs": (self.ax.value(), self.ay.value())}
 
     def _key(self, buttons: dict) -> str | None:
         return next((k for k, b in buttons.items() if b.isChecked()), None)
@@ -142,12 +169,11 @@ class MoveFieldsDialog(QtWidgets.QDialog):
 
 
 class MoveStageDialog(QtWidgets.QDialog):
-    """Move the stage to the clicked position, a marker of a chip, or a named stage position.
+    """Move the stage to the clicked position, a marker of a chip, or a named stage position – in X / Y
+    only (Z and the focus stay).
 
-    Every target is ``(label, (x, y), z, wd)`` in SCS µm: *z* the stage Z there (a chip: Z_cal; a
-    stage position: Z_cal + ΔZ; None: not known – Z stays) and *wd* the focus there (a chip: its
-    WD2; a stage position: WD1; None: the focus stays).  *click*: a target or None; *markers*:
-    {chip name: [targets]}; *positions*: [targets]; *chip*: the chip shown first."""
+    Every target is ``(label, (x, y))`` in SCS µm.  *click*: a target or None; *markers*: {chip name:
+    [targets]}; *positions*: [targets]; *chip*: the chip shown first."""
 
     def __init__(self, click=None, markers=None, positions=(), chip: str = "", parent=None):
         super().__init__(parent)
@@ -170,9 +196,6 @@ class MoveStageDialog(QtWidgets.QDialog):
         self.position = QtWidgets.QComboBox()
         for k, t in enumerate(self.positions):
             self.position.addItem(self._text(t), k)
-        self.focus = QtWidgets.QCheckBox("in focus: Z and the WD there (a chip: Z_cal and its WD2; a stage position: "
-                                         "Z_cal + ΔZ and WD1; else both stay)")
-        self.focus.setChecked(True)
         self.info = QtWidgets.QLabel()
         self.info.setWordWrap(True)
         f = QtWidgets.QGridLayout()
@@ -193,11 +216,10 @@ class MoveStageDialog(QtWidgets.QDialog):
         self.bb.rejected.connect(self.reject)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addLayout(f)
-        lay.addWidget(self.focus)
         lay.addWidget(self.info)
         lay.addWidget(self.bb)
         self.chip.currentIndexChanged.connect(self._fill_markers)
-        for w in (self.b_click, self.b_marker, self.b_position, self.focus):
+        for w in (self.b_click, self.b_marker, self.b_position):
             w.toggled.connect(self._update)
         self.marker.currentIndexChanged.connect(lambda *_: self._select(self.b_marker))
         self.position.currentIndexChanged.connect(lambda *_: self._select(self.b_position))
@@ -213,9 +235,8 @@ class MoveStageDialog(QtWidgets.QDialog):
 
     @staticmethod
     def _text(t) -> str:
-        label, (x, y), z, wd = t
-        return (f"{label}  ({x:.2f}, {y:.2f}" + (f", Z {z:.1f}" if z is not None else ", Z kept") + ") µm"
-                + (f", WD {wd:.4f} mm" if wd is not None else ""))
+        label, (x, y) = t[0], t[1]
+        return f"{label}  ({x:.2f}, {y:.2f}) µm"
 
     def _select(self, b) -> None:
         if b.isEnabled() and not b.isChecked():
@@ -231,7 +252,7 @@ class MoveStageDialog(QtWidgets.QDialog):
         self._update()
 
     def target(self):
-        """The chosen ``(label, (x, y), z, wd)`` or None."""
+        """The chosen ``(label, (x, y))`` or None."""
         if self.b_click.isChecked():
             return self.click
         if self.b_marker.isChecked():
@@ -244,14 +265,12 @@ class MoveStageDialog(QtWidgets.QDialog):
         return None
 
     def value(self):
-        """(x, y, z | None, wd | None) – stage µm, WD mm – or None."""
+        """(x, y) stage µm, or None."""
         t = self.target()
         if t is None:
             return None
-        (x, y), z, wd = t[1], t[2], t[3]
-        on = self.focus.isChecked()
-        return (float(x), float(y), None if z is None or not on else float(z),
-                None if wd is None or not on else float(wd))
+        x, y = t[1]
+        return float(x), float(y)
 
     def _update(self, *_):
         v = self.value()
@@ -259,28 +278,47 @@ class MoveStageDialog(QtWidgets.QDialog):
         if v is None:
             self.info.setText("nothing to move to")
         else:
-            self.info.setText(f"stage → ({v[0]:.2f}, {v[1]:.2f}) µm" + (f", Z {v[2]:.1f} µm" if v[2] is not None
-                                                                         else ", Z stays")
-                              + (f", WD {v[3]:.4f} mm" if v[3] is not None else ", the focus stays"))
+            self.info.setText(f"stage → ({v[0]:.2f}, {v[1]:.2f}) µm; Z and the focus stay")
+
+
+def _num(text: str) -> float:
+    """A calibration cell: a number, or NaN (empty / "NaN": not set)."""
+    t = (text or "").strip()
+    return float("nan") if t == "" or t.lower() == "nan" else float(t)
 
 
 class FieldSizesDialog(QtWidgets.QDialog):
     """The exposure field sizes: name, magnification and nominal WD (the Microscope window selects one;
-    a schedule has one).  :meth:`value` is the edited list of
-    :class:`~easyebl.litho.settings.FieldSize` (ValueError for a bad row)."""
+    a schedule has one), with the calibrations of each: the field calibration's rotation and the
+    beam calibration's sx, sy and shear – shown, and typed here (NaN: not set; an Exposure needs
+    both).  :meth:`value` is the edited list of :class:`~easyebl.litho.settings.FieldSize`,
+    :meth:`calibrations` the field and beam calibrations to store (ValueError for a bad row)."""
 
-    def __init__(self, sizes, field_at_1x_um: float | None = None, parent=None):
+    COLS = ["Name", "Magnification", "Nominal WD (mm)", "Field (µm)", "Field cal rot (mrad)", "Beam sx", "Beam sy",
+            "Beam shear (mrad)"]
+    C_ROT, C_SX, C_SY, C_SHEAR = 4, 5, 6, 7
+    _ORIG = QtCore.Qt.UserRole  # on the Name item: the field size's name when the dialog opened
+    _BASE = QtCore.Qt.UserRole + 1  # on a calibration item: its text as stored (unchanged: kept as is)
+
+    def __init__(self, sizes, field_at_1x_um: float | None = None, parent=None, fieldcals: dict | None = None,
+                 beamcals=None, axes: StageAxes | None = None):
         super().__init__(parent)
         self.setWindowTitle("Field sizes")
         self.k = field_at_1x_um
-        info = QtWidgets.QLabel("Each field size sets the magnification; selecting it in the Microscope window also sets "
-                                "the focus and the stage Z to its nominal WD.  The calibrations are kept per field size.")
+        self.fieldcals = dict(fieldcals or {})
+        self.beamcals = list(beamcals or [])
+        self.axes = axes or StageAxes()
+        info = QtWidgets.QLabel(
+            "Each field size sets the magnification; selecting it in the Microscope window also sets the focus and "
+            "the stage Z to its nominal WD (no calibration needed).  The calibrations are kept per field size: the "
+            "field calibration's rotation (stage ↔ beam) and the beam calibration (sx, sy, shear).  NaN: not set – "
+            "an Exposure needs both: measure them, or type them here.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
-        self.table = _table(["Name", "Magnification", "Nominal WD (mm)", "Field (µm)"])
-        self.table.itemChanged.connect(self._update)
+        self.table = _table(self.COLS)
+        self.table.itemChanged.connect(self._changed)
         for s_ in sizes:
-            self._add_row(s_.name, s_.magnification, s_.wd_mm)
+            self._add_row(s_.name, s_.magnification, s_.wd_mm, orig=s_.name)
         b_add = QtWidgets.QPushButton("Add")
         b_add.clicked.connect(lambda: self._add_row("new", 1000, 15.0))
         b_del = QtWidgets.QPushButton("Delete")
@@ -302,18 +340,63 @@ class FieldSizesDialog(QtWidgets.QDialog):
         lay.addWidget(self.msg)
         lay.addWidget(self.bb)
         self._update()
-        self.resize(560, 320)
+        self.resize(900, 340)
 
-    def _add_row(self, name, mag, wd) -> None:
+    # ---------------------------------------------------------------- rows
+    def _add_row(self, name, mag, wd, orig: str | None = None) -> None:
         self.table.blockSignals(True)
         r = self.table.rowCount()
         self.table.insertRow(r)
-        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", "")):
+        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", "", "", "", "", "")):
             it = QtWidgets.QTableWidgetItem(v)
             if c == 3:
                 it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
             self.table.setItem(r, c, it)
+        self.table.item(r, 0).setData(self._ORIG, orig)
+        self._load_cals(r)
         self.table.blockSignals(False)
+        self._update()
+
+    def _stored(self, r: int):
+        """(field calibration, beam calibration) stored for row *r*: its field size as opened, at the
+        row's magnification (None: none)."""
+        from ..fieldcal import Condition
+        from ..schedule import find_beamcal
+
+        orig = self.table.item(r, 0).data(self._ORIG)
+        try:
+            mag = float(int(float(self.table.item(r, 1).text())))
+        except (ValueError, AttributeError):
+            return None, None
+        if not orig:
+            return None, None
+        cond = Condition(mag, None, None, orig)
+        fc = self.fieldcals.get(orig)
+        if fc is not None and not fc.valid_for(cond):
+            fc = None
+        return fc, find_beamcal(self.beamcals, cond)
+
+    def _load_cals(self, r: int) -> None:
+        """Show what is stored for row *r* (at its magnification)."""
+        fc, bc = self._stored(r)
+        vals = {self.C_ROT: f"{fc.rotation_mrad(self.axes):.4f}" if fc is not None else "NaN",
+                self.C_SX: f"{bc.sx:.7f}" if bc is not None else "NaN",
+                self.C_SY: f"{bc.sy:.7f}" if bc is not None else "NaN",
+                self.C_SHEAR: f"{bc.shear * 1e3:.4f}" if bc is not None else "NaN"}
+        tips = {self.C_ROT: "field calibration: " + (fc.describe(self.axes) if fc is not None else "none (NaN)"),
+                self.C_SX: "beam calibration: " + (bc.describe() if bc is not None else "none (NaN)")}
+        tips[self.C_SY] = tips[self.C_SHEAR] = tips[self.C_SX]
+        for c, v in vals.items():
+            it = self.table.item(r, c)
+            it.setText(v)
+            it.setData(self._BASE, v)
+            it.setToolTip(tips[c])
+
+    def _changed(self, item) -> None:
+        if item.column() == 1:  # another magnification: its calibrations
+            self.table.blockSignals(True)
+            self._load_cals(item.row())
+            self.table.blockSignals(False)
         self._update()
 
     def _delete(self) -> None:
@@ -322,6 +405,7 @@ class FieldSizesDialog(QtWidgets.QDialog):
             self.table.removeRow(r)
             self._update()
 
+    # ---------------------------------------------------------------- values
     def value(self) -> list:
         from ..schedule import MAGNIFICATIONS
         from ..settings import FieldSize
@@ -345,6 +429,74 @@ class FieldSizesDialog(QtWidgets.QDialog):
             raise ValueError("two field sizes have the same name")
         return out
 
+    def _cell(self, r: int, c: int) -> tuple[bool, float]:
+        """(changed, value) of a calibration cell."""
+        it = self.table.item(r, c)
+        try:
+            v = _num(it.text())
+        except ValueError as e:
+            raise ValueError(f"row {r + 1}: {self.COLS[c]} is a number or NaN") from e
+        return it.text().strip() != (it.data(self._BASE) or ""), v
+
+    def calibrations(self) -> tuple[dict, list]:
+        """({field size name: FieldCalResult}, [BeamCalibration]) to store: renamed field sizes keep
+        theirs; a typed value sets (or edits) one, NaN removes it; an unchanged cell keeps it as is."""
+        import math
+        from dataclasses import replace
+
+        from ..beamcal import BeamCalibration
+        from ..fieldcal import Condition, FieldCalResult
+
+        sizes = self.value()
+        rows = [(r, self.table.item(r, 0).data(self._ORIG), sizes[r]) for r in range(len(sizes))]
+        rename = {o: f.name for _, o, f in rows if o and o != f.name}
+
+        def renamed(cond):
+            if cond is None or cond.field_size not in rename:
+                return cond
+            return Condition(cond.magnification, cond.preset, cond.wd_mm, rename[cond.field_size])
+
+        taken = {f.name for f in sizes}
+        fcs = {}
+        kept = {o for _, o, _ in rows if o}
+        for name, fc in self.fieldcals.items():
+            if name in rename:
+                fcs[rename[name]] = replace(fc, condition=renamed(fc.condition))
+            elif name in kept or name not in taken:  # unchanged, or a deleted field size's (kept)
+                fcs.setdefault(name, fc)
+        bcs = [replace(b, condition=renamed(b.condition))
+               if getattr(getattr(b, "condition", None), "field_size", None) in rename else b for b in self.beamcals]
+        for r, _, f in rows:
+            cond = Condition(float(f.magnification), None, None, f.name)
+            field_um = self.k / f.magnification if self.k else 0.0
+            ch, rot = self._cell(r, self.C_ROT)
+            if ch:
+                cur = fcs.get(f.name)
+                if math.isnan(rot):
+                    fcs.pop(f.name, None)
+                elif cur is not None and cur.valid_for(cond):
+                    fcs[f.name] = cur.with_rotation(rot, self.axes, replace(cur.condition, field_size=f.name))
+                else:
+                    fcs[f.name] = FieldCalResult.typed_rotation(rot, self.axes, cond, field_um)
+            cells = [self._cell(r, c) for c in (self.C_SX, self.C_SY, self.C_SHEAR)]
+            if not any(c for c, _ in cells):
+                continue
+            sx, sy, sh = (v for _, v in cells)
+            same = [b for b in bcs if getattr(b, "condition", None) is not None and b.condition.field_size == f.name
+                    and b.condition.matches(cond, preset=False)]
+            ids = {id(b) for b in same}
+            if all(math.isnan(v) for v in (sx, sy, sh)):
+                bcs = [b for b in bcs if id(b) not in ids]
+                continue
+            if any(math.isnan(v) for v in (sx, sy, sh)):
+                raise ValueError(f"row {r + 1}: type the beam sx, sy and shear together (or NaN in all three)")
+            if not (sx > 0 and sy > 0):
+                raise ValueError(f"row {r + 1}: the beam sx and sy are above 0")
+            base = same[-1] if same else BeamCalibration(condition=cond, field_um=field_um)
+            new = replace(base, sx=sx, sy=sy, shear=sh * 1e-3, typed=True)
+            bcs = [b for b in bcs if id(b) not in ids] + [new]
+        return fcs, bcs
+
     def _update(self, *_):
         if not hasattr(self, "bb"):  # still being built
             return
@@ -356,9 +508,13 @@ class FieldSizesDialog(QtWidgets.QDialog):
             except (ValueError, AttributeError, ZeroDivisionError):
                 f = "?"
             self.table.item(r, 3).setText(f)
+            for c in (self.C_ROT, self.C_SX, self.C_SY, self.C_SHEAR):
+                it = self.table.item(r, c)
+                nan = it.text().strip().lower() in ("", "nan")
+                it.setForeground(QtGui.QColor("#888") if nan else self.table.palette().text())
         self.table.blockSignals(False)
         try:
-            self.value()
+            self.calibrations()
             self.msg.clear()
             ok = True
         except ValueError as e:

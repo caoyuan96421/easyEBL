@@ -178,6 +178,16 @@ POS = {"Calibration sample": StagePosition("Calibration sample", 1000.0, 1000.0,
        "Faraday cup": StagePosition("Faraday cup", *CUP, role="faraday")}
 
 
+def _nominal_fieldcal():
+    from easyebl.litho.fieldcal import FieldCalResult
+    from easyebl.litho.coords import S3000_AXES
+
+    return FieldCalResult(S3000_AXES.matrix, Condition(1000.0, None, 15.0, "100 µm"), 100.0, (0.0, 0.0), 0.0, 9)
+
+
+CAL = _nominal_fieldcal()  # an Exposure needs a field calibration (the nominal rotation)
+
+
 def _schedule(gds, current=0.0, skip=False):
     s = Schedule([ColumnSetting(field_size="100 µm")], chips=[Chip("A", ORIGIN)])
     s[1].reuse = True
@@ -214,17 +224,17 @@ def test_plan_errors_without_a_current(frac_gds):
     lib = PatternLibrary()
     bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
     s = _schedule(frac_gds, current=0.0, skip=True)
-    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
+    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
     assert any("no beam current" in e for e in ps[3].errors)
     s[2].current_pa = 120.0
-    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
+    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
     assert not ps[3].errors and ps[3].current_pa == 120.0 and not ps[3].measured
     s[2].skip = False  # measured: no error, also with 0 pA typed
     s[2].current_pa = 0.0
-    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
+    ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
     assert not ps[3].errors and ps[3].measured
     no_cup = {k: v for k, v in POS.items() if v.role != "faraday"}
-    ps = plan(s, 1e5, library=lib, positions=no_cup, field_sizes=SIZES, beamcals=bc)
+    ps = plan(s, 1e5, library=lib, positions=no_cup, field_sizes=SIZES, calibration=CAL, beamcals=bc)
     assert any("Faraday cup" in e for e in ps[2].errors)
 
 
@@ -233,7 +243,7 @@ def test_measure_beam_current_then_expose(frac_gds):
     hw = SimulatedHardware(start=ORIGIN, cup_at=((CUP[0] + 4.0, CUP[1] - 3.0), 6.0), beam_current_a=250e-12)
     events = []
     s = _schedule(frac_gds)
-    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
+    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES, calibration=CAL,
                        on_event=lambda k, d: events.append((k, d)))
     assert r.run() == "done", r.states
     # the stage at the cup's X / Y (Z not moved), one image, the beam parked at the cup's centre
@@ -251,18 +261,18 @@ def test_measure_beam_current_then_expose(frac_gds):
     # no cup where the beam is parked: the step fails, nothing is written
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
-                       field_sizes=SIZES)
+                       field_sizes=SIZES, calibration=CAL)
     assert r.run() == "failed" and r.states[2] == "failed" and not hw.exposures
     # skipped: the typed current; none: the Exposure fails
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds, current=0.0, skip=True), hw, library=PatternLibrary(), positions=POS,
-                       beamcals=bc, field_sizes=SIZES)
+                       beamcals=bc, field_sizes=SIZES, calibration=CAL)
     assert r.run() == "failed" and r.states[2] == "skipped" and r.states[3] == "failed" and not hw.exposures
     # a run after the fixed steps uses the current measured last
     hw = SimulatedHardware(start=ORIGIN, start_z=15000.0)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
-                       field_sizes=SIZES)
+                       field_sizes=SIZES, calibration=CAL)
     assert r.run(3) == "failed"  # nothing measured yet
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
-                       field_sizes=SIZES, measured_pa=90.0)
+                       field_sizes=SIZES, calibration=CAL, measured_pa=90.0)
     assert r.run(3) == "done" and r.current_pa == 90.0

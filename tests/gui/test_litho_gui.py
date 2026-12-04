@@ -72,6 +72,13 @@ def _stored_beamcal(win, mag=500.0, fs="250 µm"):
     win.settings.set_beamcal(BeamCalibration(condition=Condition(mag, None, WD1, fs)))
 
 
+def _typed_fieldcal(st, axes, mag=500.0, fs="250 µm", rotation_mrad=0.0):
+    """A typed field calibration of field size *fs* (an Exposure needs one): the nominal rotation."""
+    from easyebl.litho.fieldcal import FieldCalResult
+
+    st.fieldcals[fs] = FieldCalResult.typed_rotation(rotation_mrad, axes, Condition(float(mag), None, None, fs))
+
+
 def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     tab = win.tab_schedule
     assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == ["Stage Positions", "Chips",
@@ -130,11 +137,13 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     win.schedule[1].reuse = True
     win.schedule[2].skip, win.schedule[2].current_pa = True, 100.0  # no Faraday cup here: the typed current
     _stored_beamcal(win)
+    _typed_fieldcal(win.settings, win.axes)
+    win.replan()
     win.set_chip_height("Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC))
     win.hw.stage = win.hw.readback = np.array(ORIGIN)
     win.hw.stage_noise = 0.0
     win.hw.calls.clear()
-    assert win.run(confirm=False)
+    assert win.run(confirm=False), win.run_problems(0)
     assert win.wait(30)
     assert tab.states == ["done", "done", "skipped", "done"], win.log_box.toPlainText()
     assert len(win.hw.exposures) == 9 and "9 of 9 field(s) exposed" in tab.table.item(3, 0).toolTip()
@@ -229,7 +238,7 @@ def test_editor_types_chips_and_warnings(win, demo):
     assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "beam_current", "exposure"]
     ws = win.validate()
     assert any("outside the field" in w for i, w in ws if i == 3)  # 80 µm fields + crosses at ±49 in 83 µm
-    assert any("the Microscope window is at field size 250 µm" in w for i, w in ws if i == 0)
+    assert not any("Microscope window" in w for i, w in ws if i == 0)  # a run switches to the schedule's
     assert "⚠" in win.tab_schedule.row_text(3)
     tab = win.tab_schedule
     tab.select(0)
@@ -345,6 +354,70 @@ def test_move_chip(win, demo, qtbot, monkeypatch):
     win._last_menu.close()
 
 
+def test_move_pattern_reference_selected_on_screen(win, demo, qtbot, monkeypatch):
+    """Move pattern's Select on screen: the dialog closes, a click on the plot snaps to the chip's
+    polygons (Shift-click: the point itself; Esc: back as it was), then the dialog again with it."""
+    from easyebl.litho.module.dialogs import MoveFieldsDialog
+
+    assert win.open_schedule(demo["schedule"])
+    win.hw.stage = win.hw.readback = np.array([7000.0, 6000.0])
+    shown = []
+    steps = iter(["pick", "pick", "pick", "accept"])
+
+    def fake_exec(dlg):
+        shown.append((dlg.picked, dlg.state()))
+        if next(steps) == "accept":
+            return QtWidgets.QDialog.Accepted
+        dlg.to_buttons["stage"].setChecked(True)
+        dlg.from_buttons["screen"].click()  # closes the dialog: pick on screen (also when chosen already)
+        return dlg.result()
+
+    monkeypatch.setattr(MoveFieldsDialog, "exec", fake_exec)
+    assert not win.move_chip_dialog("Demo chip") and win.view.picking
+    # a click near a polygon corner snaps to it (the targets: the chip's polygons, stage µm)
+    k_scs = win.view._pick["scs"]
+    assert len(k_scs)
+    target = k_scs[0]
+    px, py = win.view.getPlotItem().getViewBox().viewPixelSize()
+    assert win.view.pick_at(target[0] + 2 * px, target[1] - 2 * py)
+    qtbot.waitUntil(lambda: len(shown) == 2)
+    assert shown[1][0] == pytest.approx(tuple(target))  # snapped (the 2nd dialog picks again at once)
+    # 2nd dialog: chosen again → pick again; Shift-click takes the point itself
+    qtbot.waitUntil(lambda: win.view.picking)
+    assert win.view.pick_at(6000.0, 5000.0, free=True)
+    qtbot.waitUntil(lambda: len(shown) == 3)
+    assert shown[2][0] == (6000.0, 5000.0)
+    # 3rd: pick again, then Esc: back with the last point
+    qtbot.waitUntil(lambda: win.view.picking)
+    win.view.pickCancelled.emit()
+    qtbot.waitUntil(lambda: len(shown) == 4)
+    assert shown[3][0] == (6000.0, 5000.0) and not win.view.picking
+    assert shown[3][1]["from"] == "screen" and shown[3][1]["to"] == "stage"
+    # accepted (fake exec): the chip moved by the stage − the picked point
+    assert win.schedule.chips[0].origin == pytest.approx((ORIGIN[0] + 1000.0, ORIGIN[1] + 1000.0))
+
+
+def test_move_dialog_select_on_screen_state(qtbot):
+    from easyebl.litho.module.dialogs import MoveFieldsDialog
+
+    a = {"origin": ("the chip origin", (0.0, 0.0)), "first": ("first", (10.0, 10.0))}
+    d = MoveFieldsDialog(a, (100.0, 50.0))
+    qtbot.addWidget(d)
+    assert d.from_buttons["origin"].isChecked() and "click a point" in d.from_buttons["screen"].text()
+    d.to_buttons["abs"].setChecked(True)
+    d.ax.setValue(3.0)
+    st = d.state()
+    d.from_buttons["screen"].click()
+    assert d.result() == MoveFieldsDialog.PICK
+    d2 = MoveFieldsDialog(a, (100.0, 50.0), picked=(1.0, 2.0), state=st)
+    qtbot.addWidget(d2)
+    assert d2.from_buttons["screen"].isChecked() and "(1.00, 2.00)" in d2.from_buttons["screen"].text()
+    assert d2.to_buttons["abs"].isChecked() and d2.value() == (2.0, -2.0)
+    d3 = MoveFieldsDialog(a, (100.0, 50.0), state=st)  # Esc before any pick: as it was
+    qtbot.addWidget(d3)
+    assert d3.from_buttons["origin"].isChecked() and d3.to_buttons["abs"].isChecked()
+
+
 def _beam_schedule(win):
     """The fixed steps at field size "100 µm" (×1200: 83 µm on the simulator), 800 px."""
     s = Schedule([ColumnSetting(field_size="100 µm")])
@@ -379,12 +452,9 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     win.schedule.add(Exposure(chip="A", global_align=True, global_markers=[(0.0, 0.0), (10.0, 0.0)]))
     win.schedule.add_chip("A", ORIGIN)
     assert win.run_problems(3) == []
-    win.hw.z = ZC + 5.0  # Z moved: no run from step 4
-    assert "not at the calibration sample's Z" in win.run_from_problem(3) and not win.run(3, confirm=False)
-    win.hw.z = ZC
-    win.hw.mag = 1000.0
-    assert "not at the field size's ×1200" in win.run_from_problem(3)
-    win.hw.mag = 1200.0
+    win.hw.z, win.hw.mag = ZC + 5.0, 1000.0  # Z and × moved: a run from step 4 sets them again (no problem)
+    assert win.run_from_problem(3) is None
+    win.hw.z, win.hw.mag = ZC, 1200.0
     win.forget_beamcal()
     assert win.beamcal() is None and "no beam calibration" in win.run_from_problem(3)
     assert not win.run(3, confirm=False) and "cannot run from step 4" in win.log_box.toPlainText()
@@ -411,10 +481,31 @@ def test_the_focus_confirmed_by_hand_is_wd1_for_the_session(win, qtbot):
     assert s[1].config.focus_magnification == 10000
 
 
-def test_a_run_needs_the_microscope_at_the_schedules_field_size(win, demo):
-    assert win.open_schedule(demo["schedule"])
+def test_a_run_switches_to_the_schedules_field_size(win, demo, monkeypatch):
+    """Another field size selected in the Microscope window: Run asks, then selects the schedule's
+    (its Z and WD1 follow); declined: nothing changes and it does not run."""
+    from easyebl.litho.module.tabs import PositionsHub
+
+    assert win.open_schedule(demo["schedule"])  # field size 250 µm
     win.settings.field_size = "100 µm"
-    assert not win.run(confirm=False) and "the Microscope window is at field size 100 µm" in win.log_box.toPlainText()
+    assert not any("Microscope window" in p for p in win.run_problems())
+    asked = []
+
+    def answer(yes):
+        def q(parent, title, text, *a, **k):
+            asked.append(text)
+            return QtWidgets.QMessageBox.Yes if yes else QtWidgets.QMessageBox.No
+        return q
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", answer(False))
+    assert not win._switch_field_size(True) and win.settings.field_size == "100 µm"
+    assert "the schedule is at 250 µm" in asked[0] and "×500" in asked[0] and f"{ZC:.0f} µm" in asked[0]
+    seen = []
+    PositionsHub.instance().changed.connect(lambda st: seen.append(st.field_size))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", answer(True))
+    assert win._switch_field_size(True) and win.settings.field_size == "250 µm" and seen[-1] == "250 µm"
+    assert win.settings.calibration.z_um == ZC and len(asked) == 2
+    assert win._switch_field_size(True) and len(asked) == 2  # the same field size, Z there: not asked
     win.settings.field_size = win.schedule.field_size = "250 µm"
     assert win.settings.calibration.wd_mm == WD1
     # a chip height recorded at another Z than Z_cal: not allowed to run
@@ -803,6 +894,85 @@ def test_the_full_fov_and_a_reduced_imaging_scan(win):
     assert not win.view._scan_label.isVisible()
 
 
+def test_the_field_sizes_dialog_shows_and_types_the_calibrations(win, qtbot):
+    """The field calibration's rotation and the beam calibration's sx / sy / shear per field size: NaN
+    until measured or typed; typed values are stored (marked typed), NaN removes them."""
+    from easyebl.litho.schedule import find_beamcal
+
+    st = win.settings
+    st.fieldcals, st.beamcals = {}, []
+    d = win.field_sizes_dialog(exec_=False)
+    qtbot.addWidget(d)
+    cols = (d.C_ROT, d.C_SX, d.C_SY, d.C_SHEAR)
+    assert all(d.table.item(r, c).text() == "NaN" for r in range(3) for c in cols)
+    ok = d.bb.button(QtWidgets.QDialogButtonBox.Ok)
+    assert d.table.item(1, 0).text() == "250 µm"
+    d.table.item(1, d.C_ROT).setText("12.5")
+    d.table.item(1, d.C_SX).setText("1.001")
+    assert not ok.isEnabled() and "together" in d.msg.text()
+    d.table.item(1, d.C_SY).setText("0.999")
+    d.table.item(1, d.C_SHEAR).setText("0.5")
+    assert ok.isEnabled()
+    win.set_field_sizes(d.value(), d.calibrations())
+    fc = st.fieldcals["250 µm"]
+    assert fc.typed and fc.rotation_mrad(win.axes) == pytest.approx(12.5) and fc.valid_for(Condition(500.0))
+    bc = find_beamcal(st.beamcals, Condition(500.0, None, None, "250 µm"))
+    assert bc.typed and (bc.sx, bc.sy, bc.shear) == pytest.approx((1.001, 0.999, 0.5e-3))
+    assert win.calibration is fc and win.beamcal() is bc and "(typed)" in win.l_cal.text() + win.l_beam.text()
+    back = LithoSettings.load(st.path)
+    assert back.fieldcals["250 µm"].typed and back.beamcals[-1].typed
+    assert set(st.fieldcals) == {"250 µm"}  # the others stay NaN
+    # shown again; a rename keeps them; a new rotation turns the stored one; NaN removes the beam's
+    d = win.field_sizes_dialog(exec_=False)
+    qtbot.addWidget(d)
+    assert d.table.item(1, d.C_ROT).text() == "12.5000" and d.table.item(1, d.C_SX).text() == "1.0010000"
+    d.table.item(1, 0).setText("250um")
+    d.table.item(1, d.C_ROT).setText("10")
+    for c in (d.C_SX, d.C_SY, d.C_SHEAR):
+        d.table.item(1, c).setText("NaN")
+    win.set_field_sizes(d.value(), d.calibrations())
+    assert set(st.fieldcals) == {"250um"} and st.fieldcals["250um"].rotation_mrad(win.axes) == pytest.approx(10.0)
+    assert st.fieldcals["250um"].condition.field_size == "250um"
+    assert find_beamcal(st.beamcals, Condition(500.0, None, None, "250um")) is None
+    # another magnification: its calibrations (none: NaN); Cancel stores nothing
+    d = win.field_sizes_dialog(exec_=False)
+    qtbot.addWidget(d)
+    d.table.item(1, 1).setText("1000")
+    assert d.table.item(1, d.C_ROT).text() == "NaN"
+    d.table.item(1, 1).setText("500")
+    assert d.table.item(1, d.C_ROT).text() == "10.0000"
+
+
+def test_the_fov_is_inferred_without_a_field_calibration_at_this_magnification(win):
+    """Solid with the field calibration of this magnification; else dashed, "FoV (inferred)", turned
+    by the closest magnification's field calibration (the stage axes when there is none)."""
+    from easyebl.litho.fieldcal import FieldCalResult
+
+    st = win.settings
+    st.fieldcals = {}
+    win.hw.stage = win.hw.readback = np.array(ORIGIN)
+    win.hw.scan = ((20.0, -10.0), 40.0, 30.0, 0.0)
+
+    def drawn():
+        win._tick()
+        style = win.view._fov.opts["pen"].style()
+        return style, win.view._fov_label.textItem.toPlainText(), win.view._scan_label.textItem.toPlainText()
+
+    assert drawn() == (QtCore.Qt.DashLine, "FoV (inferred)", "imaging (inferred)")
+    b, exact = win.fov_stage_to_beam()
+    assert not exact and np.allclose(b, win.axes.matrix)
+    # only at other magnifications: the closest one's rotation (×250 is closer to ×500 than ×1200)
+    st.fieldcals = {"100 µm": FieldCalResult.typed_rotation(20.0, win.axes, Condition(1200.0, None, None, "100 µm")),
+                    "500 µm": FieldCalResult.typed_rotation(5.0, win.axes, Condition(250.0, None, None, "500 µm"))}
+    b, exact = win.fov_stage_to_beam()
+    assert not exact and np.allclose(b @ win.axes.matrix, _rot(math.degrees(5e-3)))
+    assert drawn()[0] == QtCore.Qt.DashLine
+    # at this magnification (the selected field size's): solid
+    st.fieldcals["250 µm"] = FieldCalResult.typed_rotation(2.0, win.axes, Condition(500.0, None, None, "250 µm"))
+    assert drawn() == (QtCore.Qt.SolidLine, "FoV", "imaging")
+    assert np.allclose(win.fov_stage_to_beam()[0] @ win.axes.matrix, _rot(math.degrees(2e-3)))
+
+
 def test_stage_settings_dialog_shows_the_axes(win, monkeypatch):
     from easyebl.litho.module.dialogs import StageAxesDialog
 
@@ -823,20 +993,18 @@ def test_move_stage_dialog(win, demo, qtbot, monkeypatch):
     assert win.open_schedule(demo["schedule"])
     win.set_chip_height("Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC))
     click, markers, positions = win.stage_targets((4980.0, 5010.0))
-    assert click == ("the clicked position (chip Demo chip)", (4980.0, 5010.0), ZC, 11.3)  # on the chip: WD2
-    assert win.stage_targets((100.0, 100.0))[0] == ("the clicked position", (100.0, 100.0), None, None)  # off
+    assert click == ("the clicked position (chip Demo chip)", (4980.0, 5010.0))  # X / Y only
+    assert win.stage_targets((100.0, 100.0))[0] == ("the clicked position", (100.0, 100.0))  # off the chip
     ms = markers["Demo chip"]
-    assert len(ms) == 2 + 9 and ms[0][1] == pytest.approx((5045.0, 4955.0)) and ms[0][2:] == (ZC, 11.3)  # X mirrored
-    assert [p[0] for p in positions] == [CAL_NAME, "Faraday cup"] and positions[1][2:] == (ZC + 20.0, WD1)
+    assert len(ms) == 2 + 9 and ms[0][1] == pytest.approx((5045.0, 4955.0)) and len(ms[0]) == 2  # X mirrored
+    assert [p[0] for p in positions] == [CAL_NAME, "Faraday cup"] and positions[1][1] == (4700.0, 5000.0)
     d = win.move_stage_dialog(click=(4980.0, 5010.0), exec_=False)
     qtbot.addWidget(d)
-    assert d.b_click.isChecked() and d.value() == (4980.0, 5010.0, ZC, 11.3)
+    assert d.b_click.isChecked() and d.value() == (4980.0, 5010.0) and "Z and the focus stay" in d.info.text()
     d.marker.setCurrentIndex(1)  # → the marker option
-    assert d.b_marker.isChecked() and d.value() == (pytest.approx(ms[1][1][0]), pytest.approx(ms[1][1][1]), ZC, 11.3)
+    assert d.b_marker.isChecked() and d.value() == (pytest.approx(ms[1][1][0]), pytest.approx(ms[1][1][1]))
     d.position.setCurrentIndex(1)
-    assert d.b_position.isChecked() and d.value() == (4700.0, 5000.0, ZC + 20.0, WD1)
-    d.focus.setChecked(False)
-    assert d.value() == (4700.0, 5000.0, None, None)
+    assert d.b_position.isChecked() and d.value() == (4700.0, 5000.0)
     # from the plot's context menu: the stage goes there
     picked = {}
 
@@ -851,8 +1019,9 @@ def test_move_stage_dialog(win, demo, qtbot, monkeypatch):
     win.view.contextRequested.emit(5.0, 6.0, win.mapToGlobal(win.rect().center()))
     win._last_menu.actions()[0].trigger()
     win._last_menu.close()
-    assert picked["v"] == (2000.0, 2000.0, ZC, WD1)
-    qtbot.waitUntil(lambda: win.hw.calls[-2:] == [("move", 2000.0, 2000.0, ZC), ("wd", WD1)])
+    assert picked["v"] == (2000.0, 2000.0)
+    qtbot.waitUntil(lambda: win.hw.calls and win.hw.calls[-1] == ("move", 2000.0, 2000.0))  # Z and the focus stay
+    assert ("wd", WD1) not in win.hw.calls
 
 
 # ====================================================================== in the easyEBL program
@@ -915,8 +1084,9 @@ def test_litho_in_the_program_marks_are_clicked_in_the_sem_window(ui, qtbot):
     assert eng.config.center_um == pytest.approx((3.5, -1.6)) and "(+0.500, +0.400)" in sem.l_pick.text()
     sem.reset_pick()
     assert eng.config.center_um == pytest.approx((3.0, -2.0))
-    sem.view.pointPicked.emit(1e4, 0.0)  # beyond the field: the centre stops at the edge
-    assert eng.config.center_um[0] < 1e4 and "field edge" in sem.l_pick.text()
+    sem.view.pointPicked.emit(1e4, 0.0)  # beyond the field: the centre at the edge, the scan narrowed to fit
+    half = eng.calibration.field_size_um / 2.0
+    assert half * 0.99 < eng.config.center_um[0] <= half and "narrowed" in sem.l_pick.text()
     sem.view.pointPicked.emit(3.45, -1.65)
     assert "xy" not in out and sem.view.pick_mode
     sem.b_pick_confirm.click()
@@ -947,6 +1117,7 @@ def _program_setup(w, mag=1000):
     if "tex" not in st.positions():
         st.add_position("tex", 300.0, 300.0, 0.0)
     st.set_beamcal(BeamCalibration(condition=Condition(float(mag), None, wd, "t")))
+    _typed_fieldcal(st, w.axes, mag, "t")
     mic.sem.set_magnification(mag).result(30)
     return x, y, z, wd
 

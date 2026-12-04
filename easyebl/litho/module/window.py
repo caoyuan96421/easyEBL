@@ -7,6 +7,7 @@ easyEBL backend, or :class:`~easyebl.litho.runner.SimulatedHardware` (tests, dem
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -16,7 +17,6 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..coords import stage_rotation
 from ..fieldcal import Condition
-from ..height import Z_MATCH_UM
 from ..runner import LithoHardware, ScheduleRunner
 from ..schedule import (FIXED_STEPS, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary, Schedule,
                         ScheduleError, assign_markers, beam_current_for, calibration_problem,
@@ -83,7 +83,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.view.stepClicked.connect(lambda i: self.tab_schedule.select(i))
         self.view.contextRequested.connect(self._context_menu)
         self.view.markerPicked.connect(self._marker_picked)
-        self.view.pickCancelled.connect(self.stop_pick)
+        self.view.pickCancelled.connect(self._pick_cancelled)
         self._picking = None  # marker picking on the plot: {op, kind, k, n}
         self.setCentralWidget(self.view)
 
@@ -388,14 +388,15 @@ class LithoWindow(QtWidgets.QMainWindow):
             pos = None
         self.l_stage.setText("stage ?" if pos is None else f"stage ({pos[0]:.1f}, {pos[1]:.1f}) µm")
         self.view.set_stage(pos)
-        binv = np.linalg.inv(self.stage_to_beam())
+        b, exact = self.fov_stage_to_beam()
+        binv = np.linalg.inv(b)
         field = self._field()
-        self.view.set_fov(pos, field, binv)
+        self.view.set_fov(pos, field, binv, inferred=not exact)
         try:
             area = self.hw.scan_area()
         except Exception:  # noqa: BLE001
             area = None
-        self.view.set_scan(pos, area, field, binv)
+        self.view.set_scan(pos, area, field, binv, inferred=not exact)
         self._update_status()
 
     def condition(self) -> Condition:
@@ -428,6 +429,24 @@ class LithoWindow(QtWidgets.QMainWindow):
         if cal is not None and cal.valid_for(cond):
             return stage_rotation(cal.stage_to_beam, self.axes)
         return self.axes.matrix
+
+    def fov_stage_to_beam(self) -> tuple[np.ndarray, bool]:
+        """(B, exact) for drawing the FoV: the field calibration valid now (exact), else the one
+        measured / typed at the magnification closest to the column's (the field rotation changes
+        slowly with the magnification), else the stage axes – both inferred."""
+        cond = self.condition()
+        cal = self.calibration
+        if cal is not None and cal.valid_for(cond):
+            return stage_rotation(cal.stage_to_beam, self.axes), True
+        cals = [c for c in self.settings.fieldcals.values() if c.condition.magnification]
+        if not cals:
+            return self.axes.matrix, False
+        mag = cond.magnification
+        if not mag:
+            best = cal if cal is not None else cals[0]
+        else:
+            best = min(cals, key=lambda c: abs(math.log(float(c.condition.magnification) / float(mag))))
+        return stage_rotation(best.stage_to_beam, self.axes), False
 
     def _title(self):
         name = os.path.basename(self.schedule.path) if self.schedule.path else (self.schedule.name or "untitled")
@@ -744,42 +763,76 @@ class LithoWindow(QtWidgets.QMainWindow):
                 "bbox": ("the centre of the bounding box of the chip's fields", box),
                 "marker": ("Global Align marker 1", mark)}
 
-    def move_chip_dialog(self, name: str | None = None, click=None) -> bool:
+    def move_chip_dialog(self, name: str | None = None, click=None, picked=None, state: dict | None = None) -> bool:
+        """Move pattern…: True when the chip moved.  *Select on screen* closes the dialog, picks the
+        reference point on the plot (:meth:`pick_move_point`) and opens it again (*picked*, *state*)."""
         if self._running():
             return False
         name = name or self._selected_chip()
         if not name or self.schedule.chip(name) is None:
             self.log("no chip to move (Chips tab)")
             return False
-        d = MoveFieldsDialog(self.anchors(name), self.hw.stage_position(), click, self)
+        d = MoveFieldsDialog(self.anchors(name), self.hw.stage_position(), click, self, picked=picked, state=state)
         d.setWindowTitle(f"Move pattern – chip {name}")
         self._move_dialog = d
-        if d.exec() != QtWidgets.QDialog.Accepted or d.value() is None:
+        r = d.exec()
+        if r == MoveFieldsDialog.PICK:
+            self.pick_move_point(name, click, picked, d.state())
+            return False
+        if r != QtWidgets.QDialog.Accepted or d.value() is None:
             return False
         self.move_chip(name, *d.value())
         return True
 
-    # ---------------------------------------------------------------- move stage
-    def _on_chip(self, chip, ccs) -> tuple:
-        """(z, wd) on *chip* at CCS *ccs*: Z_cal and its WD2 there (None: not known)."""
-        wd = chip.height.wd_at(ccs)
-        return (self.settings.calibration.z_um if wd is not None else None), wd
+    def pick_move_point(self, name: str, click=None, picked=None, state: dict | None = None) -> bool:
+        """Move pattern's *Select on screen*: a click on the stage plot snaps to the nearest corner or
+        centre of a polygon of the chip's Exposures (every layer; Shift-click: the point itself); then
+        the dialog again with it.  Esc: the dialog again as it was."""
+        chip = self.schedule.chip(name)
+        if chip is None:
+            return False
+        g = self.chips.get(name) or chip.nominal(self.axes)
+        pts, kinds = [], []
+        for op in self.schedule.exposures:
+            if op.chip == name:
+                c, k = snap_targets(op, self.library)
+                if len(c):
+                    pts.append(g.to_scs(c))
+                    kinds.extend(k)
+        scs = np.vstack(pts) if pts else np.zeros((0, 2))
+        if self._picking is not None:
+            self.stop_pick()
+        self._picking = {"kind": "move", "chip": name, "click": click, "picked": picked, "state": state or {}}
+        # the targets are stage µm already: "CCS" here is the stage position itself
+        self.view.start_pick(scs, scs, kinds, lambda p: np.asarray(p, float),
+                             f"Move pattern – chip {name}: click the reference point (a polygon corner or centre)")
+        if not len(scs):
+            self.log("Move pattern: the chip's Exposures have no GDS polygons to snap to – Shift-click a point")
+        return True
 
+    def _move_point_picked(self, x: float, y: float, cancelled: bool = False) -> None:
+        p = self._picking
+        self._picking = None
+        self.view.stop_pick()
+        picked = p["picked"] if cancelled else (float(x), float(y))
+        if not cancelled:
+            self.log(f"Move pattern: reference point ({x:.3f}, {y:.3f}) µm")
+        QtCore.QTimer.singleShot(0, lambda: self.move_chip_dialog(p["chip"], p["click"], picked, p["state"]))
+
+    # ---------------------------------------------------------------- move stage
     def stage_targets(self, click=None) -> tuple:
-        """Targets for Move stage…: (click, {chip: markers}, positions), each ``(label, (x, y), z, wd)``:
-        on a chip Z_cal and its WD2 there, a stage position Z_cal + ΔZ and WD1 (None: not known, kept)."""
+        """Targets for Move stage…: (click, {chip: markers}, positions), each ``(label, (x, y))`` stage
+        µm (the stage moves in X / Y only: Z and the focus stay)."""
         click_t = None
         if click is not None:
             cx, cy = float(click[0]), float(click[1])
-            label, z, wd = "the clicked position", None, None
+            label = "the clicked position"
             for chip in self.schedule.chips:  # on a chip: in a field of its Exposures
                 fields = self._chip_fields_scs(chip.name)
                 if any(abs(cx - c[0]) <= half and abs(cy - c[1]) <= half for _, c, half in fields):
-                    g = self.chips.get(chip.name) or chip.nominal(self.axes)
-                    z, wd = self._on_chip(chip, g.to_ccs(np.array([cx, cy])))
                     label = f"the clicked position (chip {chip.name})"
                     break
-            click_t = (label, (cx, cy), z, wd)
+            click_t = (label, (cx, cy))
         markers = {}
         for chip in self.schedule.chips:
             g = self.chips.get(chip.name) or chip.nominal(self.axes)
@@ -796,15 +849,14 @@ class LithoWindow(QtWidgets.QMainWindow):
                         seen.add(key)
                         scs = g.to_scs(np.asarray(m, float))
                         out.append((f"step {i + 1} {kind} {j + 1} (CCS {m[0]:.1f}, {m[1]:.1f})",
-                                    (float(scs[0]), float(scs[1])), *self._on_chip(chip, m)))
+                                    (float(scs[0]), float(scs[1]))))
             markers[chip.name] = out
-        wd1 = self.settings.calibration.wd_mm
-        positions = [(p.name, (p.x, p.y), z, wd1 if z is not None else None)
-                     for p in self.settings.stage_positions for z in (self.settings.z_of(p),)]
+        positions = [(p.name, (p.x, p.y)) for p in self.settings.stage_positions]
         return click_t, markers, positions
 
     def move_stage_dialog(self, click=None, exec_: bool = True):
-        """Move stage…: to the clicked position, a marker of a chip or a stage position (in focus)."""
+        """Move stage…: to the clicked position, a marker of a chip or a stage position – X / Y only
+        (Z and the focus stay)."""
         if self._running():
             return None
         c, markers, positions = self.stage_targets(click)
@@ -896,6 +948,9 @@ class LithoWindow(QtWidgets.QMainWindow):
         p = self._picking
         if p is None:
             return
+        if p["kind"] == "move":
+            self._move_point_picked(x, y)
+            return
         op = p["op"]
         pt = (round(float(x), 6), round(float(y), 6))
         if p["kind"] == "local":
@@ -923,6 +978,13 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.stop_pick()
         else:
             self.view.set_pick_text(self._pick_text())
+
+    def _pick_cancelled(self) -> None:
+        """Esc / right click in pick mode: Move pattern's pick goes back to its dialog."""
+        if self._picking is not None and self._picking["kind"] == "move":
+            self._move_point_picked(0.0, 0.0, cancelled=True)
+            return
+        self.stop_pick()
 
     def stop_pick(self) -> None:
         if self._picking is not None and self._picking["kind"] == "local":
@@ -1030,18 +1092,32 @@ class LithoWindow(QtWidgets.QMainWindow):
         """Calibration → Field sizes…: edit the list (shared with the Microscope window)."""
         if self._running():
             return None
-        d = FieldSizesDialog(self.settings.field_sizes, self._field_at_1x(), self)
+        d = FieldSizesDialog(self.settings.field_sizes, self._field_at_1x(), self, fieldcals=self.settings.fieldcals,
+                             beamcals=self.settings.beamcals, axes=self.axes)
         self._sizes_dialog = d
         if not exec_:
             return d
         if d.exec() == QtWidgets.QDialog.Accepted:
-            self.set_field_sizes(d.value())
+            self.set_field_sizes(d.value(), d.calibrations())
         return d
 
-    def set_field_sizes(self, sizes) -> None:
+    def set_field_sizes(self, sizes, calibrations: tuple | None = None) -> None:
+        """The field sizes (and, from Field sizes…, *calibrations*: ({name: field calibration},
+        [beam calibration]) to store)."""
         self.settings.set_field_sizes(sizes)
+        if calibrations is not None:
+            fcs, bcs = calibrations
+            changed = (set(fcs) != set(self.settings.fieldcals) or any(fcs[k] is not self.settings.fieldcals[k] for k in fcs)
+                       or len(bcs) != len(self.settings.beamcals)
+                       or any(a is not b for a, b in zip(bcs, self.settings.beamcals)))
+            self.settings.fieldcals, self.settings.beamcals = dict(fcs), list(bcs)
+            if changed:
+                self.log("calibrations (Field sizes…): " + "; ".join(
+                    f"{s.name}: field " + ("NaN" if s.name not in fcs else f"{fcs[s.name].rotation_mrad(self.axes):+.3f} mrad")
+                    for s in sizes))
         self._save_settings()
         self.log("field sizes: " + "; ".join(s.describe() for s in sizes))
+        self._update_status()
         PositionsHub.instance().changed.emit(self.settings)  # the Microscope window's selector follows
         self.tab_schedule.refresh(select=self.tab_schedule.selected())
         self._replan_soon()
@@ -1227,29 +1303,30 @@ class LithoWindow(QtWidgets.QMainWindow):
         # Center with stage: a field shift d (XCS) is brought to the centre by the stage move inv(B)·L·d
         return {"options": opts, "forced": forced, "stage_move": np.linalg.inv(b) @ lin}
 
-    def run_problems(self, start: int = 0) -> list:
-        """Why the schedule cannot run (from step *start*): the field size (the Microscope window's
-        must be the schedule's), the calibration sample (Z_cal, WD1), the chip heights (recorded at
-        Z_cal); after the fixed steps also the column (the field size's magnification, the stage at
-        Z_cal, a beam calibration).  Empty: it can."""
+    def run_problems(self, start: int = 0, stop: int | None = None) -> list:
+        """Why the schedule cannot run (from step *start*): the field size, the calibration sample
+        (Z_cal, WD1), the chip heights (recorded at the field size's Z); after the fixed steps also a
+        beam calibration.  Another field size selected in the Microscope window is no problem: the
+        run switches to the schedule's (:meth:`run` asks first).  Empty: it can."""
         out = []
         fs = field_size_of(self.schedule.field_size, self.settings.field_sizes)
         sel = self.settings.field_size
         if fs is None:
             out.append(f"no field size named {self.schedule.field_size!r}" if self.schedule.field_size
                        else "the schedule has no field size (its first Column setting)")
-        elif sel != fs.name:
-            out.append(f"the Microscope window is at field size {sel or 'none'}, the schedule at {fs.name}: select "
-                       f"{fs.name} there")
         cal = self.settings.calibration
-        w = calibration_problem(cal)
+        if fs is not None and sel != fs.name:  # the run switches to the schedule's field size (its Z and WD1)
+            w = None if cal is not None else "no calibration sample"
+        else:
+            w = calibration_problem(cal)
+        z_fs = self.settings.z_cal(fs.name) if fs is not None else getattr(cal, "z_um", None)
         if w:
             out.append(w)
         used = {op.chip for i, op in enumerate(self.schedule.operations)
                 if isinstance(op, Exposure) and op.enabled and i >= start}
         for chip in self.schedule.chips:
             if chip.name in used:
-                w = chip.height.problem(cal.z_um, check_z=True)
+                w = chip.height.problem(z_fs, check_z=True)
                 if w:
                     out.append(f"chip {chip.name}: {w}")
         try:
@@ -1258,24 +1335,57 @@ class LithoWindow(QtWidgets.QMainWindow):
             plans = []
         for p in plans or []:
             op = self.schedule[p.index] if p.index < len(self.schedule) else None
-            if p.index >= start and op is not None and op.enabled:
+            if p.index >= start and (stop is None or p.index < stop) and op is not None and op.enabled:
                 out.extend(f"step {p.index + 1}: {e}" for e in getattr(p, "errors", []))
         if start >= len(FIXED_STEPS) and fs is not None:
-            try:
-                mag = self.hw.magnification()
-            except Exception:  # noqa: BLE001
-                mag = None
-            if mag is None or int(round(mag)) != fs.magnification:
-                out.append(f"the column is not at the field size's ×{fs.magnification:g}: run the schedule from the "
-                           "start")
-            z = self.hw.stage_z()
-            if cal.z_um is not None and (z is None or abs(z - cal.z_um) > max(self.settings.stage_tolerance_um,
-                                                                               Z_MATCH_UM)):
-                out.append("the stage is not at the calibration sample's Z: run the schedule from the start")
             cond = Condition(fs.magnification, getattr(self.hw, "last_preset", None), None, fs.name)
             if self.beamcal(cond) is None:
                 out.append(f"no beam calibration for {cond.describe()}: run the schedule (or its fixed steps) first")
         return out
+
+    def _switch_field_size(self, ask: bool) -> bool:
+        """Before a run: the schedule's field size selected (the Microscope window follows) when
+        another is – asked first (*ask*); the run then sets the magnification, the stage Z (the field
+        size's) and the focus (WD1).  Also asked: a Z move larger than the schedule's largest Z move.
+        False: declined (nothing changed)."""
+        fs = field_size_of(self.schedule.field_size, self.settings.field_sizes)
+        if fs is None:
+            return True  # run_problems says why
+        st = self.settings
+        switch = st.field_size != fs.name
+        try:
+            z = self.hw.stage_z()
+        except Exception:  # noqa: BLE001
+            z = None
+        try:
+            mag = self.hw.magnification()
+        except Exception:  # noqa: BLE001
+            mag = None
+        z_fs, wd1 = st.z_cal(fs.name), st.wd1(fs.name)
+        far = z is not None and abs(z - z_fs) > float(self.schedule.settings.max_z_change_um)
+        if not (switch or far):
+            return True
+        changes = [f"magnification ×{mag:g} → ×{fs.magnification:g}" if mag and int(round(mag)) != fs.magnification
+                   else f"magnification ×{fs.magnification:g}",
+                   f"stage Z {'?' if z is None else f'{z:.0f}'} → {z_fs:.0f} µm (the field size's Z)",
+                   f"focus → WD1 {wd1:g} mm"]
+        nl = "\n\n"
+        head = (f"The Microscope window is at field size {st.field_size or 'none'}; the schedule is at {fs.name}.{nl}"
+                f"Switch to {fs.name}?" if switch else
+                f"The stage Z is {abs(z - z_fs):.0f} µm from field size {fs.name}'s Z.{nl}Move it?")
+        if ask and QtWidgets.QMessageBox.question(self, "Run schedule", head + nl + "\n".join(changes)) \
+                != QtWidgets.QMessageBox.Yes:
+            self.log(f"run cancelled: field size {fs.name} not " + ("selected" if switch else "set"))
+            return False
+        if switch:
+            st.field_size = fs.name
+            self._save_settings()
+            PositionsHub.instance().changed.emit(st)  # the Microscope window's selector follows
+            self.log(f"field size {fs.name} selected for the run (it sets ×{fs.magnification:g}, Z {z_fs:g} µm, "
+                     f"WD1 {wd1:g} mm)")
+            self._update_status()
+            self.plans = None
+        return True
 
     def run_from_problem(self, start: int) -> str | None:
         """The first of :meth:`run_problems` (None: it can run)."""
@@ -1291,7 +1401,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             return False
         if start < len(FIXED_STEPS):
             start = 0
-        why = self.run_problems(start)
+        if not self._switch_field_size(self.ask_on_close if confirm is None else confirm):
+            return False
+        why = self.run_problems(start, stop)
         if why:
             for w in why:
                 self.log(f"cannot run from step {start + 1}: {w}")

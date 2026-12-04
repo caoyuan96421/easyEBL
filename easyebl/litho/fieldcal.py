@@ -131,6 +131,7 @@ class FieldCalResult:
     pixel_um: float = 0.0
     problem: str | None = None  # why the fit was refused (None: usable)
     beamcal_id: str | None = None  # the beam calibration the images went through (None: none)
+    typed: bool = False  # typed or edited in Field sizes… (not as measured)
 
     def __post_init__(self):
         self.stage_to_beam = np.asarray(self.stage_to_beam, float).reshape(2, 2)
@@ -205,6 +206,27 @@ class FieldCalResult:
         d["drift"] = tuple(d.get("drift", (0.0, 0.0)))
         return cls(**d)
 
+    def rotation_mrad(self, axes: StageAxes) -> float:
+        """The rotation of ``B·M`` (what is used of a field calibration), mrad."""
+        return float(linear_params(self.correction(axes))["rotation_mrad"])
+
+    def with_rotation(self, rotation_mrad: float, axes: StageAxes, condition: Condition | None = None) -> "FieldCalResult":
+        """A copy turned to *rotation_mrad* (its scale / stretch kept, for reference), marked typed."""
+        from dataclasses import replace
+
+        d = (float(rotation_mrad) - self.rotation_mrad(axes)) * 1e-3
+        r = np.array([[math.cos(d), -math.sin(d)], [math.sin(d), math.cos(d)]])
+        return replace(self, stage_to_beam=r @ self.stage_to_beam, condition=condition or self.condition, typed=True)
+
+    @classmethod
+    def typed_rotation(cls, rotation_mrad: float, axes: StageAxes, condition: Condition,
+                       field_um: float = 0.0) -> "FieldCalResult":
+        """A field calibration typed in (no images): ``B·M`` the rotation *rotation_mrad*."""
+        a = float(rotation_mrad) * 1e-3
+        r = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        return cls(r @ np.linalg.inv(axes.matrix), condition, float(field_um), (0.0, 0.0), 0.0, 0, typed=True,
+                   beamcal_id="typed")
+
     def correction(self, axes: StageAxes) -> np.ndarray:
         """``B·M``: how true WCS µm along the stage axes appear in BCS (identity when nominal)."""
         return self.stage_to_beam @ axes.matrix
@@ -215,6 +237,8 @@ class FieldCalResult:
         s = (f"rot {p['rotation_mrad']:+.2f} mrad, scale {p['scale']:.4f}"
              + (f", stretch {p['stretch'] * 1e3:+.1f}‰" if abs(p["stretch"]) > 5e-4 else "")
              + (" (MIRRORED: check the stage axes)" if mirror else ""))
+        if self.typed:
+            return s + f" @ {self.condition.describe()} (typed)"
         s += f" @ {self.condition.describe()}, rms {self.residual_um * 1e3:.0f} nm"
         return s + ("" if self.beamcal_id else " (no beam calibration)")
 

@@ -137,7 +137,9 @@ window of the program, which runs in the foreground:
   scan orientation's invert X/Y and swap X/Y are undone).  A bright dot always marks where the beam
   is now (solid: beam on, hollow ring: blanked), following the samples the DAQ has actually generated
   and every static move.  It is fed with exactly the samples written to the DAQ;
-  blanked samples are not plotted.  Resolution (default 256²) and persistence time (∞ = until
+  blanked samples are not plotted.  The rate shown is what the DAQ outputs (its generated sample
+  count over the last second; 0 when idle), not the host's writes, which run ahead in bursts (the
+  buffer pre-fill, block-wise refills).  Resolution (default 256²) and persistence time (∞ = until
   *Clear*) are saved in `system.json`.  The stream hands samples off through a lock-free ring buffer
   (decimated or skipped when full, never waited for); binning and drawing run in their own thread.
 * All subsystems share the one backend (one DAQ manager, one DP5, one serial port), so SEM and
@@ -505,8 +507,8 @@ image*).  It shows:
   field (green) and, when the SEM imaging window scans a reduced or shifted area, that area (red).
 
 Right click on the plot (or *Stage → Move stage…*): **Move stage…** to the clicked position, to a
-Global / Local marker of a chosen chip, or to a stage position – in focus (a chip: Z_cal and its
-WD2 there; a stage position: Z_cal + ΔZ and WD1; off: Z and the focus stay).
+Global / Local marker of a chosen chip, or to a stage position – in X / Y only: Z and the focus
+stay.
 
 The status bar shows the selected chip's alignment, the field size selected in the Microscope
 window (against the schedule's), the WD now and WD1, the beam and field calibrations of the field
@@ -522,7 +524,13 @@ chip and the **focus** does the rest:
    100 µm ×1200 WD 7 mm, 250 µm ×500 WD 11 mm, 500 µm ×250 WD 24 mm).  After loading the sample,
    select one in the **Microscope window**: it sets the magnification at once, then asks before it
    moves the stage Z to **Z_cal = 1000 × the nominal WD** (µm) and sets the focus to **WD1** – both
-   or neither.  Tune either by hand.  A schedule runs only at the field size selected there.
+   or neither.  Tune either by hand.  A schedule runs at its own field size: when the Microscope
+   window is at another (or none), *Run* asks first – listing the magnification, the stage Z (the
+   field size's Z) and WD1 it will set – then selects the schedule's (the Microscope window
+   follows); No: nothing changes.  The run sets whichever differ: step 1 the magnification, the
+   field size's Z (X / Y stay) and WD1; a run from a later step does the same before it skips the
+   fixed steps.  This Z move is not limited by *largest Z move*; a Z farther than that from the
+   field size's Z is asked about too, also at the same field size.
 2. **Z_cal and WD1** need no recording: Z_cal comes from the field size; WD1 starts as the
    nominal WD and becomes the WD focused by hand on the calibration sample at the first focus of a
    beam calibration (kept for the session only – after a restart it is the nominal WD again until
@@ -534,6 +542,19 @@ chip and the **focus** does the rest:
    centre).  A height is refused at another Z than Z_cal, and a schedule with a chip height
    recorded at another Z (Z_cal changed since) does not run.
 4. A WD2 / WD2x more than 1 mm from WD1 is warned about.
+
+**Calibrations per field size.**  *Field sizes…* also shows each field size's calibrations at its
+magnification: the field calibration's **rotation** (mrad, stage ↔ beam) and the beam calibration's
+**sx, sy, shear** (mrad).  Each is **NaN** until measured (*Field calibration…*, a Beam calibration
+step) or typed there; typed or edited values are stored marked *typed*, and NaN removes one (the
+beam's three go together).  Renaming a field size keeps its calibrations.  Selecting a field size
+(its magnification, WD and Z) needs no calibration, but **an Exposure needs both**: without a field
+calibration, or a beam calibration (stored, or measured by an earlier Beam calibration step), the
+plan shows an error and the step fails before anything is written.
+
+The stage plot's green **FoV** (and the red imaging outline) is solid with the field calibration of
+the magnification the column is at; otherwise it is dashed, labelled *FoV (inferred)*, and turned by
+the field calibration of the closest magnification (the stage axes when there is none).
 
 During a run the stage moves in X and Y only; after it reaches a field centre the focus is set to
 the chip's WD there (WD2, or the plane).  Stage positions store **ΔZ** (µm, relative to Z_cal;
@@ -655,8 +676,10 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   eye: the plot, the field targets and the marker predictions follow at once (saved with the
   schedule); after a Global Align they show the measured map in green, and editing one (confirmed)
   replaces it, starting from the measured values –, the alignment, the height, a note; *Add chip* (at the stage), *Origin = stage*, *Move…* (a reference point – the origin,
-  the first field centre, the bounding-box centre or Global marker 1 – to the stage, a click or
-  a typed position), *Reset alignment*, *Height…* (focus kept, one WD2 or a WD2x map: *Record
+  the first field centre, the bounding-box centre, Global marker 1 or *Select on screen* – to the
+  stage, a click or a typed position; *Select on screen* closes the dialog for a click on the stage
+  plot that snaps to the nearest corner or centre of the chip's polygons, as marker picking does
+  (Shift-click: the point itself; Esc: back), then opens it again with that point), *Reset alignment*, *Height…* (focus kept, one WD2 or a WD2x map: *Record
   here* at Z_cal, *Go to* a point – Z_cal and its WD; the WD range over the chip's fields).
 * **Exposure Schedule**, three step types:
   - *Column setting*: the field size (the first one: the schedule's), a beam preset of the
@@ -679,7 +702,8 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     marker, or no further alignment); wider than a field: an error, the schedule does not run.
     Cell-name order compares numbers as numbers (Field_2 before Field_10).  They are measured twice (1 → 2 → 1 → 2), the second pass predicted from the
     first, and the two passes must agree within the *alignment tolerance* (default 0.5 µm; the
-    mean is used) – else *Repeat*, *Continue anyway* (an override) or *Abort*; **Local
+    mean is used) – else *Repeat* (one more pass, predicted from the last and compared with it;
+    nothing starts over), *Continue anyway* (an override) or *Abort*; **Local
     markers**, assigned automatically to fields whose field of view holds them, at most one per
     field, so that as many fields as possible get one (then the nearest centres) – the table's
     *field* column shows each marker's field (— : not used); its buttons: *Add manually* (a row to type X, Y
@@ -745,8 +769,9 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   focus to the chip's WD there; for each marker the SEM imaging window zooms its scan onto the
   predicted position (beam shift and scan width) (magenta cross) **without starting it**: take a
   *Single* image or *Loop* in the SEM window (the blanker stays engaged until then).  **Each click centres the scan
-  on the clicked point** (beam shift, clamped at the field edge), so the marker comes under the
-  green centre cross; click again to refine, as often as you like.  The bar above the image shows
+  on the clicked point** (beam shift), so the marker comes under the green centre cross – near the
+  field edge the scan narrows to fit instead of stopping short (also for a predicted position near
+  the edge; the bar says so, and the asked width is back once away from the edge); click again to refine, as often as you like.  The bar above the image shows
   the scan centre, its offset from the prediction and the clicks; **Confirm** (Enter) takes the
   scan centre as the marker position, *Reset* goes back to the prediction, *Cancel* (Esc) aborts
   the run.  Then the SEM scan stops and the pattern is written through the chain.  A pattern

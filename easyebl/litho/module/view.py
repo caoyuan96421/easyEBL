@@ -776,20 +776,31 @@ class StageView(pg.PlotWidget):
             self._chips.clear()
 
     # ---------------------------------------------------------------- live state
-    def set_fov(self, stage, field_um: float, binv=None) -> None:
+    @staticmethod
+    def _inferred_style(item, label, color, text: str, inferred: bool) -> None:
+        """Solid, or dashed with "(inferred)" – the rotation from the field calibration of another
+        magnification (the closest) or none."""
+        item.setPen(pg.mkPen(color, width=2, style=QtCore.Qt.DashLine if inferred else QtCore.Qt.SolidLine))
+        label.setText(f"{text} (inferred)" if inferred else text)
+
+    def set_fov(self, stage, field_um: float, binv=None, inferred: bool = False) -> None:
+        """The deflection field at the stage, green: solid with a field calibration at this
+        magnification, else dashed and "FoV (inferred)"."""
         if stage is None:
             self._fov.setData([], [])
             self._fov_label.setVisible(False)
             return
+        self._inferred_style(self._fov, self._fov_label, C_FOV, "FoV", inferred)
         sq = _beam_square(stage, field_um / 2.0, binv)
         self._fov.setData(sq[:, 0], sq[:, 1])
         self._fov_label.setVisible(True)
         self._fov_label.setPos(sq[3, 0], sq[3, 1])
 
-    def set_scan(self, stage, area, field_um: float, binv=None) -> bool:
+    def set_scan(self, stage, area, field_um: float, binv=None, inferred: bool = False) -> bool:
         """The SEM imaging scan (*area*: centre XCS, width, height, rotation; see
         ``LithoHardware.scan_area``) on the stage, red – only when it is a part of the field (reduced
-        or shifted); True when drawn."""
+        or shifted); True when drawn.  *inferred*: dashed, as the FoV."""
+        self._inferred_style(self._scan, self._scan_label, C_SCAN, "imaging", inferred)
         part = False
         if stage is not None and area is not None:
             (cx, cy), w, h, rot = area

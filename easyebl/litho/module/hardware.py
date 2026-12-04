@@ -380,10 +380,13 @@ class BackendHardware(LithoHardware):
                     if sem is None:
                         raise RuntimeError("cannot open the SEM imaging window")
                     self._sem = sem
-                    self.engine.set_field_of_view(r.view_um, center_um=r.predicted_xcs)  # not started: the user scans
+                    # centred on the prediction (not started: the user scans); near the field edge the scan
+                    # narrows to fit instead of moving away from it
+                    self.engine.center_and_fit(r.predicted_xcs, r.view_um)
                     sem.request_pick(f"{r.label} (CCS {r.ccs[0]:.2f}, {r.ccs[1]:.2f} µm) – "
                                      "predicted at the magenta cross, centre it on the green one",
-                                     lambda xy: fut.done() or fut.set_result(xy), targets=[r.predicted_xcs])
+                                     lambda xy: fut.done() or fut.set_result(xy), targets=[r.predicted_xcs],
+                                     width_um=r.view_um)
 
                 def cancel():
                     sem = getattr(self, "_sem", None)

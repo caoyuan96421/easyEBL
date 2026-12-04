@@ -23,7 +23,8 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
   2. Global Align (its field only): the markers' XCS positions are predicted through the chain
      (:mod:`easyebl.litho.coords`), measured by the hardware (the litho window: zoomed SEM scan,
      the user clicks) twice (1 → 2 → 1 → 2), the passes compared against the alignment
-     tolerance (repeat / continue / abort), taken back to SCS and fitted: the chip's new ``G``
+     tolerance (repeat: one more pass, compared with the last / continue / abort), taken back to
+     SCS and fitted: the chip's new ``G``
      (kept for all later Exposures of the chip);
   3. Local marker (if the field has one): a shift ``δ_f`` (SCS) for this field;
   4. the pattern (FCS) is checked against the field and written through
@@ -31,10 +32,12 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
      field calibration (kept per field size, measured outside a schedule:
      :meth:`ScheduleRunner.field_calibrate`).
 
-A run must be at the field size selected in the Microscope window.  A run from a step after the
-three fixed ones (Column setting, Beam calibration, Measure beam current) skips them: the column
-must be at the field size's magnification, the stage at Z_cal, and a beam calibration of the field
-size in force (the beam current: the last measured one, else the Column setting's).
+A run sets the column to the schedule's field size: its magnification, the stage Z to the field
+size's Z (Z_cal, 1000 × its nominal WD) and the focus to WD1, whichever differ (the Lithography
+window asks before it switches the field size selected in the Microscope window).  A run from a
+step after the three fixed ones (Column setting, Beam calibration, Measure beam current) skips
+them: the column is set the same way, and a beam calibration of the field size must be in force
+(the beam current: the last measured one, else the Column setting's).
 
 *Measure beam current*: the stage to the Faraday cup's X / Y (Z stays), one image, the cup's
 centre found (:mod:`easyebl.litho.faraday`), the beam parked there and the picoammeter read; the
@@ -201,7 +204,7 @@ class LithoHardware:
         return False
 
     def prepare_run(self) -> None:
-        """At the start of a run: the SEM in RUN mode (not frozen) and on Slow scan 1 (not set back)."""
+        """At the start of a run: the SEM in RUN mode (not frozen) and on Slow scan 2 (not set back)."""
 
     def ask_focus(self, text: str) -> bool:
         """Wait while the user focuses and stigmates by hand (*text* says where); True: continue,
@@ -701,13 +704,10 @@ class ScheduleRunner:
         steps = list(range(start, end))
         i = start
         try:
-            fs = self._need_field_size()
-            if self.selected is not None and self.selected != fs.name:
-                raise ScheduleError(f"the Microscope window is at field size {self.selected or 'none'}, the schedule "
-                                    f"at {fs.name}: select {fs.name} there first")
+            self._need_field_size()
             self._need_calibration_sample()
             self.hw.prepare_run()
-            self.log("SEM: RUN mode, Slow scan 1")
+            self.log("SEM: RUN mode, Slow scan 2")
             if start:
                 self._resume_column()
             for i in steps:
@@ -760,16 +760,34 @@ class ScheduleRunner:
             raise ScheduleError(f"the stage is at Z {z:.1f} µm, not at the calibration sample's Z {zc:.1f} µm "
                                 "(the chip heights are WDs at that Z)")
 
-    def _resume_column(self) -> None:
-        """A run after the fixed steps: take the column as it is; it must be at the field size, the
-        stage at Z_cal and a beam calibration in force."""
+    def _set_column(self, label: str, wd: bool = True) -> None:
+        """The column to the schedule's field size, whichever differs: the magnification, the stage Z
+        to the field size's Z (Z_cal; X / Y stay – not limited by the largest Z move: the window
+        confirms a field size switch) and the focus to WD1."""
         fs = self._need_field_size()
+        p = self._need_calibration_sample()
         mag = self.hw.magnification()
         if mag is None or int(round(mag)) != fs.magnification:
-            raise ScheduleError(f"the column is at ×{mag:g}, not the field size's ×{fs.magnification:g}: run the "
-                                "schedule from the start" if mag is not None else "the magnification is not known")
+            self.field = float(self.hw.set_magnification(fs.magnification))
+            self.log(f"{label}: magnification ×{fs.magnification:g} (field size {fs.name})")
+        else:
+            self.field = float(self.hw.field_um())
         self.magnification = fs.magnification
-        self.field = float(self.hw.field_um())
+        z = self.hw.stage_z()
+        if z is None or abs(z - p.z_um) > max(self.tolerance, Z_MATCH_UM):
+            pos = self.hw.read_stage()
+            if pos is None:
+                raise StageError("the stage position could not be read")
+            self.log(f"{label}: stage Z {'?' if z is None else f'{z:.1f}'} → {p.z_um:.1f} µm (field size {fs.name})")
+            self.move_stage(pos[0], pos[1], p.z_um, z_limit=False)
+        now = self._wd() if wd else None
+        if wd and (now is None or abs(now - p.wd_mm) >= 5e-4):
+            self.hw.set_working_distance(p.wd_mm)
+
+    def _resume_column(self) -> None:
+        """A run after the fixed steps: the column set to the field size (:meth:`_set_column`); a beam
+        calibration must be in force."""
+        self.magnification = self._need_field_size().magnification  # (for the condition)
         first = self.schedule[0]
         meas = self.schedule[len(FIXED_STEPS) - 1]
         if meas.active:
@@ -782,12 +800,13 @@ class ScheduleRunner:
             self.current_pa = float(meas.current_pa) if meas.current_pa > 0 else None
         if first.preset:
             self.preset = first.preset
-        self._check_z_cal()
         cond = self.condition
         bc = self.beamcal(cond)
         if bc is None:
             raise ScheduleError(f"no beam calibration for {cond.describe()}: run the schedule from the start")
-        self.log(f"the fixed steps are skipped: the column as it is ({cond.describe()}), calibrated")
+        self._set_column("the fixed steps skipped")
+        self._check_z_cal()
+        self.log(f"the fixed steps are skipped: the column set to {cond.describe()}, calibrated")
 
     def _execute(self, i: int, op) -> str:
         if isinstance(op, ColumnSetting):
@@ -811,13 +830,15 @@ class ScheduleRunner:
             p = self._need_calibration_sample()
             self.magnification = fs.magnification
             self.field = float(self.hw.set_magnification(fs.magnification))
+            self._set_column("step 1", wd=False)
             self.hw.set_working_distance(p.wd_mm)
-            self.log(f"step 1: field size {fs.name} (×{fs.magnification:g}), the focus at WD1 {p.wd_mm:g} mm")
+            self.log(f"step 1: field size {fs.name} (×{fs.magnification:g}), Z {p.z_um:g} µm, the focus at WD1 "
+                     f"{p.wd_mm:g} mm")
             return (f"field {fs.name}, ×{fs.magnification:g} ({self.field:.4g} µm), beam {op.preset or 'kept as is'}, "
                     f"WD1 {p.wd_mm:g} mm")
         cond = self.condition
         if self.beamcal(cond) is None:
-            self.log(f"step {i + 1}: no beam calibration for {cond.describe()}: nominal beam")
+            self.log(f"step {i + 1}: no beam calibration for {cond.describe()} (an Exposure needs one)")
         return f"beam {op.preset or 'kept as is'}"
 
     def _beam_current(self, i: int, op: BeamCurrentStep) -> str:
@@ -1099,34 +1120,37 @@ class ScheduleRunner:
         return scs
 
     def _global_align(self, i: int, op: Exposure, g: ChipTransform, nominal: ChipTransform, stage, b, bc):
-        """Global Align, confirmed: every marker measured, then all again (1 → 2 → 1 → 2), the
-        second pass predicted from the first.  The passes must agree within the Exposure's
-        alignment tolerance, else ``ask_alignment``: repeat / continue (an override) / abort.
-        Returns the chip map fitted to the mean of the two passes."""
+        """Global Align, confirmed: every marker measured, then all again (1 → 2 → 1 → 2), each
+        pass predicted from the one before.  The last two passes must agree within the Exposure's
+        alignment tolerance, else ``ask_alignment``: repeat (one more pass, predicted from the last,
+        compared with it – nothing starts over) / continue (an override) / abort.  Returns the chip
+        map fitted to the mean of the last two passes."""
         ccs = np.asarray(op.global_markers, float)
         marks = [(f"global marker {j + 1}", m) for j, m in enumerate(op.global_markers)]
         tol = float(op.align_tolerance_um)
-        attempt = 0
+        prev = self._measure(i, op, marks, g, nominal, stage, b, bc, "Global Align")
+        n_pass = 1
         while True:
-            attempt += 1
-            first = self._measure(i, op, marks, g, nominal, stage, b, bc, "Global Align")
-            g1, _ = fit_chip(ccs, first, self.axes)
-            second = self._measure(i, op, [(f"{n} (again)", m) for n, m in marks], g1, nominal, stage, b, bc,
-                                   "Global Align, confirmation")
-            dev = np.hypot(*(second - first).T)
+            g_prev, _ = fit_chip(ccs, prev, self.axes)
+            n_pass += 1
+            cur = self._measure(i, op, [(f"{n} (pass {n_pass})", m) for n, m in marks], g_prev, nominal, stage, b,
+                                bc, "Global Align, confirmation" if n_pass == 2 else f"Global Align, pass {n_pass}")
+            dev = np.hypot(*(cur - prev).T)
             worst = float(np.max(dev))
-            mean = 0.5 * (first + second)
+            mean = 0.5 * (prev + cur)
             if worst <= tol:
-                self.log(f"step {i + 1}: Global Align confirmed: the two passes agree within {worst:.3f} µm "
-                         f"(tolerance {tol:g} µm)")
+                self.log(f"step {i + 1}: Global Align confirmed: passes {n_pass - 1} and {n_pass} agree within "
+                         f"{worst:.3f} µm (tolerance {tol:g} µm)")
                 break
-            text = (f"Step {i + 1}: the two Global Align passes differ by up to {worst:.3f} µm (marker "
-                    + ", ".join(f"{j + 1}: {d:.3f}" for j, d in enumerate(dev))
+            text = (f"Step {i + 1}: Global Align passes {n_pass - 1} and {n_pass} differ by up to {worst:.3f} µm "
+                    "(marker " + ", ".join(f"{j + 1}: {d:.3f}" for j, d in enumerate(dev))
                     + f" µm), more than the tolerance {tol:g} µm.")
             self.log(f"step {i + 1}: WARNING {text.split(': ', 1)[1]}")
+            text += f"\n\nRepeat: one more pass, compared with pass {n_pass} (nothing starts over)."
             ans = self.hw.ask_alignment(text)
             if ans == "repeat":
-                self.log(f"step {i + 1}: Global Align repeated (attempt {attempt + 1})")
+                self.log(f"step {i + 1}: Global Align: pass {n_pass + 1}, compared with pass {n_pass}")
+                prev = cur
                 continue
             if ans == "continue":
                 self.log(f"step {i + 1}: WARNING Global Align not confirmed, continued anyway (override)")
@@ -1169,7 +1193,11 @@ class ScheduleRunner:
         b, calibrated = self.stage_to_beam(cond)
         bc = self.beamcal(cond)
         if not calibrated:
-            self.log(f"step {i + 1}: no field calibration for {cond.describe()}: nominal stage ↔ beam rotation")
+            raise ScheduleError(f"no field calibration for {cond.describe()}: measure it (Calibration → Field "
+                                "calibration…) or type its rotation (Field sizes…)")
+        if bc is None:
+            raise ScheduleError(f"no beam calibration for {cond.describe()}: add a Beam calibration step or type it "
+                                "(Field sizes…)")
         if op.alignment_only:
             params = None  # nothing is written
         else:
@@ -1246,11 +1274,11 @@ class ScheduleRunner:
             raise RunAborted("exposure aborted")
         return "done"
 
-    def move_stage(self, x: float, y: float, z: float | None = None) -> tuple:
+    def move_stage(self, x: float, y: float, z: float | None = None, z_limit: bool = True) -> tuple:
         """Move and check the read-back position against the target (``StageError`` when off by
         more than the tolerance); returns the read-back (x, y).  *z* None: Z stays.  A Z move
         larger than the schedule's ``max_z_change_um`` is refused (``StageError``) before anything
-        moves."""
+        moves (*z_limit* False: not – the column set to the field size's Z)."""
         if z is None:
             self.hw.move_stage(float(x), float(y))
         else:
@@ -1261,7 +1289,7 @@ class ScheduleRunner:
             if z0 is None:
                 raise StageError("the stage Z is not known")
             limit = float(self.schedule.settings.max_z_change_um)
-            if abs(z - z0) > limit:
+            if z_limit and abs(z - z0) > limit:
                 raise StageError(f"Z would move by {z - z0:+.1f} µm (from {z0:.1f} to {z:.1f}), more than the "
                                  f"schedule allows ({limit:g} µm): check ΔZ and Z_cal")
             self.hw.move_stage(float(x), float(y), z)
