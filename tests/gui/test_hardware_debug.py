@@ -120,3 +120,75 @@ def test_hardware_debug_shows_busy_while_scanning(qtbot, ui):
     eng.stop()
     qtbot.waitUntil(lambda: eng.state in (EngineState.IDLE, EngineState.FROZEN), timeout=10000)
     d.reject()
+
+
+def _scope(qtbot, ui, answer):
+    mw = ui.main
+    asked = []
+    ui.confirm = lambda title, text: asked.append(text) or answer
+    d = mw.hardware_debug()
+    d.ai.setCurrentCell(5, 0)  # ai5: not the video input
+    sc = d.open_scope()
+    assert d.open_scope() is sc and sc.channel.currentData() == "ai5"
+    sc.points.setCurrentIndex(sc.points.findData(4096))
+    sc.rate.setCurrentIndex(sc.rate.findData(20e3))
+    return mw, d, sc, asked
+
+
+def test_scope_stops_sem_imaging_after_asking(qtbot, ui):
+    mw, d, sc, asked = _scope(qtbot, ui, True)
+    eng, mgr = mw.sem.engine, ui.backend.manager
+    mw.sem.scan.b_run.click()
+    qtbot.waitUntil(lambda: eng.state == EngineState.LIVE, timeout=10000)
+    sc.b_run.click()
+    assert asked and "SEM imaging" in asked[0]
+    assert eng.state in (EngineState.IDLE, EngineState.FROZEN) and sc.running
+    qtbot.waitUntil(lambda: sc.spectrum is not None, timeout=10000)
+    assert sc.peak_frequency() == pytest.approx(50.0, abs=6.0)
+    assert mgr.active_owner == "oscilloscope" and mgr.lease.owner == "oscilloscope"
+    assert "mV" in sc.stats.text() and sc.b_run.text() == "Stop"
+    sc.range.setCurrentIndex(0)  # a setting change restarts the stream
+    qtbot.waitUntil(lambda: sc.running and mgr.active_owner == "oscilloscope", timeout=5000)
+    sc.b_run.click()
+    assert not sc.running and mgr.active_owner is None and mgr.lease is None and mgr.beam_state.blank
+    d.reject()  # closes the scope too
+    qtbot.waitUntil(lambda: d.scope is None and mw.hw_debug is None)
+
+
+def test_scope_does_nothing_when_the_stop_is_declined(qtbot, ui):
+    mw, d, sc, asked = _scope(qtbot, ui, False)
+    eng = mw.sem.engine
+    mw.sem.scan.b_run.click()
+    qtbot.waitUntil(lambda: eng.state == EngineState.LIVE, timeout=10000)
+    sc.b_run.click()
+    assert asked and not sc.running and not sc.b_run.isChecked() and eng.state == EngineState.LIVE
+    eng.stop()
+    qtbot.waitUntil(lambda: eng.state in (EngineState.IDLE, EngineState.FROZEN), timeout=10000)
+    sc.b_run.click()  # nothing to stop now: no question
+    assert len(asked) == 1 and sc.running
+    sc.reject()
+    assert ui.backend.manager.active_owner is None
+
+
+def test_scope_rides_along_a_running_scan_on_the_video_input(qtbot, ui):
+    mw, d, sc, asked = _scope(qtbot, ui, True)
+    eng, mgr = mw.sem.engine, ui.backend.manager
+    video = mgr.config.ai_channels["video"]
+    sc.channel.setCurrentIndex(sc.channel.findData(video))
+    mw.sem.scan.b_run.click()
+    qtbot.waitUntil(lambda: eng.state == EngineState.LIVE, timeout=10000)
+    sc.b_run.click()
+    assert not asked and sc.mode == "tap" and sc.running  # no question: the scan goes on
+    qtbot.waitUntil(lambda: sc.spectrum is not None, timeout=10000)
+    assert eng.state == EngineState.LIVE and mgr.active_owner == "sem" and mgr.lease is None
+    assert sc._factor == round(sc._src_rate / 20e3) and sc._eff_rate == pytest.approx(sc._src_rate / sc._factor)
+    assert sc.spectrum[0][-1] == pytest.approx(sc._eff_rate / 2)  # the FFT at the downsampled rate
+    assert "riding along" in sc.stats.text()
+    sc.b_run.click()
+    assert not sc.running and not mgr._ai_taps and eng.state == EngineState.LIVE
+    eng.stop()
+    qtbot.waitUntil(lambda: eng.state in (EngineState.IDLE, EngineState.FROZEN), timeout=10000)
+    sc.b_run.click()  # no scan now: its own stream, nothing to ask
+    assert sc.mode == "own" and not asked
+    qtbot.waitUntil(lambda: sc.spectrum is not None, timeout=10000)
+    sc.reject()

@@ -5,6 +5,8 @@ import math
 import os
 import time
 
+import numpy as np
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..engine import SATURATION_WARN, EngineState, ImagingEngine, speed_by_name, speed_of
@@ -244,8 +246,9 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.a_full = act("full_fov", "Full FoV", lambda: self.fov._do(self.engine.full_field),
                           "the whole field of view, no shift or rotation (Ctrl+0)")
         tb.addSeparator()
-        self.a_af = act("focus", "Autofocus", lambda: self.auto_focus("auto"),
-                        "our auto focus: test images of this scan field (coarse focus only when needed)")
+        self.a_af = act("focus", "A. F.", lambda: self.auto_focus("auto"),
+                        "Autofocus – our auto focus: test images of this scan field (coarse focus only when "
+                        "needed); the arrow: fine / coarse only, focus + stigmation")
         b = tb.widgetForAction(self.a_af)
         if isinstance(b, QtWidgets.QToolButton):
             m = QtWidgets.QMenu(b)
@@ -254,10 +257,11 @@ class SEMWindow(QtWidgets.QMainWindow):
             m.addAction("Focus + stigmation", self.focus_and_stigmate)
             b.setMenu(m)
             b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
-        self.a_as = act("stig", "Auto stigmation", self.auto_stigmate, "our auto stigmation: stigmator X, then Y")
-        self.a_aga = act("gun", "Auto gun align", self.auto_gun_alignment,
-                         "the SEM's automatic gun alignment (AGA): the scan goes back to the SEM while it runs, "
-                         "then the live scan resumes")
+        self.a_as = act("stig", "A. Stig", self.auto_stigmate,
+                        "Auto stigmation – our auto stigmation: stigmator X, then Y")
+        self.a_aga = act("gun", "A. G. A.", self.auto_gun_alignment,
+                         "Auto gun alignment – the SEM's automatic gun alignment (AGA): the scan goes back to the "
+                         "SEM while it runs, then the live scan resumes")
         self.a_acb = act("acb", "Auto C/B", self.auto_contrast_brightness,
                          "the SEM's own auto brightness / contrast (ABC): the scan goes back to the SEM "
                          "while it runs, then the live scan resumes")
@@ -272,6 +276,18 @@ class SEMWindow(QtWidgets.QMainWindow):
                            lambda on: (setattr(self.view, "show_fov_inset", on), self.view.update()),
                            "lower-left corner: the scanned region within the full field of view", True)
         self.a_inset.setChecked(True)
+        self.a_corr = act("corrected", "Corrected View", self._corrected_clicked,
+                          "the image turned into the chip's coordinates (CCS: chip alignment and field rotation – "
+                          "markers look as in the pattern) or the stage's (STS: field rotation), cropped; on "
+                          "by itself when a field size is selected, the chip's while a schedule runs; with "
+                          "a chip and the stage to choose from, a click offers both")
+        self.a_corr.setCheckable(True)
+        self.a_corr.setEnabled(False)
+        self.correction_provider = None  # () -> {"options": [(key, label, 2×2)], "forced": key | None}
+        self._corr_key = None  # the Corrected View shown (None: off)
+        self._corr_choice = "stage"  # the user's choice (back to it after a run)
+        self._corr_had = False  # options were available at the last sync
+        self._corr_forced = None  # the view a running schedule asked for at the last sync (None: no run)
         tb.addSeparator()
         self.a_adv = act("advanced", "Advanced…", self.open_advanced, "scan timing, calibration, inputs, saving")
         self.a_fullscreen = act("full_screen", "Full screen",
@@ -381,6 +397,10 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.l_meas = QtWidgets.QLabel()
         self.l_meas.setStyleSheet("color:#fd0")
         sb.addWidget(self.l_meas)
+        self.l_corr = QtWidgets.QLabel("Raw view (beam)")
+        self.l_corr.setToolTip("the coordinates the image is shown in (Corrected View)")
+        sb.addPermanentWidget(self.l_corr)
+        self.l_corr.setContentsMargins(6, 0, 10, 0)
         for w in (self.l_state, self.l_ext, self.l_fps, self.l_buf, self.l_pix, self.l_timing):
             sb.addPermanentWidget(w)
             w.setContentsMargins(6, 0, 10, 0)
@@ -583,8 +603,94 @@ class SEMWindow(QtWidgets.QMainWindow):
         if not quiet:
             self.notify(f"auto contrast/brightness: {lo:.3g} … {hi:.3g} V")
 
+    # ------------------------------------------------------------------ Corrected View
+    def _corr_info(self) -> dict:
+        fn = self.correction_provider
+        if fn is None:
+            return {}
+        try:
+            return fn() or {}
+        except Exception:  # noqa: BLE001 - shown as not available
+            return {}
+
+    def _corr_state(self) -> tuple:
+        """(options [(key, label, 2×2)], forced key | None) from the provider (none: no field size)."""
+        st = self._corr_info()
+        return list(st.get("options") or []), st.get("forced")
+
+    def sync_corrected_view(self) -> None:
+        """Follow the provider: off without options (greyed out); on by itself when options appear
+        (a field size selected); a running schedule's chip when the run starts (or moves to another
+        chip) – the user can still pick another view or Off meanwhile; the user's choice after the run."""
+        opts, forced = self._corr_state()
+        keys = [o[0] for o in opts]
+        forced = forced if forced in keys else None
+        if not opts:
+            self._corr_key = None
+        elif forced is not None:
+            if forced != self._corr_forced:  # the run started / went on to another chip: its view
+                self._corr_key = forced
+            elif self._corr_key is not None and self._corr_key not in keys:
+                self._corr_key = forced
+        elif self._corr_forced is not None:  # the run ended: the user's choice again
+            self._corr_key = self._corr_choice if self._corr_choice in keys else keys[0]
+        elif not self._corr_had:  # a field size was just selected: on
+            self._corr_key = self._corr_choice if self._corr_choice in keys else keys[0]
+        elif self._corr_key is not None and self._corr_key not in keys:
+            self._corr_key = self._corr_choice if self._corr_choice in keys else keys[0]
+        self._corr_had = bool(opts)
+        self._corr_forced = forced
+        opt = next((o for o in opts if o[0] == self._corr_key), None)
+        self.view.correction = None if opt is None else opt[2]
+        self.a_corr.setEnabled(bool(opts))
+        self.a_corr.setChecked(opt is not None)
+        self.a_corr.setText("Corrected View" if opt is None else f"Corrected View ({opt[1]})")
+        if opt is None:
+            self.l_corr.setText("Raw view (beam)")
+        else:
+            self.l_corr.setText(f"Corrected View: {opt[1]} ({'STS' if opt[0] == 'stage' else 'CCS'})"
+                                + (" – the schedule's chip" if forced is not None and opt[0] == forced else ""))
+        self.view.update()
+
+    def set_corrected_view(self, key) -> None:
+        """Show Corrected View *key* (an option's key; None: off) – the user's choice (while a schedule
+        runs: until the run goes on to another chip or ends)."""
+        opts, forced = self._corr_state()
+        if key is not None and forced not in [o[0] for o in opts]:
+            self._corr_choice = key
+        self._corr_key = key
+        self.sync_corrected_view()
+
+    def corrected_view(self):
+        """The key of the Corrected View shown (None: off)."""
+        return self._corr_key
+
+    def _corrected_clicked(self, *_):
+        opts, forced = self._corr_state()
+        if not opts:
+            self.sync_corrected_view()
+            return
+        if len(opts) == 1:
+            self.set_corrected_view(None if self._corr_key else opts[0][0])
+            return
+        m = QtWidgets.QMenu(self)
+        for key, label, _ in opts:
+            a = m.addAction(f"{label} ({'STS' if key == 'stage' else 'CCS'})")
+            a.setCheckable(True)
+            a.setChecked(key == self._corr_key)
+            a.triggered.connect(lambda _=False, k=key: self.set_corrected_view(k))
+        m.addSeparator()
+        off = m.addAction("Off (the image as scanned)")
+        off.triggered.connect(lambda: self.set_corrected_view(None))
+        self.corrected_menu = m
+        b = self.tools.widgetForAction(self.a_corr)
+        pos = b.mapToGlobal(QtCore.QPoint(0, b.height())) if b is not None else QtGui.QCursor.pos()
+        self.sync_corrected_view()  # the button's check follows the choice, not the click
+        m.popup(pos)
+
     def _update_status(self):
         self._show_recording()
+        self.sync_corrected_view()
         s = self.engine.status()
         col = STATE_COLORS.get(s.state, "#ccc")
         self.l_state.setText(f"<b style='color:{col}'>{s.state.value.upper()}</b>")
@@ -805,9 +911,15 @@ class SEMWindow(QtWidgets.QMainWindow):
         m.popup(global_pos)
 
     def stage_move_for(self, x: float, y: float) -> tuple:
-        """The relative stage move (µm) that brings the field point (x, y) to the image centre: the
-        sample moves by −M·d in the field (M: the stage mirror, stage and scan axes parallel)."""
+        """The relative stage move (µm) that brings the field point (x, y) to the image centre.  With
+        a field size selected the lithography's map of a field shift to a stage move (its beam
+        calibration and stage ↔ beam rotation); else the sample moves by −M·d in the field (M: the
+        stage mirror, stage and scan axes parallel)."""
         cx, cy = self.engine.config.center_um
+        m = self._corr_info().get("stage_move")
+        if m is not None:
+            d = np.asarray(m, float).reshape(2, 2) @ np.array([x - cx, y - cy], float)
+            return (float(d[0]), float(d[1]))
         mx = -1.0 if self.stage_mirror[0] else 1.0
         my = -1.0 if self.stage_mirror[1] else 1.0
         return (mx * (x - cx), my * (y - cy))

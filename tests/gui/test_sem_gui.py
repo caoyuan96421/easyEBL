@@ -81,9 +81,12 @@ def test_sem_window_live_controls_capture(qtbot, sem, tmp_path):
     # the tools at the top: icon + text
     texts = [a.text() for a in w.tools.actions() if a.text()]
     assert texts[0] in ("Run", "Stop")  # Stop while scanning
-    for t in ("Single", "Capture", "Full FoV", "Autofocus", "Auto stigmation", "Auto gun align", "Auto C/B",
-              "Crosshair", "Scan line", "Field inset", "Advanced…", "Full screen"):
+    for t in ("Single", "Capture", "Full FoV", "A. F.", "A. Stig", "A. G. A.", "Auto C/B",
+              "Crosshair", "Scan line", "Field inset", "Corrected View", "Advanced…", "Full screen"):
         assert t in texts, t
+    assert w.a_af.toolTip().startswith("Autofocus") and w.a_as.toolTip().startswith("Auto stigmation")
+    assert w.a_aga.toolTip().startswith("Auto gun alignment")
+    assert not w.a_corr.isEnabled() and w.l_corr.text() == "Raw view (beam)"  # no field size (no provider)
     assert all(not a.icon().isNull() for a in w.tools.actions() if a.text())
     assert w.tools.toolButtonStyle() == QtCore.Qt.ToolButtonTextUnderIcon
     # console-style change from another thread is reflected in the panels
@@ -401,3 +404,69 @@ def test_custom_ultrahigh_resolution_scan_and_capture(qtbot, sem, monkeypatch):
     cres.setCurrentIndex(cres.findData(None))
     w.capture._res_chosen(cres.currentIndex())
     assert cres.currentData() == "8000x8000"  # cancelled: back to the previous size
+
+
+def test_corrected_view(qtbot, sem):
+    """Corrected View: greyed out without a field size; on by itself (Stage) when one is selected; a
+    menu with the stage and the chips; forced to the chip while a schedule runs; the image turned and
+    cropped, clicks and overlays mapped back to the field as scanned."""
+    import math
+
+    w, eng = sem, sem.engine
+    state = {"options": [], "forced": None}
+    w.correction_provider = lambda: state
+    w.sync_corrected_view()
+    assert not w.a_corr.isEnabled() and w.view.correction is None
+    a = math.radians(30.0)
+    rot = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    state["options"] = [("stage", "Stage", rot), ("chip:Chip 1", "Chip 1", rot @ np.diag([1.0, 1.0]))]
+    w.sync_corrected_view()  # a field size selected: on, the stage
+    assert w.corrected_view() == "stage" and w.a_corr.isChecked() and w.a_corr.text() == "Corrected View (Stage)"
+    assert w.l_corr.text() == "Corrected View: Stage (STS)"
+    # a click: a menu with both and Off
+    w._corrected_clicked()
+    assert [x.text() for x in w.corrected_menu.actions() if x.text()] == ["Stage (STS)", "Chip 1 (CCS)",
+                                                                           "Off (the image as scanned)"]
+    w.corrected_menu.close()
+    w.set_corrected_view("chip:Chip 1")
+    assert w.a_corr.text() == "Corrected View (Chip 1)" and w.l_corr.text() == "Corrected View: Chip 1 (CCS)"
+    # a schedule runs: its chip when it starts – the user can still turn it off (or pick another)
+    # for the run; after it: the user's choice from before the run
+    w.set_corrected_view("stage")
+    state["forced"] = "chip:Chip 1"
+    w.sync_corrected_view()
+    assert w.corrected_view() == "chip:Chip 1" and w.a_corr.isEnabled() and "schedule" in w.l_corr.text()
+    w.set_corrected_view(None)  # the image as scanned, during the run
+    w.sync_corrected_view()
+    assert w.corrected_view() is None and w.l_corr.text() == "Raw view (beam)" and w.view.correction is None
+    state["forced"] = None
+    w.sync_corrected_view()
+    assert w.corrected_view() == "stage" and w.a_corr.isEnabled()
+    # Center with stage: the provider's field → stage map when it gives one
+    w.engine.config.center_um  # noqa: B018
+    c0 = np.asarray(w.engine.config.center_um, float)
+    assert w.stage_move_for(c0[0] + 1.0, c0[1]) == pytest.approx((-1.0, 0.0))  # the mirror: X opposite
+    state["stage_move"] = rot
+    assert w.stage_move_for(c0[0] + 1.0, c0[1]) == pytest.approx((rot[0, 0], rot[1, 0]))
+    del state["stage_move"]
+    # the image: field points shown turned by 30°, cropped; a click maps back to the field point
+    w.scan.b_run.click()
+    qtbot.waitUntil(lambda: w.view.frame() is not None and w.view.frame().complete, timeout=15000)
+    eng.freeze()
+    v = w.view
+    cfg = v.frame().config
+    c = np.asarray(cfg.center_um)
+    d = v.display_transform()
+    assert d is not None and v.display_scale() > 1.0  # cropped: enlarged
+    p0, px = v._widget_point(*c), v._widget_point(*(c + (cfg.width_um / 8, 0.0)))
+    ang = math.degrees(math.atan2(-(px.y() - p0.y()), px.x() - p0.x()))
+    assert ang == pytest.approx(30.0, abs=0.5)  # field +x shown at 30° (counter-clockwise)
+    q = v._widget_point(*(c + (3.0, -2.0)))
+    assert v._field_at(q) == pytest.approx(tuple(c + (3.0, -2.0)), abs=0.05 * cfg.pixel_size_um[0] + 1e-6)
+    r = v.image_rect()
+    for corner in (r.topLeft(), r.bottomRight()):  # every shown pixel is a scanned one: no empty corners
+        inner = QtCore.QPointF(corner.x() + (1 if corner.x() < r.center().x() else -1),
+                               corner.y() + (1 if corner.y() < r.center().y() else -1))
+        assert v._field_at(inner) is not None
+    w.set_corrected_view(None)
+    assert v.display_transform() is None and w.l_corr.text() == "Raw view (beam)"

@@ -483,6 +483,39 @@ def test_timeout_makes_the_link_uncertain_until_resync(mic):
     assert sem.state["contrast"] == 700
 
 
+def test_a_failed_read_is_tried_again_up_to_three_times(mic):
+    """A read with no reply (or a garbled one) is sent again – the link stays connected; three failed
+    tries in a row make it uncertain."""
+    link, sem, stage = mic
+    s = link.session
+    s.sem.timeouts.default = 0.3
+    s.sem.retry_quiet_s = s.stage.retry_quiet_s = 0.05
+    s.simulator.faults.drop_next_reply = 2  # two lost replies: the third try gets it
+    assert link.submit(lambda ss: ss.sem.read("MAG"), POLL, "read").result(10)
+    assert link.state == "connected" and s.sem.retries == 1
+    s.simulator.faults.garble_next_echo = 1  # a garbled echo: tried again
+    assert link.submit(lambda ss: ss.sem.read("MAG"), POLL, "read").result(10)
+    assert link.state == "connected" and s.sem.retries == 2
+    s.stage.query_timeout = 0.3
+
+    def read_x(ss):  # a stage query too (the reply to #STAGE ON is not dropped)
+        ss.sem.command("#STAGE ON")
+        ss.simulator.faults.drop_next_reply = 1
+        try:
+            return ss.stage.read_position("X")
+        finally:
+            ss.sem.command("#STAGE OFF")
+
+    assert link.submit(read_x, POLL, "read X").result(10) is not None
+    assert link.state == "connected" and s.stage.retries == 1
+    s.simulator.faults.drop_next_reply = 3  # three in a row: uncertain
+    with pytest.raises(Exception):
+        link.submit(lambda ss: ss.sem.read("MAG"), POLL, "read").result(10)
+    assert link.state == "uncertain" and "3 tries" in s.sem.uncertain
+    link.resync()
+    assert link.state == "connected"
+
+
 def test_stub_microscope():
     s = StubMicroscope()
     assert s.magnification() is None and not s.connected

@@ -6,7 +6,7 @@ import os
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..schedule import (KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure,
-                        Operation, dose_readout)
+                        Operation, dose_readout, format_duration)
 
 __all__ = ["StagePositionsTab", "PositionsHub", "ChipsTab", "HeightDialog", "ScheduleTab", "OpEditor"]
 
@@ -79,15 +79,13 @@ def _here(stage_position, stage_z):
     return float(pos[0]), float(pos[1]), float(z)
 
 
-#: Record calibration WD & Z: the stage XY must be this close to the calibration sample's (µm)
-RECORD_XY_TOL_UM = 1.0
-
 
 class StagePositionsTab(QtWidgets.QWidget):
     """Named stage positions: X, Y and ΔZ (µm, relative to the calibration sample's Z; positive
-    away from the gun).  The *Calibration sample* (its Z_cal and WD1: *Record calibration WD & Z*) and the *Faraday
-    cup* are always there (replaced, not deleted).  *Go to* moves to X, Y, Z_cal + ΔZ and sets the
-    focus to WD1.  Saved at once; every tab on the same settings follows."""
+    away from the gun).  The *Calibration sample* (its Z is Z_cal: 1000 × the selected field size's
+    nominal WD; WD1: the nominal WD until a beam calibration's focus by hand) and the *Faraday cup*
+    are always there (replaced, not deleted).  *Go to* moves to X, Y, Z_cal + ΔZ and sets the focus
+    to WD1.  Saved at once; every tab on the same settings follows."""
 
     changed = QtCore.Signal()
     gotoRequested = QtCore.Signal(float, float, object, object)  # SCS µm, Z µm (None: keep Z), WD mm (None: keep)
@@ -111,15 +109,9 @@ class StagePositionsTab(QtWidgets.QWidget):
         b_add = QtWidgets.QPushButton("Add…")
         b_add.clicked.connect(self.add_manual)
         self.b_replace = QtWidgets.QPushButton("Replace with current")
-        self.b_replace.setToolTip("the selected position becomes the stage's X, Y, Z now (the calibration sample: "
-                                  "its Z becomes Z_cal, every other ΔZ follows so their Z stays)")
+        self.b_replace.setToolTip("the selected position becomes the stage's X, Y and ΔZ now (the calibration "
+                                  "sample: X, Y only – its Z is Z_cal)")
         self.b_replace.clicked.connect(self.replace_selected)
-        self.b_record = QtWidgets.QPushButton("Record calibration WD && Z")
-        self._record_tip = ("WD1 and Z_cal of the selected field size: the WD in focus on the calibration sample "
-                            "now and the stage Z – focus and stigmate on it at a high magnification first; no "
-                            "other ΔZ changes")
-        self.b_record.setToolTip(self._record_tip)
-        self.b_record.clicked.connect(lambda: self.record_wd())
         self.b_del = QtWidgets.QPushButton("Delete")
         self.b_del.clicked.connect(self.delete_selected)
         self.b_go = QtWidgets.QPushButton("Go to XYZ")
@@ -135,7 +127,7 @@ class StagePositionsTab(QtWidgets.QWidget):
         left.addWidget(self.msg)
         col = QtWidgets.QVBoxLayout()
         col.setSpacing(3)
-        for b in (self.b_go, self.b_go_xy, None, b_cur, b_add, self.b_replace, self.b_record, None, self.b_del):
+        for b in (self.b_go, self.b_go_xy, None, b_cur, b_add, self.b_replace, None, self.b_del):
             if b is None:
                 col.addSpacing(6)
             else:
@@ -145,11 +137,6 @@ class StagePositionsTab(QtWidgets.QWidget):
         lay.addLayout(left, 1)
         lay.addLayout(col)
         PositionsHub.instance().changed.connect(self._hub_changed)
-        # Record calibration WD & Z follows the stage: enabled only at the calibration sample's XY
-        self._xy_timer = QtCore.QTimer(self)
-        self._xy_timer.setInterval(500)
-        self._xy_timer.timeout.connect(self._sync_record)
-        self._xy_timer.start()
         self.refresh()
 
     def _hub_changed(self, settings) -> None:
@@ -183,36 +170,17 @@ class StagePositionsTab(QtWidgets.QWidget):
         finally:
             self.table.blockSignals(False)
         cal = self.settings.calibration
-        fs = self.settings.field_size or "no field size selected"
+        fs = self.settings.field_size
         if cal.z_um is None or cal.wd_mm is None:
-            self.l_cal.setText(f"{cal.name} ({fs}): " + ("Z_cal not recorded" if cal.z_um is None else
-                                                         f"Z_cal {cal.z_um:.1f} µm")
-                               + ", WD1 not recorded – focus on it, then Record calibration WD & Z")
+            self.l_cal.setText(f"{cal.name}: no field size selected – Z_cal and WD1 come from it")
             self.l_cal.setStyleSheet("color:#fb4")
         else:
-            self.l_cal.setText(f"{cal.name} ({fs}): Z_cal {cal.z_um:.1f} µm, WD1 {cal.wd_mm:.4f} mm")
+            how = "focused by hand" if self.settings.wd1_focused() else "nominal, until a beam calibration's focus"
+            self.l_cal.setText(f"{cal.name} ({fs}): Z_cal {cal.z_um:.1f} µm, WD1 {cal.wd_mm:.4f} mm ({how})")
             self.l_cal.setStyleSheet("")
         self._sync_buttons()
 
-    def at_calibration_sample(self) -> tuple:
-        """(the stage XY is within :data:`RECORD_XY_TOL_UM` of the calibration sample's, why not)."""
-        cal = self.settings.calibration
-        pos = self.stage_position()
-        if pos is None:
-            return False, "the stage position is not known"
-        d = ((pos[0] - cal.x) ** 2 + (pos[1] - cal.y) ** 2) ** 0.5
-        if d > RECORD_XY_TOL_UM:
-            return False, (f"the stage is {d:.1f} µm from the calibration sample ({cal.x:.1f}, {cal.y:.1f}) µm: "
-                           f"go there first (within {RECORD_XY_TOL_UM:g} µm)")
-        return True, ""
-
-    def _sync_record(self) -> None:
-        ok, why = self.at_calibration_sample()
-        self.b_record.setEnabled(ok)
-        self.b_record.setToolTip(self._record_tip if ok else f"{self._record_tip}\n\nNot now: {why}")
-
     def _sync_buttons(self) -> None:
-        self._sync_record()
         p = self._selected()
         for b in (self.b_replace, self.b_go_xy):
             b.setEnabled(p is not None)
@@ -292,13 +260,11 @@ class StagePositionsTab(QtWidgets.QWidget):
         if isinstance(here, str):
             return self._error(here)
         x, y, z = here
-        cal = p.role == "calibration"
-        if cal:
-            what = (f"Z_cal {z:.1f} µm; every other ΔZ changes so their Z stays (record the WD again: Record calibration WD & Z)"
-                    if p.z_um is None or abs(z - p.z_um) > 1e-6 else f"Z_cal {z:.1f} µm (unchanged)")
+        if p.role == "calibration":
+            what = "its Z stays Z_cal (from the field size)"
         else:
             dz = self.settings.dz_here(z)
-            what = "ΔZ not known (the calibration sample's Z is not recorded)" if dz is None else f"ΔZ {dz:+.1f} µm"
+            what = "ΔZ not known (no field size selected)" if dz is None else f"ΔZ {dz:+.1f} µm"
         if confirm and QtWidgets.QMessageBox.question(
                 self, "Stage position", f"Replace {p.name!r} with the stage now: ({x:.2f}, {y:.2f}) µm, {what}?") \
                 != QtWidgets.QMessageBox.Yes:
@@ -307,35 +273,6 @@ class StagePositionsTab(QtWidgets.QWidget):
         self.settings.replace_position(p.name, x, y, z)
         self._save(f"{p.name!r}: ({x:.2f}, {y:.2f}) µm, {what}")
         self.table.selectRow(r)
-
-    def record_wd(self, confirm: bool = True) -> bool:
-        """WD1 and Z_cal from the column and the stage now (no other ΔZ changes); the stage XY must be
-        at the calibration sample's."""
-        cal = self.settings.calibration
-        ok, why = self.at_calibration_sample()
-        if not ok:
-            self._error(why)
-            return False
-        wd, z = self.wd(), self.stage_z()
-        if wd is None:
-            self._error("the working distance is not known (microscope not connected?)")
-            return False
-        if z is None:
-            self._error("the stage Z is not known (microscope not connected?)")
-            return False
-        if confirm and QtWidgets.QMessageBox.question(
-                self, "Record calibration WD & Z",
-                "Make sure the calibration sample is in focus.\n\n"
-                f"WD1 = {wd:.4f} mm at Z_cal {z:.1f} µm for {cal.name!r}?  (Focused and stigmated on it at a high "
-                "magnification?  The chip heights must be recorded at this Z.)") \
-                != QtWidgets.QMessageBox.Yes:
-            return False
-        r = _selected_row(self.table)
-        self.settings.record_wd(wd, z)
-        self._save(f"{cal.name!r}: WD1 {wd:.4f} mm at Z_cal {z:.1f} µm")
-        if r >= 0:
-            self.table.selectRow(r)
-        return True
 
     def add_manual(self) -> None:
         d = QtWidgets.QDialog(self)
@@ -374,7 +311,7 @@ class StagePositionsTab(QtWidgets.QWidget):
         if xyz:
             z = self.settings.z_of(p)
             if z is None:
-                return self._error(f"{p.name!r}: Z not known (" + ("Record calibration WD & Z on the calibration sample"
+                return self._error(f"{p.name!r}: Z not known (" + ("no field size selected"
                                    if self.settings.calibration.z_um is None else "no ΔZ: Replace with current") + ")")
             wd = self.settings.calibration.wd_mm
         self.gotoRequested.emit(p.x, p.y, z, wd)
@@ -397,7 +334,17 @@ class ChipsTab(QtWidgets.QWidget):
         self.stage_position = lambda: None
         self.alignment = lambda name: ""  # () -> status text of a chip's CCS → SCS map
         self.z_cal = lambda: None  # () -> the calibration sample's Z (µm) | None
-        self.table = _table(["Name", "Origin X (µm)", "Origin Y (µm)", "Alignment", "Height", "Note"])
+        self.measured = lambda name: None  # () -> a chip's measured ChipTransform (Global Align) | None
+        self.forget = lambda name: None  # forget a chip's measured map
+        self.axes = lambda: None  # () -> StageAxes
+        self.confirm = True  # ask before a typed value replaces a measured map
+        self.table = _table(["Name", "Origin X (µm)", "Origin Y (µm)", "Rotation (mrad)", "Scale", "Shear (mrad)",
+                             "Alignment", "Height", "Note"])
+        for k, tip in ((3, "the chip's rotation on the stage beyond the stage axes (positive: counter-clockwise)"),
+                       (4, "the chip's scale (1: as designed)"), (5, "the chip's shear")):
+            self.table.horizontalHeaderItem(k).setToolTip(tip + " – typed for a first alignment by eye (the "
+                                                          "pattern on the plot follows); green: measured by Global "
+                                                          "Align (editing replaces the measured map)")
         self.table.itemChanged.connect(self._edited)
         self.table.itemSelectionChanged.connect(lambda: self.selectionChanged.emit(self.selected()))
         self.msg = QtWidgets.QLabel()
@@ -451,13 +398,18 @@ class ChipsTab(QtWidgets.QWidget):
         try:
             self.table.setRowCount(len(self.schedule.chips))
             for r, c in enumerate(self.schedule.chips):
-                vals = (c.name, f"{c.origin[0]:.3f}", f"{c.origin[1]:.3f}", self.alignment(c.name),
-                        c.height.describe(), c.note)
+                rot, sc, sh = self._params(c)
+                g = self.measured(c.name)
+                vals = (c.name, f"{c.origin[0]:.3f}", f"{c.origin[1]:.3f}", f"{rot:+.3f}", f"{sc:.6f}", f"{sh:+.3f}",
+                        self.alignment(c.name), c.height.describe(), c.note)
                 for k, v in enumerate(vals):
                     it = QtWidgets.QTableWidgetItem(v)
-                    if k in (3, 4):
+                    if k in (6, 7):
                         it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
-                    if k == 4 and (c.height.mode == "none" or c.height.problem(self.z_cal(), check_z=True)):
+                    if k in (3, 4, 5) and g is not None:
+                        it.setForeground(QtGui.QBrush(QtGui.QColor("#5d5")))
+                        it.setToolTip("measured by Global Align – editing replaces the measured map")
+                    if k == 7 and (c.height.mode == "none" or c.height.problem(self.z_cal(), check_z=True)):
                         it.setForeground(QtGui.QBrush(QtGui.QColor("#fb4")))
                         it.setToolTip(c.height.problem(self.z_cal(), check_z=True) or "the focus is kept")
                     self.table.setItem(r, k, it)
@@ -487,6 +439,17 @@ class ChipsTab(QtWidgets.QWidget):
         self.msg.setStyleSheet("")
         self.changed.emit()
 
+    def _params(self, c) -> tuple:
+        """(rotation mrad, scale, shear mrad) shown for chip *c*: measured (Global Align) or typed."""
+        from ..coords import linear_params
+
+        g = self.measured(c.name)
+        axes = self.axes()
+        if g is None or axes is None:
+            return c.rotation_mrad, c.scale, c.shear_mrad
+        p = linear_params(g.correction(axes))
+        return p["rotation_mrad"], p["scale"], p["shear"] * 1e3
+
     def _edited(self, item) -> None:
         r, k = item.row(), item.column()
         c = self.schedule.chips[r]
@@ -497,7 +460,28 @@ class ChipsTab(QtWidgets.QWidget):
             elif k in (1, 2):
                 v = float(txt)
                 c.origin = (v, c.origin[1]) if k == 1 else (c.origin[0], v)
-            elif k == 5:
+            elif k in (3, 4, 5):
+                v = float(txt)
+                if k == 4 and not v > 0:
+                    raise ValueError("the scale must be positive")
+                g = self.measured(c.name)
+                if g is not None:
+                    if self.confirm and QtWidgets.QMessageBox.question(
+                            self, "Chips", f"{c.name} is aligned (Global Align).  Replace its measured map with "
+                            "typed values?") != QtWidgets.QMessageBox.Yes:
+                        self.refresh(select=c.name)
+                        return
+                    # start from the measured map: its origin, rotation, scale and shear
+                    c.rotation_mrad, c.scale, c.shear_mrad = self._params(c)
+                    c.origin = tuple(float(x) for x in g.offset)
+                    self.forget(c.name)
+                if k == 3:
+                    c.rotation_mrad = v
+                elif k == 4:
+                    c.scale = v
+                else:
+                    c.shear_mrad = v
+            elif k == 8:
                 c.note = txt
         except ValueError as e:
             self.refresh()
@@ -561,7 +545,7 @@ class HeightDialog(QtWidgets.QDialog):
         self.z_cal, self.nominal_wd, self.wd1 = z_cal, nominal_wd, wd1
         intro = QtWidgets.QLabel(
             "The WD in focus on the chip (WD2), with the stage Z left at the calibration sample's Z_cal"
-            + (f" ({z_cal:.1f} µm)" if z_cal is not None else " (not recorded: Stage positions → Record calibration WD & Z)")
+            + (f" ({z_cal:.1f} µm)" if z_cal is not None else " (no field size selected)")
             + ".  During the run Z stays at Z_cal and the focus is set to the chip's WD at each field.")
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#9aa")
@@ -780,8 +764,7 @@ class OpEditor(QtWidgets.QWidget):
     The window sets the providers: ``presets()`` (beam preset names | None), ``positions()``
     ({name: StagePosition}), ``chips()`` (chip names), ``top_cells(path)``, ``dose_text(op)`` (the
     doses per layer), ``local_fields(op)`` (the field name of each Local marker | None), ``current_for(op)``
-    ((current pA, measured) in force at that step), ``column_measured(op)`` (a Column setting's
-    current is replaced by a Measure beam current step), ``fields_info(op)`` (text about the Exposure's fields
+    ((current pA, measured) in force at that step), ``fields_info(op)`` (text about the Exposure's fields
     and markers), ``field_centres(op)`` (CCS centres of its fields), ``field_sizes()``
     ([FieldSize]) and ``stored_beamcal()`` (the beam calibration stored for the schedule's field
     size | None)."""
@@ -804,7 +787,7 @@ class OpEditor(QtWidgets.QWidget):
         self.dose_text = lambda op: ""
         self.local_fields = lambda op: []
         self.current_for = lambda op: (0.0, False)
-        self.column_measured = lambda op: False
+        self.plan_of = lambda op: None  # (op) -> its StepPlan | None (dwell, beam time)
         self.fields_info = lambda op: ""
         self.field_centres = lambda op: []
         self.field_sizes = lambda: []
@@ -844,6 +827,7 @@ class OpEditor(QtWidgets.QWidget):
         if self.info is not None and isinstance(self.op, Exposure):
             self.info.setText(self.fields_info(self.op))
         self._local_fields()
+        self._readout()
 
     def _local_fields(self) -> None:
         """The field each Local marker is assigned to (the table's last column; — : not used)."""
@@ -949,6 +933,34 @@ class OpEditor(QtWidgets.QWidget):
         self._cfg_spin(f, "refuse a fit worse than", "max_rms_um", 1e3, lo=1, hi=5000, decimals=0, suffix=" nm",
                        step=10)
         self._cfg_spin(f, "low-pass", "filter_periods", lo=0.5, hi=20, decimals=1, suffix=" periods", step=0.5)
+        from ..beamcal import BEAMCAL_SPEEDS, image_time_s
+        from ...imaging.engine.settings import speed_by_name
+
+        sc = QtWidgets.QComboBox()
+        for name in BEAMCAL_SPEEDS:
+            sc.addItem(speed_by_name(name).label(), name)
+        sc.setCurrentIndex(max(0, sc.findData(op.config.speed)))
+        sc.setToolTip("the scan speed of the grid image (easyEBL's scan presets: the pixel dwell)")
+        self.speed_combo = sc
+        self.image_time = QtWidgets.QLabel()
+        self.image_time.setStyleSheet("color:#9aa")
+
+        def show_time(*_):
+            c = self.op.config
+            try:
+                t = image_time_s(c.pixels, c.frames, c.speed)
+                self.image_time.setText(f"≈ {t / 60:.1f} min" if t >= 60 else f"≈ {t:.0f} s")
+            except Exception:  # noqa: BLE001
+                self.image_time.setText("")
+
+        sc.currentIndexChanged.connect(lambda _: (self._cfg("speed", sc.currentData()), show_time()))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(sc, 1)
+        row.addWidget(self.image_time)
+        f.addRow("scan speed", row)
+        for w in self.findChildren(QtWidgets.QSpinBox):  # pixels / frames change the time too
+            w.valueChanged.connect(show_time)
+        show_time()
         mm = mag_combo(op.config.focus_magnification, lambda m: self._cfg("focus_magnification", int(m)))
         mm.setToolTip("each focus by hand: zoomed in on the grid at this magnification (the focus at WD1, or at the "
                       "chips' WD – it should be close); the WD then is WD1 / the one the beam is calibrated at")
@@ -978,13 +990,24 @@ class OpEditor(QtWidgets.QWidget):
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
         f.addRow(info)
-        sk = QtWidgets.QCheckBox("skip: use the Column setting's beam current")
+        sk = QtWidgets.QCheckBox("skip: use the beam current typed below")
         sk.setChecked(op.skip)
-        sk.toggled.connect(lambda on: self._set("skip", bool(on)))
         f.addRow(sk)
-        s = _spin(op.view_um, 1, 5000, 1, " µm", 5)
-        s.setToolTip("width of the image the cup is found in (the cup must be fully inside)")
-        s.valueChanged.connect(lambda v: self._set("view_um", float(v)))
+        cs = _spin(op.current_pa, 0, 1e6, 2, " pA", 10)
+        cs.setSpecialValueText("not set")
+        cs.setToolTip("when skipped: the beam current the following Exposures calculate their dwell from "
+                      "(dose · step² / I); not set: an Exposure cannot run")
+        cs.valueChanged.connect(lambda val: self._set("current_pa", float(val)))
+        cs.setEnabled(op.skip)
+        self.current_field = cs
+        f.addRow("beam current", cs)
+        sk.toggled.connect(lambda on: (self._set("skip", bool(on)), cs.setEnabled(bool(on))))
+        s = _spin(op.view_um or 0.0, 0, 5000, 1, " µm", 5)
+        s.setSpecialValueText("full field")
+        s.setToolTip("width of the image the cup is found in (the cup must be fully inside); lowest: the full "
+                     "field of the field size")
+        s.valueChanged.connect(lambda v: self._set("view_um", float(v) if v > 0 else None))
+        self.cup_width = s
         f.addRow("image width", s)
         px = QtWidgets.QSpinBox()
         px.setRange(16, 4096)
@@ -1052,19 +1075,12 @@ class OpEditor(QtWidgets.QWidget):
         pr.setToolTip("a beam preset of the microscope module (Microscope → Beam presets…)")
         pr.currentIndexChanged.connect(lambda _: self._set("preset", pr.currentData()))
         f.addRow("beam", pr)
-        if self.column_measured(op):
-            cs = QtWidgets.QLineEdit("Using measured value")
-            cs.setEnabled(False)
-            cs.setToolTip("the Measure beam current step after this one measures the beam current: the Exposures "
-                          "calculate their dwell from it (skip that step to use a current typed here)")
-        else:
-            cs = _spin(op.current_pa, 0, 1e6, 2, " pA", 10)
-            cs.setToolTip("beam current the following Exposures calculate their dwell from (dose · step² / I); "
-                          "0 pA: not set – an Exposure cannot run" + ("" if first else
-                          ".  With 'Keep as is', 0 keeps the current in force"))
-            cs.valueChanged.connect(lambda val: self._set("current_pa", float(val)))
-        self.current_field = cs
-        f.addRow("beam current", cs)
+        if not first:
+            note = QtWidgets.QLabel("Another beam: its current is not known – add a Measure beam current step "
+                                    "after this one.")
+            note.setWordWrap(True)
+            note.setStyleSheet("color:#9aa")
+            f.addRow(note)
         if not first:
             note = QtWidgets.QLabel("The field size is the schedule's (the first Column setting).")
             note.setStyleSheet("color:#9aa")
@@ -1151,6 +1167,7 @@ class OpEditor(QtWidgets.QWidget):
             f.addRow(self.readout)
             self._readout()
             v.addWidget(g)
+            self._array(v)
 
         # --- global align
         g = QtWidgets.QGroupBox("Global Align (CCS markers, all in one field: written first)")
@@ -1232,11 +1249,80 @@ class OpEditor(QtWidgets.QWidget):
         v.addLayout(g)
         self.refresh_info()
 
+    def _array(self, v) -> None:
+        """The optional Array group: nx × ny copies, their shift and dose factor increment."""
+        op = self.op
+        g = QtWidgets.QGroupBox("Array (copies of the pattern, the dose factor stepped)")
+        g.setCheckable(True)
+        g.setChecked(op.array)
+        g.toggled.connect(lambda on: self._set("array", bool(on), rebuild=True))
+        self.array_group = g
+        v.addWidget(g)
+        if not op.array:
+            return
+        f = QtWidgets.QFormLayout(g)
+        row = QtWidgets.QHBoxLayout()
+        spins = []
+        for k, name in enumerate(("x", "y")):
+            s = QtWidgets.QSpinBox()
+            s.setRange(1, 1000)
+            s.setValue(op.array_n[k])
+            s.setPrefix(f"{name} ")
+            s.setKeyboardTracking(False)
+            spins.append(s)
+            row.addWidget(s)
+        self.array_nx, self.array_ny = spins
+
+        def set_n(*_):
+            self._set("array_n", (spins[0].value(), spins[1].value()))
+            show()
+
+        for s in spins:
+            s.valueChanged.connect(set_n)
+        f.addRow("copies", row)
+        f.addRow("shift (dx, dy)", _pair(*op.array_pitch, lambda p: (self._set("array_pitch", p), show())))
+        ds = _spin(op.array_dose_step, -10, 10, 3, "", 0.05)
+        ds.setToolTip("copy (i, j) is written at dose factor 1 + (j·nx + i)·Δ (× the GDS datatype's factor); "
+                      "copy (0, 0) first, X fastest")
+        ds.valueChanged.connect(lambda val: (self._set("array_dose_step", float(val)), show()))
+        self.array_step = ds
+        f.addRow("dose factor increment Δ", ds)
+        sf = QtWidgets.QCheckBox("array within the same field (shapes cut at the field's edge)")
+        sf.setChecked(op.array_same_field)
+        sf.setToolTip("on: every field holds all the copies, the shapes clipped at the field's edge; off: each "
+                      "copy is a field of its own (its own stage move, focus and Local marker)")
+        sf.toggled.connect(lambda on: self._set("array_same_field", bool(on)))
+        self.array_same = sf
+        f.addRow(sf)
+        ce = QtWidgets.QCheckBox("centre the array on the pattern (else copy (0, 0) stays where the GDS puts it)")
+        ce.setChecked(op.array_centered)
+        ce.toggled.connect(lambda on: self._set("array_centered", bool(on)))
+        self.array_centre = ce
+        f.addRow(ce)
+        lab = QtWidgets.QLabel()
+        lab.setWordWrap(True)
+        self.array_info = lab
+        f.addRow(lab)
+
+        def show():
+            o = self.op
+            lo, hi = o.array_dose_factors()
+            n = o.array_n[0] * o.array_n[1]
+            lab.setText(f"{n} copies, dose factor {lo:.3f} … {hi:.3f} ({o.dose_uC_cm2 * lo:.4g} … "
+                        f"{o.dose_uC_cm2 * hi:.4g} µC/cm² before the GDS's factor)")
+            lab.setStyleSheet("color:#f88" if lo < 0 else "color:#9aa")
+
+        show()
+
     def _readout(self, *_):
         op = self.op
         if isinstance(op, Exposure) and self.readout is not None:
             cur, measured = self.current_for(op)
-            self.readout.setText(dose_readout(op.dose_uC_cm2, op.step_nm, cur, measured))
+            text = dose_readout(op.dose_uC_cm2, op.step_nm, cur, measured)
+            p = self.plan_of(op)
+            if p is not None and p.beam_time_s is not None:
+                text += f"; beam time ≈ {format_duration(p.beam_time_s)} (exposure only: no stage, alignment "                         "or settling)"
+            self.readout.setText(text)
             self.readout.setStyleSheet("color:#9aa" if measured or cur > 0 else "color:#f88")
 
     def _set_layers(self, text: str) -> None:
@@ -1345,9 +1431,22 @@ class ScheduleTab(QtWidgets.QWidget):
         self.plans = None
         self.states: list = []
         self.new_exposure = lambda: Exposure()  # what Add → Exposure adds (the window sets the chip)
-        self.list = QtWidgets.QListWidget()
-        self.list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-        self.list.currentRowChanged.connect(self._select)
+        self.output_rate = lambda: None  # () -> the DAQ's output rate the exposure streams at (the window sets it)
+        t = QtWidgets.QTableWidget(0, 2)
+        t.setHorizontalHeaderLabels(["Step", "Dose · dwell"])
+        t.verticalHeader().setVisible(False)
+        t.setShowGrid(False)
+        t.setWordWrap(False)
+        t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        t.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        t.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        t.verticalHeader().setDefaultSectionSize(t.fontMetrics().height() + 6)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        hh.setHighlightSections(False)
+        t.currentCellChanged.connect(lambda r, _c, pr, _pc: self._select(r) if r != pr else None)
+        self.table = t
         add = QtWidgets.QToolButton()
         add.setText("Add ▾")
         add.setPopupMode(QtWidgets.QToolButton.InstantPopup)
@@ -1405,7 +1504,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self.b_from = QtWidgets.QPushButton("Run from selected")
         self.b_from.setToolTip("from the selected step, skipping the three fixed steps – only when the column is "
                                "at the schedule's WD and the beam and field calibrations are in force")
-        self.b_from.clicked.connect(lambda: self.runRequested.emit(max(0, self.list.currentRow())))
+        self.b_from.clicked.connect(lambda: self.runRequested.emit(max(0, self.table.currentRow())))
         self.b_pause = QtWidgets.QPushButton("Pause")
         self.b_pause.setCheckable(True)
         self.b_pause.toggled.connect(self.pauseRequested.emit)
@@ -1421,7 +1520,7 @@ class ScheduleTab(QtWidgets.QWidget):
         tl = QtWidgets.QVBoxLayout(top)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.addLayout(bar)
-        tl.addWidget(self.list, 1)
+        tl.addWidget(self.table, 1)
         sp.addWidget(top)
         bottom = QtWidgets.QWidget()
         bl = QtWidgets.QVBoxLayout(bottom)
@@ -1474,27 +1573,77 @@ class ScheduleTab(QtWidgets.QWidget):
         self._update_items()
 
     def refresh(self, select: int | None = None) -> None:
-        cur = self.list.currentRow() if select is None else select
-        self.list.blockSignals(True)
-        self.list.clear()
+        cur = self.table.currentRow() if select is None else select
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
         if len(self.states) != len(self.schedule):
             self.states = (self.states + ["pending"] * len(self.schedule))[:len(self.schedule)]
-        for _ in self.schedule.operations:
-            self.list.addItem(QtWidgets.QListWidgetItem())
+        self.table.setRowCount(len(self.schedule))
+        for i in range(len(self.schedule)):
+            for c in (0, 1):
+                self.table.setItem(i, c, QtWidgets.QTableWidgetItem())
         self._update_items()
-        self.list.blockSignals(False)
         cur = max(0, min(cur, len(self.schedule) - 1))
-        self.list.setCurrentRow(cur)
+        self.table.setCurrentCell(cur, 0)
+        self.table.blockSignals(False)
         self._select(cur)
         self.count.setText(f"{len(self.schedule)} steps")
 
     def _update_items(self) -> None:
-        for i in range(self.list.count()):
+        for i in range(self.table.rowCount()):
             self._update_item(i)
 
+    def row_text(self, i: int, column: int = 0) -> str:
+        it = self.table.item(i, column)
+        return it.text() if it is not None else ""
+
+    def _dose_cell(self, op, p) -> tuple:
+        """Column 2: (text, tooltip, colour | None) – an Exposure's actual dose and dwell ("–": not known
+        yet), a Measure beam current step's current."""
+        if isinstance(op, BeamCurrentStep):
+            if p is None:
+                return "", "", None
+            if op.active:
+                return ((f"{p.beam_pa:.4g} pA", "the beam current measured", None) if p.beam_pa
+                        else ("– pA", "measured when the step runs", None))
+            return (f"{op.current_pa:g} pA", "typed (not measured)", None) if op.current_pa \
+                else ("– pA", "skipped, no current typed", "#f88")
+        if not isinstance(op, Exposure) or op.alignment_only:
+            return "", "", None
+        from ..compiler import scan_settings
+
+        lo, hi = op.array_dose_factors()
+        dwell = p.dwell_s if p is not None else None
+        try:
+            vs = scan_settings(self.schedule.vector_settings, self.output_rate())
+            t_min = vs.min_samples_per_point / vs.rate
+        except Exception:  # noqa: BLE001
+            t_min = 0.0
+        d0 = op.dose_uC_cm2
+
+        def rng(a, b, fmt, unit):
+            return f"{fmt(a)} {unit}" if abs(b - a) <= 1e-12 * max(1.0, abs(a)) else f"{fmt(a)}–{fmt(b)} {unit}"
+
+        g = lambda v: f"{v:.4g}"  # noqa: E731
+        if dwell is None:
+            return (f"{rng(d0 * lo, d0 * hi, g, 'µC/cm²')} · – µs", "nominal dose; the dwell once the beam current "
+                    "is known", None)
+        # the writer gives every point at least one sample: a shorter dwell writes a higher dose
+        dw = [max(dwell * f, t_min) if f > 0 else 0.0 for f in (lo, hi)]
+        dose = [d0 * x / dwell for x in dw]
+        clamped = any(f > 0 and dwell * f < t_min for f in (lo, hi))
+        text = f"{rng(dose[0], dose[1], g, 'µC/cm²')} · {rng(dw[0] * 1e6, dw[1] * 1e6, g, 'µs')}"
+        tip = "actual dose (× the GDS datatype's factor) and dwell per point"
+        if clamped:
+            tip += (f"; the dwell is below one DAC sample ({t_min * 1e6:.3g} µs at {vs.rate / 1e6:.4g} MS/s): the "
+                    "points are written longer – "
+                    "a higher dose than set (lower the beam current or raise the dose / step)")
+        return text, tip, "#fb4" if clamped else None
+
     def _update_item(self, i: int, message: str = "") -> None:
-        it = self.list.item(i)
-        if it is None or i >= len(self.schedule):
+        it = self.table.item(i, 0)
+        it2 = self.table.item(i, 1)
+        if it is None or it2 is None or i >= len(self.schedule):
             return
         op = self.schedule[i]
         st = self.states[i] if i < len(self.states) else "pending"
@@ -1505,6 +1654,11 @@ class ScheduleTab(QtWidgets.QWidget):
             nf = (f" (stored {p.beamcal.created.replace('T', ' ')})" if p.beamcal is not None
                   else " (none stored: measures)")
         title = op.title()
+        if isinstance(op, Exposure) and not op.alignment_only and p is not None and p.beam_time_s is not None:
+            nf += f" – ≈ {format_duration(p.beam_time_s)}"
+        text2, tip2, col2 = self._dose_cell(op, p)
+        it2.setText(text2)
+        it2.setToolTip(tip2)
         it.setText(f"{i + 1}. {STATE_MARK[st]}{title}{nf}" + ("  ⚠" if warns else "")
                    + (f"  – {message}" if message and st == "running" else ""))
         tip = "\n".join(warns)
@@ -1517,13 +1671,15 @@ class ScheduleTab(QtWidgets.QWidget):
         elif col is None and warns:
             col = "#f88"
         it.setForeground(QtGui.QBrush(QtGui.QColor(col)) if col else QtGui.QBrush())
+        c2 = "#777" if not op.enabled else col2
+        it2.setForeground(QtGui.QBrush(QtGui.QColor(c2)) if c2 else QtGui.QBrush())
         f = it.font()
         f.setStrikeOut(not op.enabled)
         f.setBold(isinstance(op, ColumnSetting) or self.schedule.is_fixed(i))
         it.setFont(f)
 
     def _show_warnings(self) -> None:
-        i = self.list.currentRow()
+        i = self.table.currentRow()
         w = self.plans[i].warnings if self.plans is not None and 0 <= i < len(self.plans) else []
         self.warn.setText("\n".join("⚠ " + x for x in w))
 
@@ -1535,7 +1691,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self.selectionChanged.emit(i)
 
     def _sync_buttons(self) -> None:
-        i = self.list.currentRow()
+        i = self.table.currentRow()
         s = self.schedule
         n = len(s) if s is not None else 0
         idle = self.b_run.isEnabled()
@@ -1545,13 +1701,13 @@ class ScheduleTab(QtWidgets.QWidget):
         self.b_down.setEnabled(idle and s is not None and s.can_move(i, i + 1))
 
     def selected(self) -> int:
-        return self.list.currentRow()
+        return self.table.currentRow()
 
     def select(self, i: int) -> None:
-        self.list.setCurrentRow(i)
+        self.table.setCurrentCell(i, 0)
 
     def _op_edited(self) -> None:
-        self._update_item(self.list.currentRow())
+        self._update_item(self.table.currentRow())
         self.changed.emit()
 
     def _settings_edited(self, *_):
@@ -1579,7 +1735,7 @@ class ScheduleTab(QtWidgets.QWidget):
     def add_op(self, op: Operation) -> None:
         from ..schedule import FIXED_STEPS
 
-        i = self.list.currentRow()
+        i = self.table.currentRow()
         at = len(self.schedule) if i < 0 else max(i + 1, len(FIXED_STEPS))
         self.schedule.operations.insert(at, op)
         self.states.insert(at, "pending")
@@ -1589,12 +1745,12 @@ class ScheduleTab(QtWidgets.QWidget):
     def duplicate(self) -> None:
         from ..schedule import op_from_dict
 
-        i = self.list.currentRow()
+        i = self.table.currentRow()
         if i > 0:
             self.add_op(op_from_dict(self.schedule[i].to_dict()))
 
     def delete(self) -> None:
-        i = self.list.currentRow()
+        i = self.table.currentRow()
         if not self.schedule.can_delete(i):
             return
         del self.schedule.operations[i]
@@ -1603,7 +1759,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self.changed.emit()
 
     def move(self, d: int) -> None:
-        i = self.list.currentRow()
+        i = self.table.currentRow()
         j = i + d
         if not self.schedule.can_move(i, j):
             return

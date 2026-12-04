@@ -283,7 +283,8 @@ def test_auto_gun_alignment_button(qtbot, bundle, monkeypatch):
 
 def test_stage_positions_in_the_microscope_window(qtbot, bundle):
     """The Lithography window's Stage Positions, in the Microscope window: the same list (shared settings); ΔZ
-    against the calibration sample, Record WD (WD1 of the field size, Z_cal), Go to XYZ: Z_cal + ΔZ and WD1."""
+    against Z_cal (1000 × the field size's nominal WD), WD1 the nominal WD until focused by hand (not saved),
+    Go to XYZ: Z_cal + ΔZ and WD1; the field size's Z and WD only once confirmed."""
     from easyebl.litho.module.tabs import StagePositionsTab
     from easyebl.litho.settings import LithoSettings
     from easyebl.microscope.gui import MicroscopeWindow
@@ -299,21 +300,25 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle):
     wd = bundle.sem.working_distance_mm()
     x, y, z = (bundle.stage.positions[k] for k in ("X", "Y", "Z"))
     shared.calibration.x, shared.calibration.y = x, y  # the stage is at the calibration sample
-    assert pt.record_wd(confirm=False)  # focused on the calibration sample
     cal = shared.calibration
-    assert cal.wd_mm == pytest.approx(wd, abs=1e-4) and cal.z_um == pytest.approx(z) and cal.wd1 == {"250 µm": cal.wd_mm}
-    assert "WD1" in litho.l_cal.text() and "not recorded" not in litho.l_cal.text()
+    assert not hasattr(pt, "b_record")
+    litho.refresh()
+    assert cal.z_um == 11000.0 and cal.wd_mm == 11.0 and "(nominal" in litho.l_cal.text()  # 250 µm: nominal 11 mm
+    shared.record_wd(wd)  # a beam calibration's focus by hand
+    pt.refresh()
+    assert cal.wd_mm == pytest.approx(wd, abs=1e-4) and "focused by hand" in pt.l_cal.text()
+    assert "wd1" not in str(shared.to_dict()) and "z_um" not in str(shared.to_dict())  # not saved
     pt.add_current("Cup")
     p = shared.positions()["Cup"]
-    assert (p.x, p.y) == pytest.approx((x, y)) and p.dz == pytest.approx(0.0)
+    assert (p.x, p.y) == pytest.approx((x, y)) and p.dz == pytest.approx(z - 11000.0)
     assert litho.table.rowCount() == 3 and litho.table.item(2, 0).text() == "Cup"
     assert LithoSettings.load(shared.path).positions()["Cup"] == p  # saved
     moves, wds = [], []
-    w.move = lambda targets, relative=False: moves.append((targets, relative)) or object()
+    w.move = lambda targets, relative=False, confirm=None: moves.append((targets, relative)) or object()
     w._call = lambda fn, *a, what="": wds.append((fn.__name__, a))
     pt.table.selectRow(2)
     pt.b_go.click()
-    assert moves == [({"X": p.x, "Y": p.y, "Z": pytest.approx(z)}, False)]
+    assert moves == [({"X": p.x, "Y": p.y, "Z": pytest.approx(z)}, False)]  # Z_cal + ΔZ
     assert wds == [("set_working_distance", (cal.wd_mm,))]
     pt.b_go_xy.click()
     assert moves[-1] == ({"X": p.x, "Y": p.y}, False) and len(wds) == 1
@@ -325,12 +330,24 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle):
     assert w.field_size.currentData() == "250 µm"
     moves.clear()
     wds.clear()
-    assert w.select_field_size("250 µm")
+    assert w.select_field_size("250 µm", confirm=False)
     assert ("set_magnification", (500,)) in wds and ("set_working_distance", (cal.wd_mm,)) in wds
     assert moves == [({"Z": 11000.0}, False)]
     moves.clear()
     wds.clear()
-    assert w.select_field_size("500 µm")  # no WD1 recorded for it: the nominal WD
+    assert w.select_field_size("500 µm", confirm=False)  # not focused by hand: the nominal WD
     assert ("set_working_distance", (24.0,)) in wds and moves == [({"Z": 24000.0}, False)]
-    assert shared.field_size == "500 µm" and cal.wd_mm is None and LithoSettings.load(shared.path).field_size == "500 µm"
+    assert shared.field_size == "500 µm" and cal.wd_mm == 24.0 and LithoSettings.load(shared.path).field_size == "500 µm"
+    # declined: the magnification only – neither Z nor the focus
+    from PySide6 import QtWidgets as _qw
+
+    moves.clear()
+    wds.clear()
+    orig = _qw.QMessageBox.question
+    _qw.QMessageBox.question = staticmethod(lambda *a, **k: _qw.QMessageBox.No)
+    try:
+        assert w.select_field_size("250 µm", confirm=True)
+    finally:
+        _qw.QMessageBox.question = orig
+    assert ("set_magnification", (500,)) in wds and not moves and not any(n == "set_working_distance" for n, _ in wds)
     assert not w.select_field_size("nope")

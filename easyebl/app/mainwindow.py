@@ -8,10 +8,9 @@
 * **Right** – the settings of the subsystem of the active tab (SEM scan / field of view / column,
   EDS acquire / map / composition with the Data Manager under them, lithography chips and
   exposure schedule).
-* **Bottom** – three side by side: the messages of every subsystem (coloured by source, warnings
-  and errors marked); calibration, alignment and a small SEM view (for picking markers without
-  leaving the Lithography tab – brought forward and highlighted while a pick waits); the EDS
-  live spectrum.
+* **Bottom** – side by side: the messages of every subsystem (coloured by source, warnings and
+  errors marked) and the EDS live spectrum.  A marker pick of the lithography brings the SEM tab
+  forward (the pick is there).
 * **Status bar** – a light per piece of hardware (green connected, blue simulator, orange waiting
   or check, red failed).
 * **Menus** – *File*, *Hardware*, the active subsystem's menus (its *File* items in the program's
@@ -35,8 +34,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .backend import COMPONENTS
 
-__all__ = ["MainWindow", "ModuleHost", "MessageLog", "SEMMiniView", "CalibrationView", "AlignmentView",
-           "UI_POINT_SIZE"]
+__all__ = ["MainWindow", "ModuleHost", "MessageLog", "UI_POINT_SIZE"]
 
 #: the one font size of the program (points) – small enough for everything to fit a 1080p screen
 UI_POINT_SIZE = 8.0
@@ -224,266 +222,6 @@ class MessageLog(QtWidgets.QPlainTextEdit):
         self._followed = []
 
 
-# ==================================================================== bottom-bar pages
-class SEMMiniView(QtWidgets.QWidget):
-    """A small live SEM image of the SEM tab's window, with its own tools: zoom in / out (the
-    scanned region, with the beam), Run / Stop, Single, Auto C/B.  Drag: beam shift, wheel: zoom,
-    a click (no drag) answers a marker pick – a pick asked by the lithography shows here and in
-    the SEM tab (click / Confirm / Cancel in either), and this view is brought forward and
-    highlighted while it waits.  The data bar: the total magnification and the scale bar."""
-
-    REFRESH_MS = 100
-    HIGHLIGHT = "QFrame#sem_mini_frame{border:2px solid #ff50c8}"
-
-    def __init__(self, sem_window, parent=None):
-        super().__init__(parent)
-        from ..gui.icons import icon, tool_bar
-        from ..imaging.sem.view import SEMImageView
-
-        self.sem = sem_window
-        self.view = SEMImageView()
-        self.view.simple = True
-        self.view.show_fov_inset = False
-        self.view.setMinimumSize(160, 120)
-        v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(1)
-        tb = tool_bar("sem_mini_tools", self, size=14)
-        self.toolbar = tb
-
-        def act(name, text, fn, tip):
-            a = tb.addAction(icon(name), text)
-            a.setToolTip(tip)
-            a.triggered.connect(lambda _=False: fn())
-            return a
-
-        self.a_zoom_in = act("zoom_in", "Zoom in", lambda: sem_window.fov.zoom(+1),
-                             "a smaller scanned region (the beam; the wheel too)")
-        self.a_zoom_out = act("zoom_out", "Zoom out", lambda: sem_window.fov.zoom(-1), "a larger scanned region")
-        self.a_run = act("run", "Run", lambda: sem_window.scan._run_freeze(), "Run / Stop the live scan")
-        self.a_single = act("single", "Single", lambda: sem_window.scan._do(sem_window.engine.single),
-                            "one frame, then freeze")
-        self.a_acb = act("acb", "Auto C/B", sem_window.auto_contrast_brightness,
-                         "the SEM's own auto brightness / contrast (ABC; the scan goes back to the SEM meanwhile)")
-        v.addWidget(tb)
-        bar = QtWidgets.QHBoxLayout()
-        bar.setContentsMargins(2, 0, 2, 0)
-        self.l_pick = QtWidgets.QLabel("")
-        self.l_pick.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.l_pick.setStyleSheet("color:#ff9be4;font-weight:bold")
-        self.b_confirm = QtWidgets.QPushButton("Confirm (Enter)")
-        self.b_confirm.setStyleSheet("QPushButton{background:#2e7d32;color:white;font-weight:bold}")
-        self.b_confirm.clicked.connect(sem_window.confirm_pick)
-        self.b_cancel = QtWidgets.QPushButton("Cancel")
-        self.b_cancel.clicked.connect(sem_window.cancel_pick)
-        bar.addWidget(self.l_pick, 1)
-        bar.addWidget(self.b_confirm)
-        bar.addWidget(self.b_cancel)
-        self.pick_row = QtWidgets.QWidget()
-        self.pick_row.setLayout(bar)
-        v.addWidget(self.pick_row)
-        self.frame = QtWidgets.QFrame()
-        self.frame.setObjectName("sem_mini_frame")
-        fl = QtWidgets.QVBoxLayout(self.frame)
-        fl.setContentsMargins(2, 2, 2, 2)
-        fl.addWidget(self.view)
-        v.addWidget(self.frame, 1)
-        self.view.pointPicked.connect(self._picked)
-        self.view.shiftDragged.connect(lambda dx, dy: sem_window._drag_shift(dx, dy))
-        self.view.zoomSteps.connect(sem_window.fov.zoom)
-        self._seq = 0
-        self._pick_key = None
-        self._live = None
-        self.on_pick = None  # called when a pick starts (the main window brings this view forward)
-        self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self.refresh)
-        self.timer.start(self.REFRESH_MS)
-        self.refresh()
-
-    @property
-    def highlighted(self) -> bool:
-        return self.frame.styleSheet() == self.HIGHLIGHT
-
-    def _picked(self, x: float, y: float) -> None:
-        if getattr(self.sem, "_pick_cb", None) is not None:
-            self.sem._picked(x, y)
-
-    def refresh(self) -> None:
-        from ..imaging.engine import EngineState
-        from ..gui.icons import icon
-
-        sv = self.sem.view
-        key = (sv._pick_prompt, tuple(sv._pick_targets), sv._pick_centre_cross) if sv.pick_mode else None
-        if key != self._pick_key:
-            started = key is not None and self._pick_key is None
-            self._pick_key = key
-            if key is None:
-                self.view.stop_pick()
-            else:
-                self.view.start_pick(key[0], key[1], centre_cross=key[2])
-            if started and self.on_pick is not None:
-                self.on_pick()
-        picking = key is not None
-        self.frame.setStyleSheet(self.HIGHLIGHT if picking else "")
-        self.pick_row.setVisible(picking)
-        self.b_confirm.setVisible(picking and getattr(self.sem, "_pick_centre", False))
-        if picking:
-            self.l_pick.setText(self.sem.l_pick.text() or key[0])
-            self.l_pick.setToolTip(self.l_pick.text())
-        st = self.sem.engine.state
-        live = st in (EngineState.LIVE, EngineState.STARTING, EngineState.FREEZING, EngineState.SINGLE,
-                      EngineState.CAPTURE)
-        if live != self._live:
-            self._live = live
-            self.a_run.setText("Stop" if live else "Run")
-            self.a_run.setIcon(icon("stop" if live else "run"))
-        self.a_acb.setEnabled(self.sem.abc_available)
-        info = self.view.info
-        src = sv.info
-        new = {"simple": True, "column_mag": src.get("column_mag"), "field_um": src.get("field_um")}
-        if any(info.get(k) != v for k, v in new.items()):
-            info.update(new)
-            self.view.update()
-        if not self.isVisible():
-            return
-        f = self.sem.engine.latest()
-        if f is not None and f.seq != self._seq:
-            self._seq = f.seq
-            self.view.set_frame(f, self.sem.levels())
-
-    def keyPressEvent(self, ev):  # noqa: N802
-        if ev.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) and self.sem.view.pick_mode:
-            self.sem.confirm_pick()
-            ev.accept()
-            return
-        super().keyPressEvent(ev)
-
-
-def _table(headers) -> QtWidgets.QTableWidget:
-    t = QtWidgets.QTableWidget(0, len(headers))
-    t.setHorizontalHeaderLabels(headers)
-    t.verticalHeader().hide()
-    t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-    t.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-    t.horizontalHeader().setStretchLastSection(True)
-    t.verticalHeader().setDefaultSectionSize(18)
-    return t
-
-
-def _fill(t: QtWidgets.QTableWidget, rows) -> None:
-    t.setRowCount(len(rows))
-    for r, row in enumerate(rows):
-        for c, (text, color) in enumerate(row):
-            it = t.item(r, c)
-            if it is None:
-                it = QtWidgets.QTableWidgetItem()
-                t.setItem(r, c, it)
-            it.setText(str(text))
-            it.setToolTip(str(text))
-            it.setForeground(QtGui.QColor(color or "#ddd"))
-    t.resizeColumnsToContents()
-
-
-class CalibrationView(QtWidgets.QWidget):
-    """What is stored per field size (lithography): magnification, nominal WD, WD1 and Z_cal of the
-    calibration sample, the beam calibration and the field calibration."""
-
-    HEADERS = ["Field size", "Mag.", "Nominal WD", "WD1", "Z_cal", "Beam calibration", "Field calibration"]
-
-    def __init__(self, litho, parent=None):
-        super().__init__(parent)
-        self.litho = litho
-        v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(0, 0, 0, 0)
-        self.table = _table(self.HEADERS)
-        v.addWidget(self.table)
-        self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self.refresh)
-        self.timer.start(2000)
-        self.refresh()
-
-    def rows(self) -> list:
-        from ..litho.fieldcal import Condition
-        from ..litho.schedule import find_beamcal
-
-        s = self.litho.settings
-        out = []
-        for fs in s.field_sizes:
-            cur = fs.name == s.field_size
-            name_col = "#5d5" if cur else None
-            wd1, zc = s.wd1(fs.name), s.z_cal(fs.name)
-            bc = find_beamcal(s.beamcals, Condition(float(fs.magnification), None, None, fs.name))
-            fc = s.fieldcal(fs.name)
-            if fc is not None:
-                import math
-
-                import numpy as np
-
-                b = np.asarray(fc.stage_to_beam, float)
-                rot = math.degrees(math.atan2(b[1, 0] - b[0, 1], b[0, 0] + b[1, 1]))
-                fct = f"rotation {rot:+.3f}° · rms {fc.residual_um:.3f} µm · " + \
-                    time.strftime("%Y-%m-%d %H:%M", time.localtime(fc.timestamp))
-            else:
-                fct = "none"
-            out.append([
-                (fs.name + ("  (selected)" if cur else ""), name_col),
-                (f"×{fs.magnification:g}", None),
-                (f"{fs.wd_mm:g} mm", None),
-                (f"{wd1:.3f} mm" if wd1 is not None else "not recorded", None if wd1 is not None else "#fb4"),
-                (f"{zc:.1f} µm" if zc is not None else "not recorded", None if zc is not None else "#fb4"),
-                (f"{bc.created.replace('T', ' ')}: {bc.describe()}" if bc is not None else "none", None),
-                (fct, None),
-            ])
-        return out
-
-    def refresh(self) -> None:
-        if not self.isVisible() and self.table.rowCount():
-            return
-        try:
-            _fill(self.table, self.rows())
-        except Exception:  # noqa: BLE001 - a display only
-            pass
-
-
-class AlignmentView(QtWidgets.QWidget):
-    """The chips of the lithography schedule: alignment (Global Align result) and height."""
-
-    HEADERS = ["Chip", "Origin (stage µm)", "Alignment", "Height"]
-
-    def __init__(self, litho, parent=None):
-        super().__init__(parent)
-        self.litho = litho
-        v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(0, 0, 0, 0)
-        self.table = _table(self.HEADERS)
-        v.addWidget(self.table)
-        self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self.refresh)
-        self.timer.start(1000)
-        self.refresh()
-
-    def rows(self) -> list:
-        lw = self.litho
-        out = []
-        for c in lw.schedule.chips:
-            aligned = c.name in lw.chips
-            try:
-                h = c.height.describe() if c.height is not None else ""
-            except Exception:  # noqa: BLE001
-                h = ""
-            out.append([(c.name, None), (f"({c.origin[0]:.1f}, {c.origin[1]:.1f})", None),
-                        (lw._chip_status(c.name), "#5d5" if aligned else "#9aa"), (h or "not measured", None)])
-        return out
-
-    def refresh(self) -> None:
-        if not self.isVisible() and self.table.rowCount():
-            return
-        try:
-            _fill(self.table, self.rows())
-        except Exception:  # noqa: BLE001
-            pass
-
-
 # ==================================================================== the window
 class MainWindow(QtWidgets.QMainWindow):
     """See module docstring.  *app* is the :class:`~easyebl.app.gui.EasyEBLApp`; :meth:`build`
@@ -503,7 +241,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings_path = settings_path
         self.hosts: dict[str, ModuleHost] = {}
         self.mic = None  # MicroscopeWindow (its panels are in the left dock)
-        self.sem_mini: SEMMiniView | None = None
         self.live_spectrum = None
         self._restored = False
 
@@ -549,15 +286,14 @@ class MainWindow(QtWidgets.QMainWindow):
         # right: the active subsystem's settings
         self.right_stack = QtWidgets.QStackedWidget()
         self.right_dock.setWidget(self.right_stack)
-        # bottom: messages | calibration, alignment, small SEM view | EDS live spectrum
+        # bottom: messages | EDS live spectrum
         self.bottom_split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.bottom_split.setChildrenCollapsible(False)
         self.log = MessageLog()  # every subsystem's messages
         self.messages_box = self._box("Messages", self.log)
-        self.bottom = QtWidgets.QTabWidget()  # calibration, alignment, small SEM view
         self.spectrum_box = QtWidgets.QWidget()  # the EDS live spectrum (its own titled box)
         QtWidgets.QVBoxLayout(self.spectrum_box).setContentsMargins(0, 0, 0, 0)
-        for w in (self.messages_box, self.bottom, self.spectrum_box):
+        for w in (self.messages_box, self.spectrum_box):
             self.bottom_split.addWidget(w)
         self.bottom_dock.setWidget(self.bottom_split)
         self.messages = self.log  # (older name)
@@ -598,6 +334,10 @@ class MainWindow(QtWidgets.QMainWindow):
         m = mb.addMenu("&Hardware")
         m.addAction("Configure…", self.app.configure)
         m.addAction("Reconnect all", self.app.reconnect)
+        self.a_resync = m.addAction("Resync the microscope link…", self.resync_microscope)
+        self.a_resync.setToolTip("after three reads in a row without a reply the link refuses commands until you "
+                                 "have checked the SEM and the stage")
+        self.a_resync.setEnabled(False)
         m.addSeparator()
         self.a_hw_debug = m.addAction("Hardware Debug…", self.hardware_debug)
         self.m_hardware = m
@@ -634,6 +374,63 @@ class MainWindow(QtWidgets.QMainWindow):
                                                    QtCore.QEvent.ActionRemoved, QtCore.QEvent.LayoutRequest):
             QtCore.QTimer.singleShot(0, self._place_release)
         return super().eventFilter(obj, ev)
+
+    def beam_users(self) -> list:
+        """What uses the scan DAQ now and can be stopped: [(name, stop function)]."""
+        from ..imaging.engine import EngineState
+
+        out = []
+        sw = self.sem
+        eng = sw.engine if sw is not None else self.app.backend.engine
+        if eng is not None and eng.state not in (EngineState.IDLE, EngineState.FROZEN, EngineState.ERROR,
+                                                 EngineState.DISCONNECTED):
+            def stop_sem(sw=sw, eng=eng):
+                if sw is not None:
+                    sw.cancel_pick()
+                    sw.cancel_abc_resume()
+                eng.stop()
+            out.append(("SEM imaging", stop_sem))
+        tuner = getattr(sw, "autotune", None) if sw is not None else None
+        if tuner is not None and getattr(tuner, "busy", False):
+            out.insert(0, ("SEM auto function", tuner.cancel))
+        ctrl = self.app.backend.eds
+        if ctrl is not None and ctrl.busy:
+            ew = self.eds
+            out.append(("EDS acquisition", ew.stop if ew is not None else ctrl.stop))
+        return out
+
+    def free_daq(self, what: str, timeout: float = 15.0) -> bool:
+        """Before *what* takes the scan DAQ: ask, then stop SEM imaging / EDS.  A running exposure
+        schedule is never stopped (False).  True when the DAQ is free."""
+        lw = self.litho
+        if lw is not None and getattr(lw, "_running", lambda: False)():
+            QtWidgets.QMessageBox.information(self, what, f"A lithography schedule is running: {what} waits "
+                                              "until it has ended.")
+            return False
+        users = self.beam_users()
+        if users:
+            names = ", ".join(n for n, _ in users)
+            if not self.app.confirm(what, f"{what} needs the scan DAQ.\n\nStop {names}?"):
+                return False
+            for name, stop in users:
+                try:
+                    stop()
+                except Exception as e:  # noqa: BLE001
+                    self.notify(f"{what}: cannot stop {name}: {e}")
+            self.notify(f"{what}: stopped {names}")
+        mgr = self.app.backend.manager
+        if mgr is None:
+            return False
+        app = QtWidgets.QApplication.instance()
+        t0 = time.perf_counter()
+        while (mgr.active_owner is not None or mgr.lease is not None or self.beam_users()) \
+                and time.perf_counter() - t0 < timeout:
+            app.processEvents()
+            time.sleep(0.01)
+        if mgr.active_owner is not None or mgr.lease is not None:
+            self.notify(f"{what}: the DAQ is still in use by '{mgr.active_owner or mgr.lease.owner}'")
+            return False
+        return True
 
     def hardware_debug(self):
         """Hardware → Hardware Debug…: the live DAQ / DP-5 readout (one, non-modal)."""
@@ -682,6 +479,9 @@ class MainWindow(QtWidgets.QMainWindow):
             lab = QtWidgets.QLabel(name)
             h.addWidget(light)
             h.addWidget(lab)
+            if key == "microscope":  # uncertain: a click resyncs
+                box.mousePressEvent = lambda ev: self.resync_microscope() if self.a_resync.isEnabled() else None
+                self.status_box_microscope = box
             sb.addPermanentWidget(box)
             self.status_labels[key] = lab
             self.status_lights[key] = light
@@ -696,6 +496,24 @@ class MainWindow(QtWidgets.QMainWindow):
             light.setProperty("state", s.state)
             for w in (lab, light):
                 w.setToolTip(f"{COMPONENTS[key]}: {s.text}")
+            if key == "microscope":
+                unsure = s.state == "warn" and "Resync" in s.text
+                if unsure and not self.a_resync.isEnabled():
+                    self.notify("microscope link uncertain (no reply after three tries): check the SEM and the "
+                                "stage, then Hardware → Resync the microscope link (or click the Microscope light)")
+                self.a_resync.setEnabled(unsure)
+                lab.setText(f"{COMPONENTS[key]} – Resync…" if unsure else COMPONENTS[key])
+                lab.setCursor(QtCore.Qt.PointingHandCursor if unsure else QtCore.Qt.ArrowCursor)
+
+    def resync_microscope(self) -> None:
+        """Hardware → Resync the microscope link: asks, then clears the uncertain state."""
+        if self.mic is not None:
+            self.mic.resync()
+        else:
+            b = getattr(self.app.backend, "microscope", None)
+            if b is not None and getattr(b, "link", None) is not None:
+                b.link.resync()
+        self.update_status(self.app.backend.status(), self.app.config)
 
     @staticmethod
     def _light_style(state: str) -> str:
@@ -726,11 +544,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.mic is not None and self.sem is not None:  # the column's AGA: the SEM tab's (scan handed back)
             self.mic.aga_handler = self.sem.auto_gun_alignment
         self._connect_run_lock()
-        if self.hosts.get("sem") and self.hosts["sem"].window is not None:
-            self.sem_mini = SEMMiniView(self.hosts["sem"].window)
-            self.sem_mini.on_pick = self._pick_started
-            self.bottom.addTab(self.sem_mini, "SEM view")
-        self._order_bottom()
         self.b_release.attach(getattr(app.backend, "manager", None))
         if self.spectrum_box.layout().count() == 0:
             self._fill(self.spectrum_box, _placeholder("EDS not available"))
@@ -742,6 +555,8 @@ class MainWindow(QtWidgets.QMainWindow):
         (only brightness / contrast, ABC and zoom by beam free; focus and stigmation while the run
         asks for a focus by hand)."""
         lw = self.litho
+        if self.sem is not None and lw is not None and hasattr(lw, "corrected_views"):
+            self.sem.correction_provider = lw.corrected_views  # Corrected View: the chip / the stage
         if lw is None or not hasattr(lw, "runLock"):
             return
 
@@ -851,11 +666,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self._litho_positions = (tabs, i, tabs.tabText(i), w.tab_positions)
             tabs.removeTab(i)
         host.right = tabs
-        cal = CalibrationView(w)
-        self._bottom_page(host, cal, "Calibration")
-        al = AlignmentView(w)
-        self._bottom_page(host, al, "Alignment")
-        self.calibration_view, self.alignment_view = cal, al
 
     def _litho_positions_back(self) -> None:
         """No microscope (no Stage tab): the Lithography keeps its own Stage positions tab."""
@@ -863,13 +673,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if kept is not None and self.mic is None:
             tabs, i, title, w = kept
             tabs.insertTab(i, w, title)
-
-    def _bottom_page(self, host: ModuleHost, widget, title: str) -> None:
-        if widget is None:
-            return
-        widget.setParent(None)
-        self.bottom.addTab(widget, title)
-        host.moved.append(widget)
 
     def _install_microscope(self, st) -> None:
         b = self.app.backend
@@ -944,23 +747,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.monitor_box.layout().addWidget(self.monitor)
         self.monitor_box.setFixedSize(self.monitor_box.sizeHint())  # not resizable (the Column / Stage tabs are)
 
-    def _order_bottom(self) -> None:
-        order = ["Calibration", "Alignment", "SEM view"]
-        bar = self.bottom.tabBar()
-        for target, title in enumerate(order):
-            for i in range(self.bottom.count()):
-                if self.bottom.tabText(i) == title:
-                    bar.moveTab(i, min(target, self.bottom.count() - 1))
-                    break
-        self.bottom.setCurrentIndex(0)
-
     def _pick_started(self) -> None:
-        """A marker pick (lithography alignment) waits: the small SEM view forward, highlighted,
-        unless the SEM tab is in front (the pick is there)."""
-        if self.sem_mini is None or self.tabs.currentWidget() is self._pages["sem"]:
-            return
-        self.bottom_dock.show()
-        self.bottom.setCurrentWidget(self.sem_mini)
+        """A marker pick (lithography alignment) waits: the SEM tab forward (the pick is there)."""
+        if self.tabs.currentWidget() is not self._pages["sem"]:
+            self.show_tab("sem")
 
     def teardown(self) -> bool:
         """Close the subsystems (False: one refused, e.g. unsaved data kept)."""
@@ -972,10 +762,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self.hw_debug.reject()
         self.b_release.detach()
         self.log.unfollow_all()
-        if self.sem_mini is not None:
-            self.sem_mini.timer.stop()
-            self.sem_mini.deleteLater()
-            self.sem_mini = None
         for h in self.hosts.values():
             for m in h.menus:
                 self.menuBar().removeAction(m.menuAction())
@@ -1002,11 +788,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.monitor.stop()
             self.monitor.deleteLater()
             self.monitor = None
-        for tabs in (self.left_tabs, self.bottom):
-            while tabs.count():
-                w = tabs.widget(tabs.count() - 1)
-                tabs.removeTab(tabs.count() - 1)
-                w.deleteLater()
+        tabs = self.left_tabs
+        while tabs.count():
+            w = tabs.widget(tabs.count() - 1)
+            tabs.removeTab(tabs.count() - 1)
+            w.deleteLater()
         for lab in getattr(self, "_mic_status", []):
             self.statusBar().removeWidget(lab)
             lab.deleteLater()
@@ -1048,8 +834,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.mic
 
     def sem_for_litho(self):
-        """The SEM window the lithography picks markers in: the SEM tab's – shown in the small SEM
-        view of the bottom bar while the Lithography tab is in front."""
+        """The SEM window the lithography picks markers in: the SEM tab's, brought forward."""
         sem = self.sem
         if sem is None:
             return None
@@ -1170,7 +955,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.resizeDocks([self.left_dock, self.right_dock], [340, 420], QtCore.Qt.Horizontal)
         self.resizeDocks([self.bottom_dock], [230], QtCore.Qt.Vertical)
         w = max(900, self.width() - 760)
-        self.bottom_split.setSizes([int(w * 0.38), int(w * 0.32), int(w * 0.30)])
+        self.bottom_split.setSizes([int(w * 0.55), int(w * 0.45)])
 
     def reset_layout(self) -> None:
         self.default_layout()

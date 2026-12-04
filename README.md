@@ -56,26 +56,23 @@ window of the program, which runs in the foreground:
 
 * **Centre – tabs SEM, EDS, Lithography**: the SEM image, the EDS electron image and spectrum,
   the lithography stage plot – each with its tools at the top (icon, text under it):
-  - *SEM*: Run / Stop, Single, Capture, Record, Full FoV, Autofocus (fine / coarse / with stigmation in its
-    menu), Auto stigmation, Auto gun align (the SEM's AGA), **Auto C/B** (the SEM's ABC), Crosshair, Scan
-    line, Field inset, Advanced…, Full screen;
+  - *SEM*: Run / Stop, Single, Capture, Record, Full FoV, **A. F.** (Autofocus: fine / coarse / with
+    stigmation in its menu), **A. Stig** (Auto stigmation), **A. G. A.** (Auto gun alignment, the SEM's AGA;
+    the full names in the tool tips), **Auto C/B** (the SEM's ABC), Crosshair, Scan line, Field inset,
+    **Corrected View**, Advanced…, Full screen;
   - *EDS*: the electron-image tools Pan, Point, Rectangle, Ellipse, Line, Map area;
   - *Lithography*: Zoom to pattern, Move pattern, Move stage, Color by Field, Color by Dose,
     Writing order, Show dots.
 * **Left – the microscope**: *Column* (one HV ON / OFF button, exposure field size and
   magnification, focus and stigmator, beam current, SEM display), *Stage* (STOP ALL AXES,
   position – X / Y / Z on one row, R / T on the next –, jog, and the lithography's **Stage
-  positions**: the list on the left, ΔZ, Record WD, Go to in a column on the right) and the **beam
+  positions**: the list on the left, ΔZ, Go to in a column on the right) and the **beam
   monitor** (its settings on the left, the screen on the right; the scan monitor described below).
 * **Right – the active tab's settings**: SEM scan / capture / image / field of view / column; EDS acquire /
   map / composition with the **Data Manager** under them; lithography chips and exposure schedule.
-* **Bottom – three side by side**: **Messages** of every subsystem in one list (the source in its
-  colour, warnings orange, errors red); *Calibration* (per field size: magnification, nominal WD,
-  WD1, Z_cal, the stored beam and field calibrations), *Alignment* (each chip: Global Align result,
-  height) and the **SEM view** (a small live SEM image with Zoom in / out, Run / Stop, Single and
-  Auto C/B; drag = beam shift, wheel = zoom, a click answers a marker pick; its data bar shows the
-  total magnification and the scale bar.  A marker pick asked by the lithography brings it forward,
-  outlined in magenta – click, Confirm or Cancel here or in the SEM tab); the **EDS live spectrum**.
+* **Bottom – side by side**: **Messages** of every subsystem in one list (the source in its
+  colour, warnings orange, errors red) and the **EDS live spectrum**.  A marker pick asked by the
+  lithography brings the SEM tab forward (the pick is there).
 * **Menus**: *File* (the active tab's file actions, e.g. the EDS's Open / Save; **Shut down easyEBL**,
   Ctrl+Q) · *Hardware* (Configure…, Reconnect all, Hardware Debug…) · the active tab's own menus (e.g. the
   Lithography's Schedule, Step, Calibration, View, Stage) · *Panels* (show / hide the side bars, reset
@@ -108,6 +105,24 @@ window of the program, which runs in the foreground:
     together, each with its polarity, and blanks first;
   * the DP5's status fields, its raw 64-byte status and, on *Read diagnostics*, its raw diagnostic
     block (0x03 0x05), as hex dumps.
+  * **Oscilloscope / FFT…** (under the AI table, on the selected input): streams one AI channel on
+    its own, in a window of its own.
+    * You choose the channel, the points (1k–1M), the sample rate (up to 2 MS/s), the input range
+      (±0.1 … ±10 V, also the waveform's scale) and the averaging.
+    * Above: the waveform of the last *points* samples. Below: the amplitude spectrum (Hann window,
+      V RMS per bin, in dB or linear, log or linear frequency), averaged over the last *N* blocks.
+    * A status line shows mean, RMS, peak-to-peak and the strongest frequency.
+    * **A video input while a scan runs** (SEM live / single / capture, EDS imaging): the scope rides
+      along. It watches the scan's own samples of that input and leaves the scan running, with no
+      question. The samples come at the scan's rate and the computer downsamples them to the chosen
+      rate: means of round(scan rate ÷ rate) samples, which also filters out aliasing. The status line shows
+      both rates. The input range is the scan's own; the chosen range only scales the plot. When the
+      scan stops, the scope waits for the next one.
+    * **Any other input, or the video input with no scan running**: the scope runs its own stream at
+      the chosen rate and range. That takes the whole scan DAQ, because the USB-6363 runs one AI task at a
+      time. The beam is blanked and parked, and the DAQ is reserved until Stop. *Start* first asks to stop
+      SEM imaging and EDS acquisitions if any are running. A running exposure schedule is never
+      stopped: Start is refused until it has ended.
 
   It goes through the HAL like every module, so claims and leases apply: while a scan runs the
   inputs read *busy* and the deflection columns show the live beam position.
@@ -184,7 +199,7 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   so recordings beyond 1 GB play); cancelling asks whether to discard the recording.
 * **Image** group: display **contrast / brightness**, **Auto levels** (Ctrl+A, one-shot or continuous: the
   display stretched to the image), and running **averaging**.
-* **Auto C/B** (toolbar, also in the small SEM view of the main window) runs the **SEM's own ABC**
+* **Auto C/B** (toolbar) runs the **SEM's own ABC**
   (`ABC ON`).  The SEM needs its own scan for it, so our scan stops first (the engine gives the scan back to
   the SEM); the S-3000 answers `ABC ON` when it has finished – that reply ends the request (at most 240 s) –
   then contrast / brightness are read back, a live scan resumes (else one Single scan is taken) and **Auto
@@ -193,6 +208,19 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
 * **Auto gun align** runs the SEM's AGA the same way (no question first): our scan stops, the SEM has its scan
   until it answers `AGA ON`, then a live scan resumes (no Auto levels).  The column panel's *Auto gun
   alignment* button does the same in the main window.
+* **Corrected View** (toolbar): the image turned into the **chip's coordinates** (CCS: the chip's map in
+  force – typed or measured by Global Align – and the field rotation, so markers look as in the GDS) or the
+  **stage's** (STS: the field rotation of the field size's field calibration turned back, the stage mirror
+  as on the stage plot), then cropped to the largest rectangle inside it (enlarged to fill the view).
+  The deflection's own scale and shear (the field size's beam calibration) are taken out first, so a
+  turned image is not sheared.
+  Clicks, picks, the measuring line and the pointer read-out still give the field as scanned.  Greyed out
+  without a field size (Microscope window); on by itself – the stage – once one is selected.  With the
+  stage and the schedule's chips to choose from, a click opens a menu (each, and *Off*).  While a schedule
+  runs it switches to the CCS of the running (or next) Exposure's chip when the run starts or moves to
+  another chip; the button stays live, so you can pick another view or *Off* for the rest of the run;
+  afterwards the choice from before the run again.  The button reads *Corrected View (Stage)* / *Corrected View (Chip 1)*, the status bar
+  *Corrected View: Stage (STS)* / *Chip 1 (CCS)* (or *Raw view (beam)*).
 * **Auto C/B, Auto gun align, Autofocus and Auto stigmation wait in a modal window**: the program is blocked
   until they end, the window shows the progress and closes by itself.  Our autofocus / stigmation have
   *Cancel* (also Esc: the start values are set again); the SEM's own routines (ABC, AGA) cannot be
@@ -209,8 +237,9 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   - **wheel** – digital zoom of the image itself about the cursor, down to single pixels (a 5000 ×
     5000 capture can be inspected pixel by pixel); **middle drag** pans the zoomed image.
   - **right click** – *Center with beam* (beam shift to the clicked point), *Center with stage* (the
-    stage moves the clicked point to the image centre, through the stage mirror of Hardware →
-    Configure…, behind the modal stage dialog), *Clear measurement*, *Reset to Full FoV* (the full
+    stage moves the clicked point to the image centre – with a field size selected through its beam
+    calibration and stage ↔ beam rotation (as the lithography), else through the stage mirror of
+    Hardware → Configure… – behind the modal stage dialog), *Clear measurement*, *Reset to Full FoV* (the full
     beam field and no digital zoom).
 * **Data bar** with the scale bar, the image magnification (the column's magnification is that of the
   full field of view; zooming in multiplies it by full field / scan width) and date. There is also a
@@ -382,8 +411,12 @@ S-3000. On top of it:
 
 * **`MicroscopeLink`** owns the port and runs one request at a time in priority order: SEM settings,
   then stage moves, then reads, then background polling.  A SEM setting waits at most for the
-  transaction already on the wire (replies take 0.25–1 s).  After a reply times out the link stops
-  until you check the SEM and press **Resync** (nothing is ever resent automatically).
+  transaction already on the wire (replies take 0.25–1 s).  A **read** (SEM `R …` or a stage query)
+  with no reply, or a garbled one, is sent again after 0.3 s (a late reply is set aside, a broken line
+  dropped), up to three tries; only then is the link *uncertain*.  A setting or a move is never
+  resent: after its reply times out the link stops at once.  Uncertain: check the SEM and the stage,
+  then **Hardware → Resync the microscope link…** (or click the *Microscope* light in the status bar,
+  which then reads *Microscope – Resync…*).
 * **`SEMControl`** (column HAL): HV setpoint / on / off, magnification (the 65-step list), working
   distance (never read from the SEM: computed from the coarse and fine focus through the S-3000's
   focus table, µm resolution; setting a WD, any value in 4–60 mm, sends the table's `FOCUS C` and
@@ -428,7 +461,7 @@ S-3000. On top of it:
     a value turns orange while its axis moves, red on a limit or fault);
   - the X/Y/Z/R/T jogs, with the step sizes and the X/Y approach beside them;
   - the lithography's **Stage positions** (the same list and buttons as the Lithography window's
-    Stage Positions tab: X, Y, ΔZ, *Record WD*; see *Lithography*);
+    Stage Positions tab: X, Y, ΔZ; see *Lithography*);
   - the raw TX/RX log.
 
   On the real instrument, HV switching, the automatic routines and moves ask for confirmation.  The
@@ -487,14 +520,14 @@ chip and the **focus** does the rest:
 
 1. **Field size** (*Calibration → Field sizes…*: name, magnification, nominal WD; to start with
    100 µm ×1200 WD 7 mm, 250 µm ×500 WD 11 mm, 500 µm ×250 WD 24 mm).  After loading the sample,
-   select one in the **Microscope window**: it sets the magnification, moves the stage Z to
-   1000 × the nominal WD (µm), and sets the focus to the **WD1 recorded for that field size**
-   (the nominal WD when there is none yet).  Tune either by hand.  A schedule runs only at the
-   field size selected there.
-2. **WD1**: go to the *Calibration sample* (Stage positions), focus and stigmate at a high
-   magnification, then **Record WD**: WD1 and the stage Z (Z_cal).  Both are kept **per field
-   size**, with the field size settings; every ΔZ is against the selected field size's Z_cal.
-   *Go to XYZ* moves to Z_cal + ΔZ and sets the focus to WD1.
+   select one in the **Microscope window**: it sets the magnification at once, then asks before it
+   moves the stage Z to **Z_cal = 1000 × the nominal WD** (µm) and sets the focus to **WD1** – both
+   or neither.  Tune either by hand.  A schedule runs only at the field size selected there.
+2. **Z_cal and WD1** need no recording: Z_cal comes from the field size; WD1 starts as the
+   nominal WD and becomes the WD focused by hand on the calibration sample at the first focus of a
+   beam calibration (kept for the session only – after a restart it is the nominal WD again until
+   the next beam calibration).  Every ΔZ is against Z_cal; *Go to XYZ* moves to Z_cal + ΔZ and
+   sets the focus to WD1.
 3. **WD2**: go to the chip, focus on the corner / first alignment mark with the stage still at
    Z_cal, and record it in the chip's *Height…* dialog – one WD2 for the chip, or WD2x at ≥ 3
    points for a plane (a least-squares plane in chip coordinates; each field's WD from it at its
@@ -505,8 +538,7 @@ chip and the **focus** does the rest:
 During a run the stage moves in X and Y only; after it reaches a field centre the focus is set to
 the chip's WD there (WD2, or the plane).  Stage positions store **ΔZ** (µm, relative to Z_cal;
 positive moves the stage away from the gun).  Replacing the calibration sample (*Replace with
-current*) at another Z changes every other ΔZ so their Z stays; *Record WD* changes only the
-calibration sample.  A Z move to a stage position larger than *largest Z move* (Schedule settings,
+current*) takes its X, Y only (its Z is Z_cal).  A Z move to a stage position larger than *largest Z move* (Schedule settings,
 default 2 mm) or a Z below 0 fails before the stage moves.
 
 ### Coordinates
@@ -541,9 +573,10 @@ The stage mirror is a hardware setting: *Hardware → Configure… → Devices �
 ### Calibrations
 
 Every schedule starts with two steps that cannot be deleted, moved or disabled: **Column
-setting** (the schedule's field size – the magnification; the focus goes to WD1 –, beam preset,
-nominal current) and **Beam calibration**.  *Calibration → Run the fixed steps only* (Ctrl+K)
-runs just these two.  Later Column settings change the beam preset / current only.
+setting** (the schedule's field size – the magnification; the focus goes to WD1 –, beam preset)
+and **Beam calibration**.  *Calibration → Run the fixed steps only* (Ctrl+K)
+runs just these two.  Later Column settings change the beam preset only – another preset forgets
+the beam current in force (a Measure beam current step after it gives the new one).
 
 * **Beam calibration**: the stage goes to the calibration sample (its X, Y, Z_cal), the focus to
   WD1.  The focus is always confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
@@ -559,7 +592,9 @@ runs just these two.  Later Column settings change the beam preset / current onl
   (default 6) without that the step fails.  A WD1 already within the tolerance needs no Z move;
   no chip height: the calibration stays at WD1 and Z_cal.  After the image the stage goes back to
   Z_cal and the focus stays at `T`.  Back at the step's magnification one image of the calibration grid (1 µm
-  square) is taken over the whole field at ≤ 0.1 µm pixels (5000 × 5000 for 500 µm).  The grid's
+  square) is taken over the whole field at ≤ 0.1 µm pixels (5000 × 5000 for 500 µm), at the step's
+  *scan speed* (Fast 1 / 2, Slow 1 / 2 / 3; default Slow 1 – the editor shows about how long the
+  image takes: ≈ 2 min for 5000 × 5000 at Slow 1, ≈ 8 min at Slow 3).  The grid's
   two lattice frequencies are demodulated and their phases fitted for the X / Y scale, shear and
   pincushion `k` (the grid's rotation and shift are fitted and dropped).  A window shows the
   image, the numbers, the fit residual and a map of the beam position error over the field;
@@ -570,6 +605,12 @@ runs just these two.  Later Column settings change the beam preset / current onl
   editor show which one (its date and numbers).  One stored without a field size (an older file)
   is not used.  The one-step inverse leaves an error of about 3·k²·r⁵ (≈ 40 nm at the field edge for
   0.8 µm of distortion there).
+* **Measure beam current**: the image the Faraday cup is found in covers the **full field** of
+  the field size by default (*image width* at its lowest: "full field"); a width can be typed –
+  useful when a small cup covers less than 0.2 % of the full field and is not found.  The beam
+  current is set here: *skip* uses the **beam current** typed in the step (greyed out while the
+  step measures); not skipped, the measured one.  The current of an Exposure is the last Measure
+  beam current step's before it.
 * **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a
   schedule, at the field size selected now, at a chosen stage position with a structured feature
   (Z_cal + ΔZ, the focus at WD1): a reference image, then one at each of a 3 × 3 grid (or 5-point
@@ -601,21 +642,25 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 ### Tabs
 
 * **Stage Positions**: named positions X, Y and **ΔZ**: *Add current stage*, *Add…*, *Replace
-  with current* (the selected one becomes the stage now), **Record WD** (WD1 of the field size and
-  Z_cal on the calibration sample), *Go to XYZ* (X, Y, Z_cal + ΔZ, the focus to WD1), *Go to XY*,
+  with current* (the selected one becomes the stage now; the calibration sample: X, Y), *Go to XYZ*
+  (X, Y, Z_cal + ΔZ, the focus to WD1), *Go to XY*,
   *Delete*.  *Calibration sample* and *Faraday cup* are always in the list (replaced, not
   deleted).  A position without ΔZ (from an older file, which stored H or Z) is shown red.  The
   same list, with the same buttons, is in the Microscope window; both follow every change.
   Saved in `%APPDATA%\easyEBL\litho.json` (`EASYEBL_LITHO_SETTINGS` overrides) with the field
-  sizes, WD1 per field size and the calibrations.
-* **Chips**: name, the nominal stage position of the CCS origin, the alignment, the height, a
-  note; *Add chip* (at the stage), *Origin = stage*, *Move…* (a reference point – the origin,
+  sizes and the calibrations (not Z_cal or WD1).  Below the list: Z_cal and WD1 of the selected
+  field size (WD1 *nominal* or *focused by hand*).
+* **Chips**: name, the nominal stage position of the CCS origin, **Rotation** (mrad), **Scale** and
+  **Shear** (mrad) – the chip's map on the stage beyond the stage axes, typed for a first alignment by
+  eye: the plot, the field targets and the marker predictions follow at once (saved with the
+  schedule); after a Global Align they show the measured map in green, and editing one (confirmed)
+  replaces it, starting from the measured values –, the alignment, the height, a note; *Add chip* (at the stage), *Origin = stage*, *Move…* (a reference point – the origin,
   the first field centre, the bounding-box centre or Global marker 1 – to the stage, a click or
   a typed position), *Reset alignment*, *Height…* (focus kept, one WD2 or a WD2x map: *Record
   here* at Z_cal, *Go to* a point – Z_cal and its WD; the WD range over the chip's fields).
 * **Exposure Schedule**, three step types:
   - *Column setting*: the field size (the first one: the schedule's), a beam preset of the
-    microscope module (or *Keep as is*), an optional nominal current for the dose readout.
+    microscope module (or *Keep as is*).
   - *Beam calibration*: on the calibration sample, with its settings.
   - *Exposure*: a chip and a whole GDS file (top cell, layers, offset of the GDS origin in CCS); choosing the
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
@@ -646,6 +691,15 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     GDS – every layer, exposed or not, also shapes in the top cell itself – within 12 screen
     pixels (ringed in yellow while the mouse moves; nothing near: nothing taken); Shift-click
     takes the clicked point itself; Esc or a right click ends picking.
+    **Array** (an optional group, off by default): the pattern repeated *copies* x × y times, copy
+    (i, j) shifted by (i·dx, j·dy) and written at dose factor 1 + (j·nx + i)·Δ (*dose factor
+    increment*; × the GDS datatype's factor) – copy (0, 0) first and where the GDS puts it, or with
+    *centre the array* the array centred there.  The Dose group's dose is the base dose (factor 1).
+    *Array within the same field* (default): every field holds all the copies, and the shapes are
+    **clipped at the field's edge** (polygons cut to the deflection field in the beam's frame, 1 nm
+    inside it; lines cut, dots outside dropped) – the plot, Color by Dose, the beam time and the
+    written pattern show them cut.  Off: each copy is a field of its own (`name [i,j]`, its own
+    stage move, focus and Local marker).  The editor shows the copies' dose factor range.
 
   *Validate* (and Run) warns about: patterns outside the field of view, markers in no field or
   two in one, Global markers not in one field, unknown chips, beam presets or field sizes, the
@@ -657,7 +711,7 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   GDS paths are stored relative to the file.  Version 3 and 4 files open with their WD, heights
   and Field calibration steps dropped and the magnification turned into the default field size
   with it (none if no default has it).
-* **Run** starts by putting the SEM in RUN mode on Slow scan 1 (left so afterwards), then runs
+* **Run** starts by putting the SEM in RUN mode on Slow scan 2 (left so afterwards), then runs
   every step from the first.  When it finishes, the stage goes back to the calibration sample
   (Z_cal, the focus at WD1); after a failure or Abort it stays.  **While a schedule runs the
   column is locked** in the Microscope panel and the SEM tab: HV, field size, magnification, WD /
@@ -668,9 +722,29 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   fixed steps and starts at the selected step – only when the column is at the field size's
   magnification, the stage at Z_cal and a beam calibration of the field size is stored;
   otherwise it is refused with the reason.
+* **The schedule table** has two columns: the step (with an Exposure's estimated **beam time**:
+  every field's exposure points – area / step² of a polygon, length / step of a line, 1 of a dot –
+  × their dose factor × the dwell; exposure only: no stage moves, alignment, settling or flyback)
+  and **Dose · dwell**: an Exposure's actual dose and dwell per point (dose × step² / beam current;
+  an array: the range over its copies, e.g. `300–450 µC/cm² · 12–18 µs`).  Until the beam current
+  is known the dose is the nominal one and the dwell `–`.  A dwell shorter than one DAC sample
+  (0.5 µs at 2 MS/s) is written one sample long: the higher dose is shown, in orange.
+* **Output rate**: an Exposure streams at the DAQ's top rate for the X / Y outputs (2 MS/s on the
+  USB-6363; the simulator 500 kS/s), logged per Exposure.  Each point's dwell is a whole number of
+  samples, the rounding carried along each scan line so an area's dose stays right.  A `"rate"` in
+  the schedule file's `vector_settings` overrides it (S/s); a rate above the DAQ's limit is refused
+  before anything is written.  A Measure
+  beam current step shows its current there (measured, or typed when skipped).  The measurement
+  updates every following Exposure at once (also for *Run from selected* later); the step
+  editor's readout shows the dwell and beam time too.
+* **Written pattern**: while an Exposure writes, its polygons are filled solid in the stage view
+  (in the outline's colour: plain, by field or by dose) – a written field at once, the field being
+  written shape by shape with the write progress (in the writing order); a skipped field stays an
+  outline.  The fill stays until the next run or another schedule.
 * **Running** an Exposure, field by field: the stage goes to the field's target (X, Y) and the
   focus to the chip's WD there; for each marker the SEM imaging window zooms its scan onto the
-  predicted position (beam shift and scan width) (magenta cross).  **Each click centres the scan
+  predicted position (beam shift and scan width) (magenta cross) **without starting it**: take a
+  *Single* image or *Loop* in the SEM window (the blanker stays engaged until then).  **Each click centres the scan
   on the clicked point** (beam shift, clamped at the field edge), so the marker comes under the
   green centre cross; click again to refine, as often as you like.  The bar above the image shows
   the scan centre, its offset from the prediction and the clicks; **Confirm** (Enter) takes the

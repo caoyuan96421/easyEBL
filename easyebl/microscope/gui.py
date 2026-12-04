@@ -523,8 +523,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     def _field_size_box(self):
         """The exposure field size (the Lithography's list, shared settings): selecting one sets its
-        magnification, the stage Z to 1000 × its nominal WD (µm) and the focus to the WD1 recorded
-        for it on the calibration sample (the nominal WD when none is).  A schedule runs only at
+        magnification, then – once confirmed – the stage Z to Z_cal (1000 × its nominal WD, µm) and
+        the focus to WD1 (the nominal WD until a beam calibration's focus by hand).  A schedule runs only at
         the field size selected here."""
         g = QtWidgets.QGroupBox("Exposure field size")
         f = QtWidgets.QHBoxLayout(g)
@@ -538,8 +538,9 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
         self.litho_settings = LithoSettings.shared()
         self.field_size = QtWidgets.QComboBox()
-        self.field_size.setToolTip("sets the magnification, the stage Z to the nominal WD and the focus to the WD1 "
-                                   "recorded for it (else the nominal WD); tune either by hand after.  The Lithography runs a schedule only at the field size "
+        self.field_size.setToolTip("sets the magnification; then, once confirmed, the stage Z to Z_cal (1000 × the "
+                                   "nominal WD) and the focus to WD1 (the nominal WD until a beam calibration's "
+                                   "focus by hand); tune either by hand after.  The Lithography runs a schedule only at the field size "
                                    "selected here (Lithography → Calibration → Field sizes… edits the list)")
         self.field_size.activated.connect(lambda i: self.select_field_size(self.field_size.itemData(i)))
         self._fill_field_sizes()
@@ -556,10 +557,10 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.field_size.setCurrentIndex(max(0, self.field_size.findData(st.field_size)))
         self.field_size.blockSignals(False)
 
-    def select_field_size(self, name: str, move_z: bool = True) -> bool:
-        """Select field size *name* ("" none): its magnification, the stage Z to 1000 × its nominal
-        WD µm (*move_z*; the move asks first when the window confirms moves) and the focus to its
-        WD1 (recorded on the calibration sample; else the nominal WD)."""
+    def select_field_size(self, name: str, move_z: bool = True, confirm: bool | None = None) -> bool:
+        """Select field size *name* ("" none): its magnification at once; then the stage Z to Z_cal
+        (1000 × its nominal WD µm; *move_z*) and the focus to its WD1 – both only once confirmed
+        (*confirm*; None: when the window confirms moves), neither when declined."""
         from ..litho.module.tabs import PositionsHub
 
         st = self.litho_settings
@@ -577,19 +578,25 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         if fs is None:
             self.notify("field size: none")
             return True
-        wd1 = st.wd1(fs.name)
-        wd = fs.wd_mm if wd1 is None else wd1
-        self.notify(f"field size {fs.describe()}; the focus to " + (f"WD1 {wd1:g} mm" if wd1 is not None else
-                                                                     f"the nominal {wd:g} mm (no WD1 recorded)"))
+        wd = st.wd1(fs.name)
+        z = st.z_cal(fs.name)
         self._call(self.sem.set_magnification, fs.magnification, what=f"magnification ×{fs.magnification}")
-        self._call(self.sem.set_working_distance, wd, what=f"working distance {wd:g} mm")
+        what = f"WD1 {wd:g} mm" + ("" if st.wd1_focused(fs.name) else " (nominal)")
         if move_z:
-            self.move({"Z": 1000.0 * fs.wd_mm}, relative=False)
+            ask = self.confirm if confirm is None else confirm
+            if ask and QtWidgets.QMessageBox.question(
+                    self, "Field size", f"Field size {fs.describe()}:\n\nmove the stage Z to Z_cal {z:g} µm and set "
+                    f"the focus to {what}?") != QtWidgets.QMessageBox.Yes:
+                self.notify(f"field size {fs.describe()}: Z and the focus kept")
+                return True
+            self.move({"Z": z}, relative=False, confirm=False)
+        self._call(self.sem.set_working_distance, wd, what=f"working distance {wd:g} mm")
+        self.notify(f"field size {fs.describe()}; the focus to {what}" + (f", Z to {z:g} µm" if move_z else ""))
         return True
 
     def _positions_box(self):
         """The Lithography window's Stage Positions (the same list, shared settings): X, Y and ΔZ
-        (against the calibration sample, whose Z_cal and WD1 Record calibration WD & Z takes); Go to XYZ sets Z_cal +
+        (against Z_cal, 1000 × the field size's nominal WD); Go to XYZ sets Z_cal +
         ΔZ and the focus to WD1."""
         from ..litho.module.tabs import StagePositionsTab
         from ..litho.settings import LithoSettings

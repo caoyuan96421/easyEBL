@@ -51,15 +51,16 @@ from . import dose as dosemod
 from .beamcal import BeamCalConfig
 from .coords import S3000_AXES, ChipTransform, FieldMap, StageAxes, check_field, stage_rotation
 from .gds import dose_summary, dose_warnings, encoded_layers, load_library, pattern_from_cell
-from .geometry import Dot, Pattern, Polyline, rectangle
+from .geometry import Dot, Pattern, Polyline, clip_pattern, rectangle, with_dose_factor
 from .height import WD_WARN_MM, ChipHeight
 
 __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
            "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
-           "KEEP_AS_IS", "position_problem", "dose_readout", "MAGNIFICATIONS", "nearest_magnification", "op_from_dict", "find_beamcal",
+           "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration", "field_pattern",
+           "clip_to_field", "MAGNIFICATIONS", "nearest_magnification", "op_from_dict", "find_beamcal",
            "FIXED_STEPS", "field_size_of", "calibration_problem", "wd_far_problem", "beam_current_for",
-           "column_current_measured", "faraday_problem"]
+           "faraday_problem"]
 
 SCHEDULE_FORMAT = "easyebl-schedule"
 SCHEDULE_VERSION = 6
@@ -107,7 +108,8 @@ def _layers_from(v):
 class PatternSpec:
     """A pattern to load: ``"gds"`` – *cell* of GDS file *path*, flattened, *layers* kept (None: all),
     doses from the datatypes (:mod:`~easyebl.litho.gds`), then *placement* (cell → wanted coordinates); ``"dummy"`` –
-    :func:`dummy_pattern` of *size_um*; ``"none"`` – nothing."""
+    :func:`dummy_pattern` of *size_um*; ``"none"`` – nothing.  *copies*: ((dx, dy, dose factor), …) –
+    the pattern repeated at those shifts, each copy's dose factors × its factor (empty: as it is)."""
 
     kind: str = "dummy"
     path: str = ""
@@ -115,6 +117,7 @@ class PatternSpec:
     layers: list | None = None
     placement: AffineTransform = field(default_factory=AffineTransform.identity)
     size_um: float = 20.0
+    copies: tuple = ()
 
     def __post_init__(self):
         if self.kind not in ("gds", "dummy", "none"):
@@ -158,6 +161,18 @@ class PatternLibrary:
         return [c.name for c in self.library(path).top_level()]
 
     def get(self, spec: PatternSpec) -> Pattern:
+        pat = self._get(spec)
+        if not spec.copies:
+            return pat
+        els = []
+        for dx, dy, f in spec.copies:
+            t = AffineTransform.translation(float(dx), float(dy))
+            for e in pat:
+                e = e.transformed(t) if dx or dy else e
+                els.append(with_dose_factor(e, f) if f != 1.0 else e)
+        return Pattern(els, pat.name, pat.source)
+
+    def _get(self, spec: PatternSpec) -> Pattern:
         if spec.kind == "none":
             return Pattern([])
         if spec.kind == "dummy":
@@ -204,33 +219,50 @@ class PatternLibrary:
 @dataclass
 class Chip:
     """A sample with its own CCS: *origin* is the nominal stage position of the CCS origin;
-    *height* the WD in focus on it at ``Z_cal`` (:class:`~easyebl.litho.height.ChipHeight`, map
-    points in CCS)."""
+    *rotation_mrad*, *scale* and *shear_mrad* its nominal rotation / uniform scale / shear on the
+    stage beyond the stage axes (typed for a first alignment by eye; a Global Align measures the
+    real map); *height* the WD in focus on it at ``Z_cal`` (:class:`~easyebl.litho.height.ChipHeight`,
+    map points in CCS)."""
 
     name: str = "Chip 1"
     origin: tuple = (0.0, 0.0)
     note: str = ""
     height: ChipHeight = field(default_factory=ChipHeight)
+    rotation_mrad: float = 0.0
+    scale: float = 1.0
+    shear_mrad: float = 0.0
 
     def __post_init__(self):
         self.origin = _xy(self.origin)
         if isinstance(self.height, dict):
             self.height = ChipHeight.from_dict(self.height)
+        self.rotation_mrad, self.scale, self.shear_mrad = (float(self.rotation_mrad), float(self.scale),
+                                                           float(self.shear_mrad))
+        if not self.scale > 0:
+            raise ScheduleError("a chip's scale must be positive")
+
+    def correction(self) -> np.ndarray:
+        """The typed rotation · shear · scale (the map beyond the stage axes, ``A·M``)."""
+        return AffineTransform.from_params(rotation_rad=self.rotation_mrad * 1e-3, sx=self.scale, sy=self.scale,
+                                           shear=self.shear_mrad * 1e-3).linear.copy()
 
     def nominal(self, axes: StageAxes) -> ChipTransform:
-        return ChipTransform.nominal(self.origin, axes)
+        """CCS → SCS from the origin and the typed rotation / scale / shear."""
+        return ChipTransform(self.correction() @ np.linalg.inv(axes.matrix), np.asarray(self.origin, float))
 
     def wd_at(self, ccs) -> float | None:
         """The WD (mm) in focus at CCS *ccs* with the stage at Z_cal (None: the focus is kept)."""
         return self.height.wd_at(ccs)
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "origin": list(self.origin), "note": self.note, "height": self.height.to_dict()}
+        return {"name": self.name, "origin": list(self.origin), "note": self.note, "height": self.height.to_dict(),
+                "rotation_mrad": self.rotation_mrad, "scale": self.scale, "shear_mrad": self.shear_mrad}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Chip":
         return cls(str(d.get("name", "Chip 1")), d.get("origin", (0.0, 0.0)), str(d.get("note", "")),
-                   ChipHeight.from_dict(d.get("height")))
+                   ChipHeight.from_dict(d.get("height")), float(d.get("rotation_mrad", 0.0)),
+                   float(d.get("scale", 1.0)), float(d.get("shear_mrad", 0.0)))
 
 
 # ====================================================================== operations
@@ -267,20 +299,10 @@ class ColumnSetting(Operation):
     TITLE: ClassVar[str] = "Column setting"
     preset: str = KEEP_AS_IS  # beam preset name; "" keeps the beam as it is
     field_size: str = ""  # FieldSize name (the first Column setting only: the schedule's)
-    #: beam current (pA) the dwell of the following Exposures is calculated from – unless a Measure
-    #: beam current step measures it; 0: not set (an Exposure that would use it cannot run).  On a
-    #: later Column setting that keeps the beam (no preset), 0 keeps the current in force.
-    current_pa: float = 0.0
-
-    def __post_init__(self):
-        self.current_pa = float(self.current_pa or 0.0)
-        if self.current_pa < 0:
-            raise ScheduleError("the beam current cannot be negative")
 
     def summary(self) -> str:
-        s = (f"field {self.field_size or '?'}, " if self.field_size or not self.preset else "") \
+        return (f"field {self.field_size or '?'}, " if self.field_size or not self.preset else "") \
             + f"beam {repr(self.preset) if self.preset else 'kept as is'}"
-        return s + (f", {self.current_pa:g} pA" if self.current_pa else "")
 
 
 def field_size_of(name: str, field_sizes=None):
@@ -340,18 +362,24 @@ class BeamCurrentStep(Operation):
     """Measure beam current: the stage to the Faraday cup's X / Y (Z is not moved: slightly out of
     focus is fine), one image to find the cup's centre, the beam parked there, the picoammeter read.
     The following Exposures calculate their dwell from that current.  *skip*: not measured – the
-    Column setting's current is used."""
+    typed *current_pa* is used.  A Column setting that changes the beam forgets the current in force."""
 
     TYPE: ClassVar[str] = "beam_current"
     TITLE: ClassVar[str] = "Measure beam current"
     skip: bool = False
-    view_um: float = 50.0  # width of the image the cup is found in
+    current_pa: float = 0.0  # the beam current when skipped (pA; 0: not set – an Exposure cannot run)
+    view_um: float | None = None  # width of the image the cup is found in (None: the full field)
     pixels: int = 256
     settle_s: float = 0.5  # beam parked in the cup before reading
     samples: int = 5  # readings averaged
 
     def __post_init__(self):
-        if not self.view_um > 0 or int(self.pixels) < 16 or int(self.samples) < 1 or self.settle_s < 0:
+        if self.view_um is not None and not float(self.view_um) > 0:
+            self.view_um = None
+        self.current_pa = float(self.current_pa or 0.0)
+        if self.current_pa < 0:
+            raise ScheduleError("the beam current cannot be negative")
+        if int(self.pixels) < 16 or int(self.samples) < 1 or self.settle_s < 0:
             raise ScheduleError("the beam current step needs a positive view, ≥ 16 pixels and ≥ 1 reading")
         self.pixels, self.samples = int(self.pixels), int(self.samples)
 
@@ -360,7 +388,8 @@ class BeamCurrentStep(Operation):
         return self.enabled and not self.skip
 
     def summary(self) -> str:
-        return "skipped: the Column setting's current" if self.skip else "in the Faraday cup"
+        return (f"skipped: {self.current_pa:g} pA" if self.current_pa else "skipped: no current set") \
+            if self.skip else "in the Faraday cup"
 
 
 @dataclass
@@ -381,8 +410,25 @@ class Exposure(Operation):
     local_markers: list = field(default_factory=list)  # CCS points, at most one per field
     view_um: float = 10.0  # width of the zoomed SEM scan around a predicted marker
     align_tolerance_um: float = 0.5  # the two Global Align passes must agree within this (µm)
+    #: Array: the pattern repeated nx × ny times, copy (i, j) shifted by (i·dx, j·dy) – copy (0, 0)
+    #: where the GDS puts it, or the array centred there – at dose factor 1 + (j·nx + i)·Δ (× the
+    #: GDS's).  *array_same_field*: the copies in the field of the original, cut at the field's edge;
+    #: else every copy is a field of its own
+    array: bool = False
+    array_n: tuple = (2, 2)
+    array_pitch: tuple = (10.0, 10.0)  # µm
+    array_dose_step: float = 0.1  # Δ, the dose factor increment from one copy to the next
+    array_same_field: bool = True
+    array_centered: bool = False
 
     def __post_init__(self):
+        self.array_n = (int(self.array_n[0]), int(self.array_n[1]))
+        self.array_pitch = _xy(self.array_pitch)
+        self.array_dose_step = float(self.array_dose_step)
+        if min(self.array_n) < 1:
+            raise ScheduleError("an array needs at least 1 × 1 copies")
+        if self.array and min(self.array_dose_factors()) < 0:
+            raise ScheduleError("the array's dose factors would go below 0")
         self.offset = _xy(self.offset)
         self.global_markers = [_xy(m) for m in self.global_markers]
         self.local_markers = [_xy(m) for m in self.local_markers]
@@ -396,6 +442,24 @@ class Exposure(Operation):
     def alignment_only(self) -> bool:
         return not self.path
 
+    def array_copies(self) -> list:
+        """[(i, j, dx, dy, dose factor)] of the array's copies, X fastest ([(0, 0, 0, 0, 1)]: no array)."""
+        if not self.array:
+            return [(0, 0, 0.0, 0.0, 1.0)]
+        nx, ny = self.array_n
+        px, py = self.array_pitch
+        ox, oy = ((-(nx - 1) * px / 2.0, -(ny - 1) * py / 2.0) if self.array_centered else (0.0, 0.0))
+        return [(i, j, ox + i * px, oy + j * py, 1.0 + (j * nx + i) * self.array_dose_step)
+                for j in range(ny) for i in range(nx)]
+
+    def array_dose_factors(self) -> tuple:
+        """(lowest, highest) dose factor of the array's copies ((1, 1): no array)."""
+        if not self.array:
+            return (1.0, 1.0)
+        n = self.array_n[0] * self.array_n[1]
+        a, b = 1.0, 1.0 + (n - 1) * self.array_dose_step
+        return (min(a, b), max(a, b))
+
     def summary(self) -> str:
         al = []
         if self.global_align:
@@ -403,7 +467,10 @@ class Exposure(Operation):
         if self.local_align:
             al.append(f"local {len(self.local_markers)}")
         what = self.label or (os.path.basename(self.path) if self.path else "alignment only")
-        return (f"{what} on {self.chip or '?'}" + (f" [{', '.join(al)}]" if al else "")
+        arr = ""
+        if self.array and not self.alignment_only:
+            arr = f", array {self.array_n[0]}×{self.array_n[1]}" + ("" if self.array_same_field else " fields")
+        return (f"{what} on {self.chip or '?'}" + (f" [{', '.join(al)}]" if al else "") + arr
                 + ("" if self.alignment_only else f", {self.dose_uC_cm2:g} µC/cm²"))
 
     def to_dict(self, base_dir: str | None = None) -> dict:
@@ -419,6 +486,7 @@ class Exposure(Operation):
             if self.layers is not None else None
         d["global_markers"] = [list(m) for m in self.global_markers]
         d["local_markers"] = [list(m) for m in self.local_markers]
+        d["array_n"], d["array_pitch"] = list(self.array_n), list(self.array_pitch)
         return d
 
     @classmethod
@@ -454,36 +522,28 @@ def dose_readout(dose_uC_cm2: float, step_nm: float, current_pa: float | None, m
             f"{dosemod.dot_dose_fC(dw, i):.4g} fC/dot)")
 
 
+def _current_after(o, k: int, cur: float, measured: bool) -> tuple:
+    """(current_pa, measured) after step *o* (index *k*): a Column setting that changes the beam (or
+    the first) forgets it; a Measure beam current step measures it (known at run time only) or, when
+    skipped, sets its typed current."""
+    if isinstance(o, ColumnSetting):
+        if o.preset or k == 0:
+            return 0.0, False
+    elif isinstance(o, BeamCurrentStep):
+        return (0.0, True) if o.active else (float(o.current_pa), False)
+    return cur, measured
+
+
 def beam_current_for(schedule, index: int) -> tuple:
-    """(current_pa, measured) in force for step *index*: the last enabled Column setting's current,
-    or *measured* when an active Measure beam current step comes after it (the value is known at
-    run time only).  A later Column setting that keeps the beam (no preset) with 0 pA keeps what is
-    in force."""
+    """(current_pa, measured) in force for step *index* – the last Measure beam current step's: its
+    typed current when skipped, *measured* when it measures (the value is known at run time only);
+    0 pA after a Column setting that changes the beam."""
     cur, measured = 0.0, False
     for k, o in enumerate(schedule.operations[:index]):
         if not o.enabled and not schedule.is_fixed(k):
             continue
-        if isinstance(o, ColumnSetting):
-            if o.preset or o.current_pa > 0 or k == 0:
-                cur, measured = float(o.current_pa), False
-        elif isinstance(o, BeamCurrentStep) and o.active:
-            measured = True
+        cur, measured = _current_after(o, k, cur, measured)
     return cur, measured
-
-
-def column_current_measured(schedule, index: int) -> bool:
-    """The current of Column setting *index* is replaced by a measured one: an active Measure beam
-    current step follows it before the next Column setting or Exposure."""
-    for k in range(index + 1, len(schedule.operations)):
-        o = schedule.operations[k]
-        if not o.enabled and not schedule.is_fixed(k):
-            continue
-        if isinstance(o, BeamCurrentStep):
-            if o.active:
-                return True
-        elif isinstance(o, (ColumnSetting, Exposure)):
-            return False
-    return False
 
 
 def faraday_problem(positions: dict) -> str | None:
@@ -507,6 +567,8 @@ class FieldDef:
     centre_ccs: tuple
     n_elements: int
     path: str = ""
+    copies: tuple = ()  # PatternSpec.copies (in FCS): an array in the field (or one copy's dose factor)
+    clip: bool = False  # cut at the field's edge (an array in the field)
 
     @property
     def size(self) -> tuple:
@@ -523,7 +585,7 @@ class FieldDef:
             return PatternSpec("none")
         cx, cy = self.centre_gds
         return PatternSpec("gds", self.path, self.cell, exp.layers,
-                           AffineTransform.translation(-cx, -cy) @ self.placement)
+                           AffineTransform.translation(-cx, -cy) @ self.placement, copies=self.copies)
 
     def contains(self, ccs, field_um: float) -> bool:
         h = field_um / 2.0
@@ -532,7 +594,9 @@ class FieldDef:
 
 def exposure_fields(exp: Exposure, library: PatternLibrary | None = None) -> list:
     """The non-empty fields of *exp* in file order (an alignment-only Exposure: one empty field
-    at the centroid of its Global Align markers)."""
+    at the centroid of its Global Align markers).  An array in the field: each field holds the
+    copies (cut at its edge: :func:`field_pattern`); an array of fields: one field per copy and
+    field, ``"name [i,j]"``, copy by copy."""
     from .fracture import ImportOptions, find_fields
 
     library = library or PatternLibrary()
@@ -551,7 +615,65 @@ def exposure_fields(exp: Exposure, library: PatternLibrary | None = None) -> lis
     for f in raw:
         c = tuple(map(float, f.placement.offset)) if exp.cell_origin else f.center
         out.append(FieldDef(f.name, f.cell, f.placement, f.bbox, c, (c[0] + ox, c[1] + oy), f.n_elements, f.path))
-    return out
+    if not exp.array:
+        return out
+    copies = exp.array_copies()
+    if exp.array_same_field:
+        cp = tuple((dx, dy, fac) for _, _, dx, dy, fac in copies)
+        for f in out:
+            f.copies, f.clip = cp, True
+        return out
+    arr = []
+    for f in out:
+        for i, j, dx, dy, fac in copies:
+            b = f.bbox_gds
+            arr.append(FieldDef(f"{f.name} [{i},{j}]", f.cell, AffineTransform.translation(dx, dy) @ f.placement,
+                                (b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy),
+                                (f.centre_gds[0] + dx, f.centre_gds[1] + dy),
+                                (f.centre_ccs[0] + dx, f.centre_ccs[1] + dy), f.n_elements, f.path,
+                                copies=((0.0, 0.0, fac),) if fac != 1.0 else ()))
+    return arr
+
+
+#: an array cut at the field's edge stays this far inside (µm): the beam calibration's inverse is
+#: not exact
+CLIP_MARGIN_UM = 0.001
+
+
+class _PointMap:
+    """*f* (N × 2 → N × 2) as an ``apply`` for the elements' ``transformed``."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def apply(self, p):
+        a = np.asarray(p, float)
+        return np.asarray(self.f(np.atleast_2d(a)), float).reshape(a.shape)
+
+
+def clip_to_field(pat: Pattern, fmap: FieldMap | None, field_um: float) -> tuple:
+    """*pat* (FCS) cut at the deflection field ``±field_um / 2`` in XCS (through *fmap*; None: FCS =
+    XCS): (pattern, how many elements were cut or dropped)."""
+    h = float(field_um) / 2.0 - CLIP_MARGIN_UM
+    box = (-h, -h, h, h)
+    if fmap is None or fmap.is_identity():
+        return clip_pattern(pat, box)
+    fwd = _PointMap(fmap.apply)
+    back = _PointMap(lambda x: fmap.bcs_to_fcs(fmap.xcs_to_bcs(x)))
+    x, cut = clip_pattern(pat.transformed(fwd), box)
+    if not cut:
+        return pat, 0
+    return x.transformed(back), cut
+
+
+def field_pattern(fdef: FieldDef, exp: Exposure, library: PatternLibrary, fmap: FieldMap | None = None,
+                  field_um: float | None = None) -> Pattern:
+    """The pattern field *fdef* of *exp* writes (FCS): an array in the field cut at the field's edge
+    (through *fmap*, when *field_um* is given)."""
+    pat = library.get(fdef.spec(exp))
+    if fdef.clip and field_um:
+        pat = clip_to_field(pat, fmap, field_um)[0]
+    return pat
 
 
 #: the name of the dummy field that only holds the Global Align markers
@@ -853,6 +975,32 @@ class FieldPlan:
     is_global: bool = False
     fov_check: object = None
     warnings: list = field(default_factory=list)
+    points: float = 0.0  # exposure points × their dose factors (beam time = points · base dwell)
+
+
+def exposure_points(pattern, step_um: float) -> float:
+    """The pattern's exposure points weighted by their dose factors: area / step² of a polygon, length
+    / step of a line, 1 of a dot – times its dose factor.  Its beam time is this × the base dwell
+    (no settling, flyback or blanking)."""
+    st = float(step_um)
+    n = 0.0
+    for e in pattern:
+        k = e.kind
+        w = e.area / (st * st) if k == "area" else e.length / st if k == "line" else 1.0
+        n += float(e.dose_factor) * w
+    return n
+
+
+def format_duration(t_s: float) -> str:
+    """1.2 ms, 3.4 s, 5 min 20 s, 2 h 05 min."""
+    t = float(t_s)
+    if t < 1.0:
+        return f"{t * 1e3:.3g} ms"
+    if t < 60.0:
+        return f"{t:.3g} s"
+    if t < 3600.0:
+        return f"{int(t // 60)} min {int(round(t % 60)):02d} s"
+    return f"{int(t // 3600)} h {int(round(t % 3600 / 60)):02d} min"
 
 
 @dataclass
@@ -861,7 +1009,7 @@ class StepPlan:
 
     index: int
     field_um: float
-    current_pa: float | None  # the Column setting's current in force (pA; 0: none)
+    current_pa: float | None  # the typed current in force (pA; 0: none – or *measured*)
     warnings: list = field(default_factory=list)
     errors: list = field(default_factory=list)  # the step cannot run (also in *warnings*, "ERROR: …")
     fields: list = field(default_factory=list)  # [FieldPlan] of an Exposure, in writing order
@@ -871,6 +1019,10 @@ class StepPlan:
     beamcal: object = None  # the beam calibration that applies (None: none)
     condition: object = None
     measured: bool = False  # the current in force is measured by a Measure beam current step (at run time)
+    dwell_s: float | None = None  # an Exposure's base dwell (dose factor 1) at the current in force (None: not known)
+    beam_time_s: float | None = None  # its beam time (every field's points × dose factor × dwell)
+    beam_pa: float | None = None  # the beam current in force after the step (the measured one once known)
+    points: float = 0.0  # its fields' weighted exposure points
 
     @property
     def target(self) -> tuple | None:  # the first field's stage target
@@ -890,18 +1042,17 @@ def position_problem(name: str, positions: dict, what: str) -> str | None:
         return f"the stage position {name!r} has no ΔZ (Replace it with the current stage)"
     cal = _calibration_of(positions)
     if cal is None or cal.z_um is None:
-        return "the calibration sample's Z is not recorded (Stage positions → Record calibration WD & Z)"
+        return "no field size selected (the Microscope window): Z_cal is 1000 × its nominal WD"
     return None
 
 
 def calibration_problem(p) -> str | None:
-    """Why the calibration sample *p* cannot be used (None: X, Y, Z_cal and WD1 recorded)."""
+    """Why the calibration sample *p* cannot be used (None: its Z_cal and WD1 are known – from the
+    selected field size)."""
     if p is None:
         return "no calibration sample"
-    missing = [n for n, v in (("Z_cal", p.z_um), ("WD1", p.wd_mm)) if v is None]
-    if missing:
-        return (f"the calibration sample has no {' and no '.join(missing)} for the selected field size (focus on it, "
-                "then Stage positions → Record calibration WD & Z)")
+    if p.z_um is None or p.wd_mm is None:
+        return "no field size selected (the Microscope window): Z_cal is 1000 × its nominal WD"
     return None
 
 
@@ -923,7 +1074,7 @@ def _calibration_of(positions: dict):
 def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = None, presets=None,
          library: PatternLibrary | None = None, chips: dict | None = None, calibration=None,
          preset: str | None = None, positions: dict | None = None, beamcals=None, start: int = 0,
-         field_sizes=None, selected: str | None = None) -> list:
+         field_sizes=None, selected: str | None = None, measured_pa: float | None = None) -> list:
     """Walk *schedule* without hardware.  *chips*: {chip name: measured ChipTransform} (else the
     nominal map from the chip origin; a Global Align is assumed to measure what is known);
     *calibration*: the field calibration of the schedule's field size (None: none),
@@ -932,7 +1083,8 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
     *positions*: {name: StagePosition} (with the calibration sample); *field_sizes*: [FieldSize]
     (None: the defaults); *selected*: the field size selected in the Microscope window (None: not
     known); *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
-    force must apply).  One :class:`StepPlan` per operation."""
+    force must apply); *measured_pa*: the beam current a Measure beam current step measured (its
+    Exposures' dwell and beam time; None: not measured yet).  One :class:`StepPlan` per operation."""
     from .fieldcal import Condition
 
     axes = axes or S3000_AXES
@@ -950,7 +1102,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
     skip = start if start >= len(FIXED_STEPS) else 0
     if skip:  # the fixed steps are not run: the column stays as it is (assumed as the schedule says)
         preset = schedule[0].preset or preset
-        cur = schedule[0].current_pa  # a measurement of the skipped steps is not in force
+        cur, measured = _current_after(schedule[len(FIXED_STEPS) - 1], len(FIXED_STEPS) - 1, 0.0, False)
     out = []
     for i, op in enumerate(schedule.operations):
         sp = StepPlan(i, field_um, cur, measured=measured)
@@ -965,8 +1117,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                 preset = op.preset or preset
                 if presets is not None and op.preset and op.preset not in presets:
                     sp.warnings.append(f"no beam preset named {op.preset!r} in the microscope module")
-                if op.preset or op.current_pa > 0 or i == 0:
-                    cur, measured = op.current_pa, False
+                cur, measured = _current_after(op, i, cur, measured)
                 cond = Condition(mag, preset, None, fs.name if fs is not None else None)
                 if i == 0:
                     if not schedule.field_size:
@@ -998,7 +1149,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                     if w:
                         sp.errors.append(w)
                         sp.warnings.append("ERROR: " + w)
-                    measured = True
+                cur, measured = _current_after(op, i, cur, measured)
             elif isinstance(op, Exposure):
                 bc = find_beamcal(beams, cond)
                 ok = calibration is not None and calibration.valid_for(cond)
@@ -1008,16 +1159,25 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                 if not ok:
                     sp.warnings.append(f"no field calibration for field size {schedule.field_size or '?'} "
                                        "(Calibration → Field calibration…): nominal stage ↔ beam rotation")
+                if op.array and not op.alignment_only and op.array_dose_factors()[0] < 0:
+                    e = "the array's dose factors go below 0 (dose factor increment)"
+                    sp.errors.append(e)
+                    sp.warnings.append("ERROR: " + e)
                 if not op.alignment_only and not measured and not cur > 0:
-                    e = ("beam current 0 pA: set it in the Column setting (or do not skip Measure beam "
-                         "current)")
+                    e = ("no beam current: measure it (Measure beam current) or type it in a skipped Measure "
+                         "beam current step")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 _plan_exposure(sp, op, schedule, chips, axes, bmat, bc, field_um, library, i, z_cal,
                                cal_pos.wd_mm if cal_pos is not None else None)
+                i_pa = (measured_pa if measured else cur) or 0.0
+                if not op.alignment_only and i_pa > 0:
+                    sp.dwell_s = dosemod.area_dwell_s(op.dose_uC_cm2, op.step_nm * 1e-3, i_pa * 1e-12)
+                    sp.beam_time_s = sp.points * sp.dwell_s
         except Exception as e:  # noqa: BLE001 - reported per step
             sp.warnings.append(f"{type(e).__name__}: {e}")
         sp.field_um, sp.current_pa, sp.measured = field_um, cur, measured
+        sp.beam_pa = (measured_pa if measured else cur) or None
     return out
 
 
@@ -1067,9 +1227,11 @@ def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, 
         if tgt[0] < 0 or tgt[1] < 0:
             fp.warnings.append("stage target below 0 (the stage refuses negative coordinates)")
         if not op.alignment_only and f.path:
-            pat = library.get(f.spec(op))
+            pat = field_pattern(f, op, library, fm, field_um)
             fc = check_field(pat, fm, field_um)
             fp.fov_check = fc
+            fp.points = exposure_points(pat, op.step_nm * 1e-3)
+            sp.points += fp.points
             if not fc.ok:
                 fp.warnings.append("pattern outside the field of view: " + fc.message())
         sp.fields.append(fp)

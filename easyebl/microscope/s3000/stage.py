@@ -590,6 +590,10 @@ class StageClient:
         self.events: deque[tuple[float, StageMessage]] = deque(maxlen=2000)
         self._uncertain: str | None = None
         self._ambiguous_acks: dict[int, int] = {0: 0, 1: 0, 2: 0}
+        #: a query with no response is sent again (after *retry_quiet_s*), up to this many tries in all
+        self.query_attempts = 3
+        self.retry_quiet_s = 0.3
+        self.retries = 0
         channel.add_handler(self._on_line, first=True)
 
     # ------------------------------------------------------------------ public state
@@ -759,16 +763,30 @@ class StageClient:
         with self.channel.bus_lock:
             if self._uncertain:
                 raise ConnectionUncertain(f"Refusing {text!r}: {self._uncertain}. Call resync(confirm=True).")
-            p = _Pending(text, controller, motor, kind, expects_e0)
+            attempts = max(1, int(self.query_attempts))
+            for k in range(attempts):
+                p = _Pending(text, controller, motor, kind, expects_e0)
+                with self._cond:
+                    self._pending = p
+                self.channel.send_line(text)
+                with self._cond:
+                    ok = self._wait(
+                        lambda: p.response is not None or p.ack is not None or p.sem_reject is not None,
+                        self.query_timeout,
+                    )
+                    if ok:
+                        break
+                    if k + 1 == attempts:
+                        raise self._fail(f"no response to {text!r} within {self.query_timeout:g} s"
+                                          + (f" ({attempts} tries)" if attempts > 1 else ""))
+                    self._pending = None
+                self.channel.note(f"stage query {text!r}: no response, trying again ({k + 2}/{attempts})")
+                time.sleep(self.retry_quiet_s)
+                self.channel.discard_partial("partial line discarded before a retry")
+            if k:
+                self.retries += 1
+                self.channel.note(f"stage query {text!r} answered on try {k + 1}")
             with self._cond:
-                self._pending = p
-            self.channel.send_line(text)
-            with self._cond:
-                if not self._wait(
-                    lambda: p.response is not None or p.ack is not None or p.sem_reject is not None,
-                    self.query_timeout,
-                ):
-                    raise self._fail(f"no response to {text!r} within {self.query_timeout:g} s")
                 if p.sem_reject is not None:
                     self._pending = None
                     raise StageRejectedBySem(text, *p.sem_reject)

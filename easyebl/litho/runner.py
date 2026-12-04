@@ -58,12 +58,12 @@ from typing import Callable
 import numpy as np
 
 from . import dose as dosemod
-from .compiler import VectorScanSettings
+from .compiler import VectorScanSettings, scan_settings
 from .coords import ChipTransform, FieldMap, StageAxes, check_field, fit_chip, stage_rotation
 from .fieldcal import (Condition, FieldCalConfig, FieldCalError, FieldCalResult, measure_field_calibration,
                        shift_pattern)
 from .height import Z_MATCH_UM
-from .schedule import (FIXED_STEPS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary,
+from .schedule import (FIXED_STEPS, field_pattern, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary,
                        Schedule,
                        ScheduleError, assign_markers, calibration_problem, exposure_fields, field_size_of, find_beamcal,
                        position_problem, wd_far_problem)
@@ -120,6 +120,15 @@ def params_for_dose(dose_uC_cm2: float, step_um: float, current_a: float, settin
 class LithoHardware:
     """What the runner needs from the instrument.  Blocking calls (the runner has its own thread)."""
 
+    def output_rate(self) -> float | None:
+        """The sample rate the exposure streams at by default: the DAQ's top output rate (None: the
+        compiler's default)."""
+        return None
+
+    def max_output_rate(self) -> float | None:
+        """The DAQ's output limit for the X / Y stream (None: not known)."""
+        return None
+
     def stage_axes(self) -> StageAxes:
         """The stage axes against the beam (Hardware → Configure… → Microscope)."""
         from .coords import S3000_AXES
@@ -158,8 +167,9 @@ class LithoHardware:
     #: the beam preset this program recalled last (None: not known)
     last_preset = None
 
-    def capture_image(self, width_um: float, px: int, frames: int = 1):
-        """An image (px × px, rows run down) of a centred scan *width_um* wide, and its pixel size (µm)."""
+    def capture_image(self, width_um: float, px: int, frames: int = 1, speed: str | None = None):
+        """An image (px × px, rows run down) of a centred scan *width_um* wide, and its pixel size (µm);
+        *speed*: a scan speed preset name (None: the scan's present speed)."""
         raise NotImplementedError
 
     def read_beam_current(self, x_um: float, y_um: float, settle_s: float, samples: int) -> float:
@@ -307,6 +317,7 @@ class SimulatedHardware(LithoHardware):
         #: (Z µm, WD mm) where the calibration sample is in focus: ask_focus then focuses to
         #: WD + focus_gain · (Z now − Z) / 1000 (the sample farther with a higher Z); None: refocus_wd
         self.focus_model = None
+        self.captures = []  # (width µm, px, speed) of every capture_image
         self.focus_gain = 1.0
         self.dof_mm = 0.0002  # depth_of_focus_mm()
         self.fine_step_mm = 0.0005  # fine_focus_step_mm()
@@ -403,12 +414,13 @@ class SimulatedHardware(LithoHardware):
         (cx, cy), r = self.grid_at
         return bool(np.hypot(self.stage[0] - cx, self.stage[1] - cy) <= r)
 
-    def capture_image(self, width_um: float, px: int, frames: int = 1):
+    def capture_image(self, width_um: float, px: int, frames: int = 1, speed: str | None = None):
         """The sample seen through the true maps with the stage really where it is (rows run down): a
         random texture fixed to the sample (periodic, 3 fields wide), or the grid (:attr:`grid_at`)."""
         from scipy import ndimage
 
         self.images += 1
+        self.captures.append((float(width_um), int(px), speed))
         n = int(px)
         pix = width_um / n
         u = (np.arange(n) + 0.5) * pix - width_um / 2
@@ -480,7 +492,8 @@ class SimulatedHardware(LithoHardware):
             return {"aborted": True}
         if self.delay_s:
             time.sleep(self.delay_s)
-        rec = {"pattern": pattern, "transform": transform, "params": params, "field_um": self.field_um(),
+        rec = {"pattern": pattern, "transform": transform, "params": params, "settings": settings,
+               "field_um": self.field_um(),
                "stage": (float(self.stage[0]), float(self.stage[1])), "aborted": False}
         self.exposures.append(rec)
         return rec
@@ -758,14 +771,15 @@ class ScheduleRunner:
         self.magnification = fs.magnification
         self.field = float(self.hw.field_um())
         first = self.schedule[0]
-        self.current_pa = float(first.current_pa) if first.current_pa > 0 else None
         meas = self.schedule[len(FIXED_STEPS) - 1]
-        if isinstance(meas, BeamCurrentStep) and meas.active:
+        if meas.active:
             if not self.measured_pa:
                 raise ScheduleError("no beam current measured yet: run the schedule from the start (or skip "
-                                    "Measure beam current: the Column setting's current)")
+                                    "Measure beam current and type the current there)")
             self.current_pa = float(self.measured_pa)
             self.log(f"the beam current measured last: {self.current_pa:.4g} pA")
+        else:
+            self.current_pa = float(meas.current_pa) if meas.current_pa > 0 else None
         if first.preset:
             self.preset = first.preset
         self._check_z_cal()
@@ -790,8 +804,8 @@ class ScheduleRunner:
         if op.preset:
             self.hw.apply_preset(op.preset)
             self.preset = op.preset
-        if op.preset or op.current_pa > 0 or i == 0:  # a kept beam with 0 pA keeps the current in force
-            self.current_pa = float(op.current_pa) if op.current_pa > 0 else None
+        if op.preset or i == 0:  # another beam: its current is not known
+            self.current_pa = None
         if i == 0:
             fs = self._need_field_size()
             p = self._need_calibration_sample()
@@ -804,16 +818,16 @@ class ScheduleRunner:
         cond = self.condition
         if self.beamcal(cond) is None:
             self.log(f"step {i + 1}: no beam calibration for {cond.describe()}: nominal beam")
-        return f"beam {op.preset or 'kept as is'}" + (f", {op.current_pa:g} pA" if op.current_pa else "")
+        return f"beam {op.preset or 'kept as is'}"
 
     def _beam_current(self, i: int, op: BeamCurrentStep) -> str:
-        """Measure beam current (see the module docstring); *skip*: the Column setting's current."""
+        """Measure beam current (see the module docstring); *skip*: the typed current."""
         from ..hal.picoammeter import format_current
         from .faraday import FaradayCupError, find_cup_centre
 
         if op.skip:
-            cur = f"{self.current_pa:g} pA" if self.current_pa else "0 pA"
-            self.log(f"step {i + 1}: beam current not measured: the Column setting's {cur}")
+            self.current_pa = float(op.current_pa) if op.current_pa > 0 else None
+            self.log(f"step {i + 1}: beam current not measured: {op.current_pa:g} pA typed")
             return "skipped"
         p = next((q for q in self.positions.values() if q.role == "faraday"), None)
         if p is None:
@@ -821,12 +835,15 @@ class ScheduleRunner:
         self.log(f"step {i + 1}: stage → Faraday cup ({p.x:.1f}, {p.y:.1f}) µm (Z stays)")
         self.move_stage(p.x, p.y)
         self._check()
-        image, pix = self.hw.capture_image(float(op.view_um), int(op.pixels))
+        width = float(op.view_um) if op.view_um else float(self.hw.field_um())
+        self.log(f"step {i + 1}: imaging {width:.4g} µm" + ("" if op.view_um else " (the full field)"))
+        image, pix = self.hw.capture_image(width, int(op.pixels))
         self._emit("beam_current_image", index=i, image=image, pixel_um=pix)
         try:
             cx, cy = find_cup_centre(image, pix)
         except FaradayCupError as e:
-            raise ScheduleError(f"Faraday cup not found: {e}") from e
+            hint = "" if op.view_um else " – a small cup in the full field: set a narrower image width"
+            raise ScheduleError(f"Faraday cup not found: {e}{hint}") from e
         self._check()
         self.log(f"step {i + 1}: cup centre at ({cx:+.2f}, {cy:+.2f}) µm in the field: beam parked, reading")
         a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
@@ -1157,17 +1174,23 @@ class ScheduleRunner:
             params = None  # nothing is written
         else:
             if not self.current_pa or self.current_pa <= 0:
-                raise ScheduleError("beam current 0 pA: set it in the Column setting (or measure it)")
+                raise ScheduleError("no beam current: measure it (Measure beam current) or type it in a skipped "
+                                    "Measure beam current step")
             params = params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, self.current_pa * 1e-12,
                                      self.schedule.settings)
             self.log(f"step {i + 1}: {op.dose_uC_cm2:g} µC/cm² at {self.current_pa:.4g} pA: dwell "
                      f"{params.area_dwell() * 1e6:.4g} µs/point")
-        settings = VectorScanSettings(**self.schedule.vector_settings)
+        try:
+            settings = scan_settings(self.schedule.vector_settings, self.hw.output_rate(), self.hw.max_output_rate())
+        except ValueError as e:
+            raise ScheduleError(str(e)) from e
+        if params is not None:
+            self.log(f"step {i + 1}: streaming at {settings.rate / 1e6:.4g} MS/s ({1e6 / settings.rate:.3g} µs / sample)")
         n, written, skipped = len(asg.order), 0, 0
         for k_i, k in enumerate(asg.order):
             self._check()
             f = flds[k]
-            self._emit("field", index=i, k=k_i, n=n, name=f.name, state="running", map=None)
+            self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="running", map=None)
             target = g.to_scs(np.asarray(f.centre_ccs, float))
             wd = chip.wd_at(f.centre_ccs)
             self.log(f"step {i + 1}: field {f.name} ({k_i + 1}/{n}): stage → ({target[0]:.2f}, {target[1]:.2f}) µm"
@@ -1193,18 +1216,19 @@ class ScheduleRunner:
             fm = FieldMap.make(g, f.centre_ccs, stage, b, delta, bc)
             self.last_map = fm
             if op.alignment_only or not f.path:  # nothing to write (alignment only, Field 0)
-                self._emit("field", index=i, k=k_i, n=n, name=f.name, state="done", map=fm.copy())
+                self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="done", map=fm.copy(),
+                           written=False)
                 continue
             r = self._write(i, op, f, fm, field_um, params, settings)
             written += r == "done"
             skipped += r == "skipped"
-            self._emit("field", index=i, k=k_i, n=n, name=f.name, state=r, map=fm.copy())
+            self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state=r, map=fm.copy(), written=True)
         if op.alignment_only:
             return f"aligned (chip {chip.name})"
         return f"{written} of {n} field(s) exposed" + (f", {skipped} skipped" if skipped else "")
 
     def _write(self, i: int, op: Exposure, f, fm: FieldMap, field_um: float, params, settings) -> str:
-        pat = self.library.get(f.spec(op))
+        pat = field_pattern(f, op, self.library, fm, field_um)
         fc = check_field(pat, fm, field_um)
         if not fc.ok:
             msg = f"step {i + 1}, field {f.name}: {fc.message()}"

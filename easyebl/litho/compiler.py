@@ -25,7 +25,8 @@ import numpy as np
 from ..core.calibration import FieldCalibration
 from ..core.waveform import OutputChunk
 
-__all__ = ["ExposureRun", "VectorScanSettings", "CompiledJob", "VectorScanCompiler", "CompileStats"]
+__all__ = ["ExposureRun", "VectorScanSettings", "CompiledJob", "VectorScanCompiler", "CompileStats", "scan_settings",
+           "device_rate"]
 
 
 @dataclass
@@ -78,6 +79,26 @@ class VectorScanSettings:
     def settle_samples(self, dist_um: float) -> int:
         t = min(self.settle_max_s, self.settle_base_s + self.settle_per_um_s * dist_um)
         return max(1, self.n(t))
+
+
+def device_rate(limit_hz: float, clock_hz: float = 100e6) -> float:
+    """The fastest sample rate at or below *limit_hz* the DAQ's clock can make (*clock_hz* / N)."""
+    div = max(1, int(math.ceil(clock_hz / float(limit_hz) - 1e-9)))
+    return clock_hz / div
+
+
+def scan_settings(overrides: dict | None, rate: float | None = None,
+                  max_rate: float | None = None) -> VectorScanSettings:
+    """The vector-scan settings of a run: *overrides* (the schedule's ``vector_settings``) over the
+    output *rate* of the DAQ (None: the default).  A rate above *max_rate* (the DAQ's limit) is refused."""
+    kw = dict(overrides or {})
+    if "rate" not in kw and rate:
+        kw["rate"] = float(rate)
+    s = VectorScanSettings(**kw)
+    if max_rate and s.rate > max_rate * (1 + 1e-9):
+        raise ValueError(f"the scan rate {s.rate / 1e6:g} MS/s (the schedule's vector_settings) is above the "
+                         f"DAQ's output limit {max_rate / 1e6:g} MS/s")
+    return s
 
 
 @dataclass

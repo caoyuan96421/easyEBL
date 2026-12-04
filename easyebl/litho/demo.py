@@ -89,8 +89,9 @@ def make_demo_files(folder: str) -> dict:
     gds = os.path.abspath(make_multifield_gds(os.path.join(folder, "multifield_demo.gds")))
     chip = Chip("Demo chip", DEMO_ORIGIN)
 
-    def fixed(skip=False, **column):
-        return [ColumnSetting(field_size=DEMO_FIELD_SIZE, **column), BeamCalibrationStep(), BeamCurrentStep(skip=skip)]
+    def fixed(skip=False, current_pa=0.0):
+        return [ColumnSetting(field_size=DEMO_FIELD_SIZE), BeamCalibrationStep(),
+                BeamCurrentStep(skip=skip, current_pa=current_pa)]
 
     s = Schedule(fixed() + [
                   Exposure(chip=chip.name, path=gds, layers=[1], dose_uC_cm2=300.0, step_nm=20.0,

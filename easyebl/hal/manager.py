@@ -153,6 +153,8 @@ class DAQManager:
         self._lease_restore_external: bool | None = None
         self._preemptible: "weakref.WeakKeyDictionary[DAQHandle, tuple]" = weakref.WeakKeyDictionary()
         self._blanker_released = False
+        self._ai_taps: dict = {}  # id -> (logical AI channel, fn(samples, rate))
+        self._tap_ids = itertools.count(1)
         self._release_handle: DAQHandle | None = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -659,6 +661,45 @@ class DAQManager:
             self._op_lock.release()
         self._emit("static", {"owner": handle.owner, "x_v": x_v, "y_v": y_v, "blank": blank})
 
+    # ------------------------------------------------------------ AI taps
+    def add_ai_tap(self, channel: str, fn) -> int:
+        """Watch logical AI *channel* of every stream that acquires it (and hands its data to a
+        consumer): ``fn(samples, rate)`` gets each block's row (1-D volts, valid during the call)
+        in the streaming thread, right after the stream's own consumer.  It must be quick and
+        never block.  Returns an id for :meth:`remove_ai_tap`."""
+        if channel not in self.config.ai_channels:
+            raise ValueError(f"unknown AI channel '{channel}'; configured: {list(self.config.ai_channels)}")
+        k = next(self._tap_ids)
+        with self._state:
+            taps = dict(self._ai_taps)
+            taps[k] = (channel, fn)
+            self._ai_taps = taps  # replaced, never mutated: the stream thread reads it without a lock
+        return k
+
+    def remove_ai_tap(self, tap_id: int) -> None:
+        with self._state:
+            taps = dict(self._ai_taps)
+            taps.pop(tap_id, None)
+            self._ai_taps = taps
+
+    def _tapped(self, on_ai, ai_channels, rate: float):
+        """*on_ai* followed by the AI taps of its channels."""
+        rows = {c: i for i, c in enumerate(ai_channels)}
+
+        def consume(block):
+            on_ai(block)
+            taps = self._ai_taps
+            if taps:
+                for ch, fn in taps.values():
+                    i = rows.get(ch)
+                    if i is not None:
+                        try:
+                            fn(block[i], rate)
+                        except Exception:  # noqa: BLE001 - a watcher must never disturb a stream
+                            pass
+
+        return consume
+
     # ------------------------------------------------------------ blanker release
     @property
     def blanker_released(self) -> bool:
@@ -732,6 +773,49 @@ class DAQManager:
             return self._call(fn, *args)
         finally:
             self._op_lock.release()
+
+    def _run_ai(self, handle: "DAQHandle", physical: str, rate: float, block: int, on_block,
+                ai_range_v: float | None, timeout: float) -> int:
+        """AI-only stream (oscilloscope): the beam blanked and parked, the device held."""
+        top = self.config.max_ai_rate(1)
+        if not 0 < rate <= top * (1 + 1e-9):
+            raise ValueError(f"AI rate {rate:g} S/s outside 0 … {top:g} S/s")
+        if not 2 <= int(block) <= 10_000_000:
+            raise ValueError("block must be 2 … 10 000 000 samples")
+        self._check_lease(handle)
+        self._require_connected()
+        ok = self._op_lock.acquire(timeout=timeout) if timeout > 0 else self._op_lock.acquire(False)
+        if not ok:
+            raise DeviceBusyError(f"device busy (stream owned by '{self.active_owner}')")
+        abort = threading.Event()
+        lost = None
+        n = 0
+        try:
+            self._check_lease(handle)
+            self._engage_blanker()
+            self._blank_here()
+            with self._state:
+                self._active = handle
+                self._active_abort = abort
+            self._emit("stream_started", {"owner": handle.owner, "rate": rate, "ai_only": True})
+            try:
+                n = self.backend.run_ai_stream(physical, float(rate), int(block), on_block, abort, ai_range_v)
+            except Exception as e:  # noqa: BLE001
+                lost = self._as_lost(e)
+                if lost is None:
+                    raise
+                raise lost from e
+            return n
+        finally:
+            with self._state:
+                if self._active is handle:
+                    self._active = None
+                    self._active_abort = None
+            self._op_lock.release()
+            if lost is not None:
+                self._mark_lost(lost)
+            self._emit("stream_finished", {"owner": handle.owner, "aborted": True, "samples": n,
+                                           "device_lost": lost is not None})
 
     def _blank_here(self) -> None:
         """Blank at the current position (park if the position is unknown).  Op lock held."""
@@ -927,7 +1011,7 @@ class DAQManager:
                     rate,
                     self._checked(chunks),
                     tuple(ai_channels),
-                    on_ai,
+                    self._tapped(on_ai, tuple(ai_channels), rate) if on_ai is not None else None,
                     abort,
                     progress,
                     latency_s=latency_s,
@@ -1084,6 +1168,16 @@ class DAQHandle:
         r = min(float(rate), top)
         return np.asarray(self._mgr._diag_read(self, self._mgr.backend.read_ai_physical, phys, n, r, ai_range_v),
                           dtype=float)
+
+    def run_ai_stream(self, physical: str, rate: float, block: int, on_block, ai_range_v: float | None = None,
+                      timeout: float = 0.0) -> int:
+        """Stream one physical AI channel (``"ai3"`` …) on its own, no outputs (the oscilloscope).
+
+        *on_block* gets each block of *block* samples (volts, valid during the call) in this
+        thread until :meth:`abort`.  The beam is blanked and parked meanwhile, and the device
+        is held like any stream.  Returns the number of samples delivered."""
+        self._check()
+        return self._mgr._run_ai(self, str(physical), float(rate), int(block), on_block, ai_range_v, timeout)
 
     def read_ao_readback(self, physical) -> dict | None:
         """Diagnostics: measured AO voltages ``{"ao0": V, …}`` (None: the backend cannot measure)."""

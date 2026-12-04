@@ -1,7 +1,7 @@
 """Toolbar icons, drawn in code (no image files): ``icon(name)`` → QIcon.
 
 Simple line drawings on a 32 × 32 grid in a light colour that reads on the dark theme; every
-toolbar of the main window (SEM, Lithography, the small SEM view, the EDS image tools) uses them,
+toolbar of the main window (SEM, Lithography, the EDS image tools) uses them,
 with the text under the icon (:func:`tool_bar`).
 """
 from __future__ import annotations
@@ -157,6 +157,14 @@ def _crosshair(p):
     p.drawLine(QtCore.QPointF(16, 3), QtCore.QPointF(16, 29))
     p.drawLine(QtCore.QPointF(3, 16), QtCore.QPointF(29, 16))
     p.drawEllipse(QtCore.QPointF(16, 16), 6, 6)
+
+
+def _corrected(p):
+    _pen(p, FG, 1.4)
+    _frame(p)
+    _pen(p, GREEN, 2.0)
+    pts = [QtCore.QPointF(16, 6), QtCore.QPointF(26, 16), QtCore.QPointF(16, 26), QtCore.QPointF(6, 16)]
+    p.drawPolygon(QtGui.QPolygonF(pts))
 
 
 def _scan_line(p):
@@ -329,7 +337,7 @@ def _dots(p):
 _DRAW = {
     "run": _run, "stop": _stop, "single": _single, "capture": _capture, "record": _record,
     "record_stop": _record_stop, "full_fov": _full_fov,
-    "focus": _focus, "stig": _stig, "gun": _gun, "acb": _acb, "crosshair": _crosshair,
+    "focus": _focus, "stig": _stig, "gun": _gun, "acb": _acb, "crosshair": _crosshair, "corrected": _corrected,
     "scan_line": _scan_line, "inset": _inset, "advanced": _advanced, "full_screen": _full_screen, "column": _column,
     "pan": _pan, "point": _point, "rect": _rect, "ellipse": _ellipse, "line": _line, "map": _map,
     "zoom_in": _zoom_in, "zoom_out": _zoom_out, "zoom_pattern": _zoom_pattern,

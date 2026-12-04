@@ -167,6 +167,11 @@ class SemClient:
         self._photo_seconds: int | None = None
         self.history: list[tuple[float, str, str]] = []  # (time, request, raw reply)
         self.on_uncertain: Callable[[str], None] | None = None
+        #: a read that times out or comes back garbled is sent again (after *retry_quiet_s* for a late
+        #: reply to arrive and be set aside), up to this many tries in all, before the link is uncertain
+        self.read_attempts = 3
+        self.retry_quiet_s = 0.3
+        self.retries = 0  # reads that needed another try (and got their reply)
         channel.add_handler(self._on_line)
 
     # ------------------------------------------------------------------ line handling
@@ -235,35 +240,64 @@ class SemClient:
             is_read = request.startswith("R ")
         if timeout is None:
             timeout = self.timeouts.for_request(request, self._photo_seconds)
+        # only a read is tried again: it changes nothing, and its echo tells its reply from any other
+        attempts = max(1, int(self.read_attempts)) if is_read else 1
         with self.channel.bus_lock:
             if self._uncertain:
                 raise ConnectionUncertain(f"Refusing {request!r}: {self._uncertain}. Call resync(confirm=True).")
-            with self._state:
-                self._pending = request
-                self._reply = None
-                self._event.clear()
-            self.channel.send_line(request)
-            got = self._event.wait(timeout)
-            with self._state:
-                line = self._reply
-                if got:
-                    self._pending = None
-            if not got or line is None:
-                partial = self.channel.partial
-                self._mark_uncertain(
-                    f"no complete reply to {request!r} within {timeout:g} s"
-                    + (f" (partial bytes retained: {partial!r})" if partial else "")
-                )
-                raise ConnectionUncertain(self._uncertain or "timeout")
-            self.history.append((time.time(), request, line))
-            try:
-                reply = parse_reply(request, line, is_read=is_read)
-            except ProtocolError as exc:
-                self._mark_uncertain(f"{exc} (raw {line!r})")
-                raise ConnectionUncertain(self._uncertain or str(exc)) from exc
+            for k in range(attempts):
+                reply, problem, exc = self._try_once(request, timeout, is_read)
+                if problem is None:
+                    if k:
+                        self.retries += 1
+                        self.channel.note(f"SEM read {request!r} answered on try {k + 1}")
+                    break
+                if k + 1 < attempts:
+                    self._recover(f"{problem}: trying again ({k + 2}/{attempts})")
+                    continue
+                if attempts > 1:
+                    problem += f" ({attempts} tries)"
+                self._mark_uncertain(problem)
+                raise ConnectionUncertain(self._uncertain or problem) from exc
         if not reply.ok:
             raise CommandFailed(reply)
         return reply
+
+    def _try_once(self, request: str, timeout: float, is_read: bool):
+        """One send and wait: ``(reply, None, None)``, or ``(None, problem, exception)`` on a timeout or
+        a reply that does not parse."""
+        with self._state:
+            self._pending = request
+            self._reply = None
+            self._event.clear()
+        self.channel.send_line(request)
+        got = self._event.wait(timeout)
+        with self._state:
+            line = self._reply
+            if got:
+                self._pending = None
+        if not got or line is None:
+            partial = self.channel.partial
+            return None, (f"no complete reply to {request!r} within {timeout:g} s"
+                          + (f" (partial bytes retained: {partial!r})" if partial else "")), None
+        self.history.append((time.time(), request, line))
+        try:
+            return parse_reply(request, line, is_read=is_read), None, None
+        except ProtocolError as exc:
+            return None, f"{exc} (raw {line!r})", exc
+
+    def _recover(self, reason: str) -> None:
+        """Before a read is tried again: wait for a late reply (set aside as late), then drop the
+        pending request and any broken line."""
+        self.channel.note("SEM read failed – " + reason)
+        with self._state:
+            self._pending = None
+            self._reply = None
+            self._event.clear()
+        time.sleep(self.retry_quiet_s)
+        with self._state:
+            self._pending = None
+        self.channel.discard_partial("partial line discarded before a retry")
 
     def command(self, request: str, **kw) -> SemReply:
         """Send a setting/execution command; raise unless the result is ``G0``."""

@@ -3,14 +3,13 @@ positions, the beam calibrations and the field calibration of each field size.
 
 * **Field sizes** – each a magnification and a nominal WD (editable; three to start with).  The
   Microscope window selects one (:attr:`LithoSettings.field_size`); a schedule runs only at the
-  field size selected there.
-* **Stage positions** – X, Y and ΔZ (µm, relative to the calibration sample's Z; positive moves
-  the stage away from the gun).  Two are always there (replaced, never deleted): the
-  **Calibration sample** – ΔZ 0, its Z (``Z_cal``) and the WD in focus there (``WD1``, *Record
-  WD*), both kept per field size (its :attr:`StagePosition.z_um` / :attr:`StagePosition.wd_mm`
-  are the selected field size's; every ΔZ is against that Z_cal) – and the **Faraday cup**.
-  Replacing the calibration sample at another Z changes every other ΔZ so their Z stays; *Record
-  WD* changes only the calibration sample.
+  field size selected there.  The field size gives the calibration sample's stage Z: ``Z_cal`` =
+  1000 × its nominal WD (µm).
+* **Stage positions** – X, Y and ΔZ (µm, relative to Z_cal; positive moves the stage away from
+  the gun).  Two are always there (replaced, never deleted): the **Calibration sample** – X, Y,
+  ΔZ 0 – and the **Faraday cup**.  The WD in focus on the calibration sample (``WD1``) starts as
+  the nominal WD and is set by the first focus by hand of a beam calibration; it is kept for the
+  session only (not saved).
 * **Field calibrations** – one per field size, kept across sessions (only its stage ↔ beam
   rotation is used).
 
@@ -83,10 +82,8 @@ def DEFAULT_FIELD_SIZES() -> list:  # noqa: N802 - a fresh list each time
 class StagePosition:
     """A fixed object on the stage: X, Y (SCS µm) and *dz* – its Z relative to the calibration
     sample's (µm, positive away from the gun; None: not recorded).  *role* calibration | faraday |
-    "" (a user's position).  The calibration sample also has its stage Z *z_um* (``Z_cal``) and the
-    WD in focus there *wd_mm* (``WD1``), both of the field size selected now; *wd1* / *zcal*:
-    {field size: WD1 / Z_cal}, kept for each – the settings keep *wd_mm* and *z_um* in step with
-    the selection."""
+    "" (a user's position).  The calibration sample also has *z_um* (``Z_cal``) and *wd_mm*
+    (``WD1``) of the selected field size – set by the settings, not saved."""
 
     name: str
     x: float
@@ -94,16 +91,12 @@ class StagePosition:
     dz: float | None = None
     note: str = ""
     role: str = ""
-    z_um: float | None = None
-    wd_mm: float | None = None
-    wd1: dict = field(default_factory=dict)
-    zcal: dict = field(default_factory=dict)
+    z_um: float | None = field(default=None, compare=False)
+    wd_mm: float | None = field(default=None, compare=False)
 
     def __post_init__(self):
         if self.role == CALIBRATION:
             self.dz = 0.0
-        self.wd1 = {str(k): float(v) for k, v in (self.wd1 or {}).items()}
-        self.zcal = {str(k): float(v) for k, v in (self.zcal or {}).items()}
 
     @property
     def fixed(self) -> bool:
@@ -111,13 +104,7 @@ class StagePosition:
         return bool(self.role)
 
     def to_dict(self) -> dict:
-        d = {"name": self.name, "x": self.x, "y": self.y, "dz": self.dz, "note": self.note, "role": self.role,
-             "z_um": self.z_um, "wd_mm": self.wd_mm}
-        if self.wd1:
-            d["wd1"] = dict(self.wd1)
-        if self.zcal:
-            d["zcal"] = dict(self.zcal)
-        return d
+        return {"name": self.name, "x": self.x, "y": self.y, "dz": self.dz, "note": self.note, "role": self.role}
 
     @classmethod
     def from_dict(cls, d: dict) -> "StagePosition":
@@ -126,8 +113,7 @@ class StagePosition:
             return None if v is None else float(v)
         # an older file's "h" (= WD − Z) or "z" cannot be converted: ΔZ not recorded
         return cls(str(d["name"]), float(d["x"]), float(d["y"]), f("dz"), str(d.get("note", "")),
-                   str(d.get("role", "")), f("z_um"), f("wd_mm"), dict(d.get("wd1") or {}),
-                   dict(d.get("zcal") or {}))
+                   str(d.get("role", "")))
 
 
 _SHARED: dict = {}
@@ -145,6 +131,8 @@ class LithoSettings:
     fieldcal_config: FieldCalConfig = field(default_factory=FieldCalConfig)
     last_dir: str = ""
     path: str = field(default="", repr=False, compare=False)
+    #: {field size: WD1} focused by hand this session (not saved; else the nominal WD)
+    wd1_session: dict = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self):
         self._ensure_fixed()
@@ -156,21 +144,29 @@ class LithoSettings:
             self._sync_wd1()
 
     def _sync_wd1(self) -> None:
-        """The calibration sample's WD1 and Z_cal := those recorded for the selected field size (None: none)."""
+        """The calibration sample's Z_cal and WD1 := the selected field size's (None: none selected)."""
         try:
             cal = self.calibration
         except StopIteration:
             return
-        cal.wd_mm = cal.wd1.get(self.field_size)
-        cal.z_um = cal.zcal.get(self.field_size)
+        cal.z_um = self.z_cal()
+        cal.wd_mm = self.wd1()
 
     def z_cal(self, name: str | None = None) -> float | None:
-        """Z_cal recorded for field size *name* (None: the selected one)."""
-        return self.calibration.zcal.get(self.field_size if name is None else name)
+        """Z_cal of field size *name* (None: the selected one): 1000 × its nominal WD (µm)."""
+        fs = self.find_field_size(self.field_size if name is None else name)
+        return None if fs is None else 1000.0 * fs.wd_mm
 
     def wd1(self, name: str | None = None) -> float | None:
-        """WD1 recorded for field size *name* (None: the selected one)."""
-        return self.calibration.wd1.get(self.field_size if name is None else name)
+        """WD1 of field size *name* (None: the selected one): focused by hand this session, else its
+        nominal WD (None: no such field size)."""
+        name = self.field_size if name is None else name
+        fs = self.find_field_size(name)
+        return None if fs is None else float(self.wd1_session.get(name, fs.wd_mm))
+
+    def wd1_focused(self, name: str | None = None) -> bool:
+        """WD1 of field size *name* was focused by hand this session (else: the nominal WD)."""
+        return (self.field_size if name is None else name) in self.wd1_session
 
     @classmethod
     def shared(cls, path: str | None = None) -> "LithoSettings":
@@ -197,6 +193,7 @@ class LithoSettings:
         self.field_sizes = list(sizes)
         if self.field_size not in names:
             self.field_size = ""
+        self._sync_wd1()
 
     def fieldcal(self, name: str | None = None) -> FieldCalResult | None:
         """The field calibration of field size *name* (None: the selected one)."""
@@ -277,41 +274,24 @@ class LithoSettings:
         del self.stage_positions[i]
 
     def replace_position(self, name: str, x: float, y: float, z_um: float | None) -> StagePosition:
-        """Position *name* to the stage at (x, y, z_um).  The calibration sample: its Z becomes
-        ``Z_cal`` of the selected field size and every other ΔZ changes so their stage Z stays (WD1
-        is kept – record it again at the new place); another position: ΔZ from the selected field
-        size's Z_cal."""
+        """Position *name* to the stage at (x, y, z_um).  The calibration sample: X, Y only (its Z is
+        Z_cal, from the field size); another position: ΔZ from Z_cal."""
         i = self.find(name)
         if i < 0:
             raise ValueError(f"no stage position named {name!r}")
         p = self.stage_positions[i]
         p.x, p.y = float(x), float(y)
-        if p.role == CALIBRATION:
-            if z_um is not None:
-                old = p.z_um
-                if old is not None:
-                    shift = float(z_um) - old
-                    for q in self.stage_positions:
-                        if q is not p and q.dz is not None:
-                            q.dz -= shift
-                p.z_um = p.zcal[self.field_size] = float(z_um)
-        else:
+        if p.role != CALIBRATION:
             p.dz = self.dz_here(z_um)
         return p
 
-    def record_wd(self, wd_mm: float, z_um: float | None, field_size: str | None = None) -> StagePosition:
-        """WD1 of the field size *field_size* (None: the selected one): the WD in focus on the
-        calibration sample, with the stage at *z_um* (its ``Z_cal``; no other ΔZ changes)."""
-        p = self.calibration
+    def record_wd(self, wd_mm: float, field_size: str | None = None) -> StagePosition:
+        """WD1 of field size *field_size* (None: the selected one): the WD focused by hand on the
+        calibration sample – for this session (not saved)."""
         name = self.field_size if field_size is None else field_size
-        p.wd1[name] = round(float(wd_mm), 4)
-        if name == self.field_size:
-            p.wd_mm = p.wd1[name]
-        if z_um is not None:
-            p.zcal[name] = float(z_um)
-            if name == self.field_size:
-                p.z_um = p.zcal[name]
-        return p
+        self.wd1_session[name] = round(float(wd_mm), 4)
+        self._sync_wd1()
+        return self.calibration
 
     # ---------------------------------------------------------------- beam calibrations
     def set_beamcal(self, bc: BeamCalibration) -> None:
@@ -359,11 +339,6 @@ class LithoSettings:
                 except (ValueError, KeyError, TypeError, AttributeError):
                     pass
         s._ensure_fixed()
-        cal = s.calibration
-        if not cal.wd1 and cal.wd_mm is not None:  # an older file: one WD1, the selected field size's
-            cal.wd1[s.field_size] = cal.wd_mm
-        if not cal.zcal and cal.z_um is not None:  # … and one Z_cal
-            cal.zcal[s.field_size] = cal.z_um
         if s.field_size and s.find_field_size(s.field_size) is None:
             s.field_size = ""
         s._sync_wd1()

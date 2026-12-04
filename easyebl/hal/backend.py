@@ -197,6 +197,15 @@ class DAQBackend(ABC):
         in the configured input mode.  Returns volts, shape ``(len(physical), samples)``."""
         raise NotImplementedError(f"{type(self).__name__} cannot read raw AI channels")
 
+    def run_ai_stream(self, physical: str, rate: float, block: int, on_block: Callable[[np.ndarray], None],
+                      abort: threading.Event, ai_range_v: float | None = None) -> int:
+        """Continuous AI-only acquisition of one physical channel (the oscilloscope).
+
+        Calls *on_block* with each block of *block* samples (volts, 1-D, valid during the
+        call) until *abort* is set; the outputs keep their static values.  Returns the
+        number of samples delivered."""
+        raise NotImplementedError(f"{type(self).__name__} cannot stream AI on its own")
+
     def read_ao_readback(self, physical: Sequence[str]) -> dict | None:
         """Measured voltage of each AO channel (``"ao0"`` …) now, ``{channel: volts}``, or None
         when the backend cannot measure its outputs."""

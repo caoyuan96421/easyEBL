@@ -392,6 +392,38 @@ class SimulatedBackend(DAQBackend):
             out[i] = sig[logical[p]] if p in logical else self._rng.normal(0.0, 0.002, n)
         return np.clip(out, -lim, lim)
 
+    #: mains pickup on the unconnected simulated inputs: (Hz, volts amplitude)
+    HUM = ((50.0, 0.005), (150.0, 0.002), (250.0, 0.001))
+
+    def run_ai_stream(self, physical: str, rate: float, block: int, on_block, abort,
+                      ai_range_v: float | None = None) -> int:
+        """Configured channels: their static signal; others: noise and 50 Hz hum with harmonics."""
+        self._require_present("run_ai_stream")
+        logical = {v: k for k, v in self.config.ai_channels.items()}.get(physical)
+        lim = self.config.ai_range_v if ai_range_v is None else ai_range_v
+        n, k, t0 = int(block), 0, time.perf_counter()
+        while not abort.is_set():
+            self._require_present("run_ai_stream")
+            t = (k + np.arange(n)) / float(rate)
+            if logical is not None:
+                with self._lock:
+                    x, y, blank = self.static_xyb
+                    pos = self.volts_to_true_um(np.array([[x, y]]))[0]
+                p = self.params
+                sig = 0.0 if blank else float(self._sample_at(np.array([pos[0]]), np.array([pos[1]]))[0]) * p.video_gain_v
+                v = sig + p.video_offset_v + self._rng.normal(0.0, p.noise_sigma, n)
+            else:
+                v = self._rng.normal(0.0, 0.002, n)
+            for f, a in self.HUM:
+                v = v + a * np.sin(2 * np.pi * f * t)
+            on_block(np.clip(v, -lim, lim))
+            k += n
+            if self.params.realtime:  # pace like the hardware
+                ahead = k / float(rate) - (time.perf_counter() - t0)
+                if ahead > 0:
+                    abort.wait(ahead)
+        return k
+
     def read_ao_readback(self, physical) -> dict:
         """What the outputs were set to, plus a millivolt of read noise."""
         self._require_present("read_ao_readback")

@@ -31,14 +31,14 @@ N_FIXED = len(FIXED_STEPS)  # Column setting, Beam calibration, Measure beam cur
 
 
 def _schedule(*ops, fs="100 µm", current_pa=100.0, measure=False, **kw) -> Schedule:
-    """A schedule at field size *fs* (its first Column setting) with the beam current *current_pa*
-    in the Column setting and the Measure beam current step skipped (*measure*: not skipped)."""
+    """A schedule at field size *fs* (its first Column setting) with the Measure beam current step
+    skipped at the beam current *current_pa* (*measure*: not skipped)."""
     ops = list(ops)
     if not ops or not isinstance(ops[0], ColumnSetting):
-        ops.insert(0, ColumnSetting(current_pa=current_pa))
+        ops.insert(0, ColumnSetting())
     ops[0].field_size = fs
     s = Schedule(ops, **kw)
-    s[2].skip = not measure
+    s[2].skip, s[2].current_pa = not measure, current_pa
     return s
 
 
@@ -608,7 +608,7 @@ def test_the_field_calibration_outside_a_schedule():
     assert r.run_field_calibration(cfg) == "aborted" and r.calibration is None
     # refused (noise): not overridden / Use anyway
     hw = SimulatedHardware()
-    hw.capture_image = lambda w, px, frames=1: (np.random.default_rng(len(hw.calls)).normal(size=(px, px)),
+    hw.capture_image = lambda w, px, frames=1, **kw: (np.random.default_rng(len(hw.calls)).normal(size=(px, px)),
                                                 (w / px, w / px))
     for answer, state in ((False, "failed"), (True, "done")):
         seen = []
@@ -666,7 +666,7 @@ def test_beam_calibration_on_the_calibration_sample():
         hw.calls.clear()
         log = []
         r = ScheduleRunner(s, hw, positions=pos, field_sizes=SIZES, on_event=lambda k, d: log.append(str(d)))
-        assert r.run(stop=2) == "failed" and not hw.calls and any("WD1" in m or "calibration sample" in m
+        assert r.run(stop=2) == "failed" and not hw.calls and any("field size" in m or "calibration sample" in m
                                                                    for m in log), log
 
 
@@ -704,6 +704,7 @@ def test_the_beam_is_calibrated_at_the_chips_wd():
     back = [k for k, c in enumerate(hw.calls) if c[0] == "move" and len(c) == 4][-2]  # the last is the park
     assert hw.calls[back][3] == 15000.0 and hw.calls[back + 1] == ("wd", 15.3)  # back at Z_cal, the focus at T
     assert r.wd1 == 15.02  # WD1 is the first focus
+    assert hw.captures == [(100.0, 1000, "Slow 1")]  # the grid image: full field, at the step's scan speed
     # one WD2 within the tolerance of WD1: calibrated at Z_cal, no second focus
     s = _height_schedule([15.0011])
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
@@ -773,7 +774,9 @@ def test_the_focus_confirmed_by_hand_is_wd1_and_the_z_must_stay():
     r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES)
     assert r.run() == "aborted" and r.states[1] == "aborted" and hw.images == 0 and hw.mag == 1000
     s[1].config.focus_iterations = 3
+    s[1].config.speed = "Slow 3"
     t = Schedule.from_dict(s.to_dict())
+    assert t[1].config.speed == "Slow 3"
     assert t[1].config.focus_iterations == 3 and t[1].config.focus_magnification == 10000
     assert not hasattr(t[1].config, "manual_focus")
 
@@ -785,38 +788,29 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
                                                              ("Faraday cup", "faraday")]
     with pytest.raises(ValueError, match="always kept"):
         s.delete_position("Faraday cup")
+    # no field size selected: no Z_cal, no WD1
     s.replace_position("Calibration sample", 100.0, 200.0, 11000.0)
-    assert s.calibration.z_um == 11000.0 and s.calibration.dz == 0.0 and s.calibration.wd_mm is None
+    assert s.calibration.z_um is None and s.calibration.dz == 0.0 and s.calibration.wd_mm is None
+    assert (s.calibration.x, s.calibration.y) == (100.0, 200.0)
+    # a field size: Z_cal = 1000 × its nominal WD, WD1 = the nominal WD until focused by hand
+    s.field_size = "250 µm"
+    assert s.selected_field_size.magnification == 500
+    assert (s.calibration.z_um, s.calibration.wd_mm) == (11000.0, 11.0) and not s.wd1_focused()
+    s.replace_position("Calibration sample", 110.0, 210.0, 12345.0)  # X, Y only: its Z is Z_cal
+    assert s.calibration.z_um == 11000.0 and (s.calibration.x, s.calibration.y) == (110.0, 210.0)
     s.replace_position("Faraday cup", 500.0, 600.0, 11040.0)
     s.add_position("grid", 1.0, 2.0, s.dz_here(10990.0))
     assert s.faraday.dz == 40.0 and s.positions()["grid"].dz == -10.0 and s.z_of(s.faraday) == 11040.0
     with pytest.raises(ValueError):
         s.add_position("grid", 0, 0)
-    # Record WD: WD1 and Z_cal; no other ΔZ changes (their Z follows Z_cal)
-    s.record_wd(11.0234, 11020.0)
-    assert s.calibration.wd_mm == 11.0234 and s.calibration.z_um == 11020.0
-    assert s.faraday.dz == 40.0 and s.z_of(s.faraday) == 11060.0
-    # Replace the calibration sample at another Z: every other ΔZ changes so their Z stays; WD1 is kept
-    s.replace_position("Calibration sample", 110.0, 210.0, 11120.0)
-    assert s.faraday.dz == pytest.approx(-60.0) and s.z_of(s.faraday) == pytest.approx(11060.0)
-    assert s.positions()["grid"].dz == pytest.approx(-110.0) and s.calibration.dz == 0.0
-    assert s.calibration.wd_mm == 11.0234
     s.delete_position("grid")
-    # field sizes and the field calibration of each
-    assert s.field_size == "" and s.selected_field_size is None
+    # WD1 focused by hand (a beam calibration): for this session, per field size; Z_cal stays
+    s.record_wd(11.0234)
+    assert s.calibration.wd_mm == 11.0234 and s.wd1_focused() and s.calibration.z_um == 11000.0
+    s.field_size = "500 µm"
+    assert (s.calibration.z_um, s.calibration.wd_mm) == (24000.0, 24.0) and s.z_of(s.faraday) == 24040.0
     s.field_size = "250 µm"
-    assert s.selected_field_size.magnification == 500
-    # WD1 is kept per field size: the calibration sample's WD1 is the selected one's
-    assert s.calibration.wd_mm is None and s.wd1("") == 11.0234
-    s.record_wd(11.1, 11130.0)  # Z_cal too is per field size: ΔZ against the selected one's
-    assert s.calibration.z_um == 11130.0 and s.z_of(s.faraday) == pytest.approx(11070.0)
-    assert s.dz_here(11140.0) == 10.0
-    s.field_size = "100 µm"
-    assert s.calibration.wd_mm is None and s.calibration.z_um is None and s.wd1("250 µm") == 11.1
-    assert s.z_of(s.faraday) is None
-    s.field_size = "250 µm"
-    assert s.calibration.wd_mm == 11.1 and s.calibration.wd1 == {"": 11.0234, "250 µm": 11.1}
-    assert s.calibration.zcal == {"": 11120.0, "250 µm": 11130.0} and s.z_cal("") == 11120.0
+    assert s.calibration.wd_mm == 11.0234
     with pytest.raises(ValueError, match="same name"):
         s.set_field_sizes([FieldSize("a", 100, 10), FieldSize("a", 200, 10)])
     res = FieldCalResult(S3000_AXES.matrix, Condition(500, None, 11.0, "250 µm"), 200.0, (0.0, 0.0), 0.01, 9)
@@ -832,21 +826,13 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
     assert t.forget_beamcal(Condition(1200.0, None, None, "100 µm")) and len(t.beamcals) == 1
     s.set_field_sizes([FieldSize("x", 100, 10.0)])  # the selected one is gone
     assert s.field_size == ""
-    # a file with one Z_cal / WD1 (before they were per field size): kept for the selected field size
-    with open(s.path, "w", encoding="utf-8") as fh:
-        json.dump({"field_size": "500 µm", "stage_positions": [
-            {"name": "Calibration sample", "x": 1.0, "y": 2.0, "dz": 0.0, "role": "calibration", "z_um": 24500.0,
-             "wd_mm": 26.1, "wd1": {"500 µm": 26.1, "100 µm": 7.7}}]}, fh)
+    # neither Z_cal nor WD1 is saved: after a restart WD1 is the nominal WD again
     t = LithoSettings.load(s.path)
-    assert (t.calibration.z_um, t.calibration.wd_mm) == (24500.0, 26.1) and t.calibration.zcal == {"500 µm": 24500.0}
-    t.save()
-    t = LithoSettings.load(s.path)  # and again after a restart
-    assert (t.calibration.z_um, t.calibration.wd_mm) == (24500.0, 26.1)
-    t.field_size = "100 µm"
-    assert (t.calibration.z_um, t.calibration.wd_mm) == (None, 7.7)
+    assert "wd1" not in json.dumps(t.to_dict()) and "z_um" not in json.dumps(t.to_dict())
     from easyebl.litho.schedule import calibration_problem
 
-    assert "no Z_cal for the selected field size" in calibration_problem(t.calibration)
+    t.field_size = ""
+    assert "no field size selected" in calibration_problem(t.calibration)
     # an older file: H (= WD − Z) is not ΔZ; a "Calibration sample" by name becomes the fixed one
     with open(s.path, "w", encoding="utf-8") as fh:
         json.dump({"stage_positions": [{"name": "old", "x": 1.0, "y": 2.0, "h": 8.0},
@@ -897,7 +883,7 @@ def test_heights_and_the_plane_fit():
     assert const.ready and const.wd_at((1e4, -1e4)) == 11.25 and const.tilt_mrad() is None
     assert const.problem(11000.5, check_z=True) is None  # within 1 µm
     assert "not at the calibration sample's Z" in const.problem(11010.0, check_z=True)
-    assert "not recorded" in const.problem(None, check_z=True)
+    assert "no field size selected" in const.problem(None, check_z=True)
     assert "WD2 11.250 mm at Z 11000" in const.describe()
     m = ChipHeight("map", points=[(0, 0, 11.0), (1000, 0, 11.01), (0, 1000, 10.99)], z_um=11000.0)
     assert m.ready and m.wd_at((1200.0, 0.0)) == pytest.approx(11.012)
@@ -922,7 +908,8 @@ def test_the_fixed_first_steps(tmp_path):
     assert Schedule.is_fixed(2) and not Schedule.is_fixed(3)
     off = Schedule([ColumnSetting(enabled=False), BeamCalibrationStep(enabled=False), BeamCurrentStep(enabled=False)])
     assert all(o.enabled for o in off)  # the fixed steps always run (Measure beam current: skippable)
-    assert s[0].current_pa == 0.0 and not s[2].skip  # no current by default: it is measured
+    assert s[2].current_pa == 0.0 and not s[2].skip  # no current by default: it is measured
+    assert s[2].view_um is None and Schedule.from_dict(s.to_dict())[2].view_um is None  # the full field
     s.field_size = "250 µm"
     s[2].skip, s[2].view_um = True, 30.0
     t = Schedule.from_dict(s.to_dict())
@@ -999,7 +986,8 @@ def test_the_field_size_and_run_from_k(frac_gds):
     assert r.run(1) == "done" and hw.calls[1:3] == [("mag", 1000), ("wd", 15.0)]
     assert r.states == ["done", "done", "skipped", "done"]
     # later Column settings change the beam only
-    s.add(ColumnSetting(preset="default", current_pa=50.0), Exposure(chip="A", path=frac_gds))
+    s.add(ColumnSetting(preset="default"), BeamCurrentStep(skip=True, current_pa=50.0),
+          Exposure(chip="A", path=frac_gds))
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(s, hw, **_calibrated())
     assert r.run(N_FIXED) == "done" and ("preset", "default") in hw.calls and r.current_pa == 50.0
@@ -1052,3 +1040,131 @@ def test_local_markers_cover_as_many_fields_as_possible(frac_gds):
     e.local_markers = [(20.0, 0.0), (5.0, 0.0), (130.0, 0.0)]
     a = assign_markers(f, e, 200.0)
     assert a.local[0] == (5.0, 0.0) and a.marker_field[0] in (1, 2) and a.marker_field[2] in (1, 2)
+
+
+def test_exposure_points_and_beam_time():
+    from easyebl.litho.geometry import Dot, Polygon, Polyline
+    from easyebl.litho.schedule import exposure_points, format_duration
+
+    pat = Pattern([rectangle(0, 0, 1.0, 1.0), Polygon(np.array([[0, 0], [2, 0], [2, 1], [0, 1]], float),
+                                                      dose_factor=0.5),
+                   Polyline(np.array([[0, 0], [0.4, 0]], float)), Dot(1.0, 1.0, dose_factor=2.0)])
+    # 1 µm² / (0.02 µm)² = 2500 points; 2 µm² × 0.5 = 2500; 0.4 µm / 0.02 = 20; a dot × 2
+    assert exposure_points(pat, 0.02) == pytest.approx(2500 + 2500 + 20 + 2)
+    assert format_duration(0.0012) == "1.2 ms" and format_duration(3.4) == "3.4 s"
+    assert format_duration(320) == "5 min 20 s" and format_duration(7500) == "2 h 05 min"
+
+
+def test_clip_pattern_cuts_polygons_and_lines_at_a_box():
+    from easyebl.litho.geometry import Dot, Polygon, Polyline, clip_pattern
+
+    u = Polygon(np.array([[0, 0], [10, 0], [10, 10], [8, 10], [8, 2], [2, 2], [2, 10], [0, 10]], float))  # a U
+    line = Polyline(np.array([[-5, 1], [5, 1], [5, 20], [6, 20], [6, 1]], float))
+    pat, cut = clip_pattern(Pattern([u, rectangle(1, 1, 2, 2), Dot(20, 0), Dot(1, 1), line]), (-1, -1, 5, 5))
+    assert cut == 3 and [e.kind for e in pat] == ["area", "area", "dot", "line"]
+    assert pat[0].area == pytest.approx(5 * 2 + 2 * 3)  # the U's bottom bar and its left leg up to y = 5
+    assert pat[1].area == pytest.approx(1.0)  # inside: as it is
+    assert np.allclose(pat[3].points, [[-1, 1], [5, 1], [5, 5]])  # cut where it leaves; the part outside dropped
+
+
+def test_exposure_array(frac_gds):
+    from easyebl.litho.coords import FieldMap
+    from easyebl.litho.schedule import CLIP_MARGIN_UM, exposure_fields, field_pattern
+
+    lib = PatternLibrary()
+    e = Exposure(chip="A", path=frac_gds, layers=[1], array=True, array_n=(3, 2), array_pitch=(30.0, -20.0),
+                 array_dose_step=0.25)
+    cps = e.array_copies()
+    assert [c[:2] for c in cps] == [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]  # X fastest
+    assert cps[4][2:] == (30.0, -20.0, 2.0) and e.array_dose_factors() == (1.0, 2.25)  # 1 + 4 × 0.25
+    e.array_centered = True
+    assert e.array_copies()[0][2:4] == (-30.0, 10.0)
+    e.array_centered = False
+    assert "array 3×2" in e.title()
+    back = Exposure.from_dict(e.to_dict())
+    assert (back.array, back.array_n, back.array_pitch, back.array_dose_step, back.array_same_field) == (
+        True, (3, 2), (30.0, -20.0), 0.25, True)
+    with pytest.raises(ScheduleError, match="below 0"):
+        Exposure(chip="A", path=frac_gds, array=True, array_n=(3, 1), array_dose_step=-0.6)
+
+    # in the same field: every field holds the copies, cut at the field's edge
+    plain = exposure_fields(Exposure(chip="A", path=frac_gds, layers=[1]), lib)
+    flds = exposure_fields(e, lib)
+    assert [f.name for f in flds] == [f.name for f in plain] and all(f.clip for f in flds)
+    f1 = flds[[f.name for f in flds].index("F1 #1")]  # an 80 µm square at the field's centre
+    whole = lib.get(f1.spec(e))
+    assert len(whole) == 6 and sorted(el.dose_factor for el in whole) == [1.0, 1.25, 1.5, 1.75, 2.0, 2.25]
+    pat = field_pattern(f1, e, lib, None, 100.0)
+    h = 50.0 - CLIP_MARGIN_UM
+    assert np.abs(np.vstack([el.points for el in pat])).max() <= h + 1e-9
+    # x: [-40, 40], [-10, 70] → [-10, h], [20, 100] → [20, h]; y: [-40, 40], [-60, 20] → [-h, 20]
+    assert sum(el.area for el in pat) == pytest.approx((80 + h + 10 + h - 20) * (80 + 20 + h))
+    assert pat[0].area == pytest.approx(6400.0) and pat[0].dose_factor == 1.0  # copy (0, 0) whole
+    # cut in the beam's frame: a rotated field map still keeps every vertex inside
+    a = np.deg2rad(10.0)
+    fm = FieldMap(np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]), np.zeros(2))
+    assert not check_field(lib.get(f1.spec(e)), fm, 100.0).ok
+    assert check_field(field_pattern(f1, e, lib, fm, 100.0), fm, 100.0).ok
+
+    # every copy a field of its own: shifted centres, the copy's dose factor, nothing cut
+    e.array_same_field = False
+    flds = exposure_fields(e, lib)
+    assert len(flds) == 6 * len(plain) and not any(f.clip for f in flds)
+    names = [f.name for f in flds]
+    k = names.index("F1 #1 [1,1]")
+    c0 = plain[[f.name for f in plain].index("F1 #1")].centre_ccs
+    assert flds[k].centre_ccs == pytest.approx((c0[0] + 30.0, c0[1] - 20.0))
+    p = field_pattern(flds[k], e, lib, None, 100.0)
+    assert len(p) == 1 and p[0].dose_factor == 2.0 and p[0].area == pytest.approx(6400.0)
+    assert np.allclose(p[0].bbox, (-40, -40, 40, 40))  # in its own field: as the original
+
+
+# ---------------------------------------------------------------- output rate
+class _RateHardware(SimulatedHardware):
+    def output_rate(self):
+        return 2e6
+
+    def max_output_rate(self):
+        return 2e6
+
+
+def test_exposures_stream_at_the_daq_output_rate(demo):
+    hw = _RateHardware(_rot(0.25), **DEMO_HW, **TRUE_BEAM)
+    logs = []
+    state, _, _ = _demo_run(demo, hw, TRUE_BC, local=False,
+                            on_event=lambda k, d: logs.append(d.get("text", "")) if k == "log" else None)
+    assert state == "done" and hw.exposures
+    assert {rec["settings"].rate for rec in hw.exposures} == {2e6}
+    assert any("streaming at 2 MS/s (0.5 µs / sample)" in m for m in logs)
+
+
+def test_the_schedule_rate_overrides_the_daq_rate_within_its_limit(demo, monkeypatch):
+    from easyebl.litho.compiler import scan_settings
+
+    assert scan_settings({}, 2e6, 2e6).rate == 2e6
+    assert scan_settings({"rate": 500e3}, 2e6, 2e6).rate == 500e3
+    assert scan_settings({}, None, None).rate == 500e3  # no DAQ: the compiler's default
+    with pytest.raises(ValueError, match="above the DAQ's output limit 2 MS/s"):
+        scan_settings({"rate": 4e6}, 2e6, 2e6)
+    load = Schedule.load
+    monkeypatch.setattr(Schedule, "load", lambda p: (lambda s: (s.vector_settings.update(rate=4e6), s)[1])(load(p)))
+    hw = _RateHardware(_rot(0.25), **DEMO_HW, **TRUE_BEAM)
+    state, r, _ = _demo_run(demo, hw, TRUE_BC, local=False)
+    assert state == "failed" and not hw.exposures  # refused before anything is written
+
+
+def test_backend_hardware_output_rate():
+    from types import SimpleNamespace
+
+    from easyebl.hal.config import DAQConfig
+    from easyebl.hal.simulated import SimulatedBackend
+    from easyebl.litho.module.hardware import BackendHardware
+
+    cfg = DAQConfig.usb6363()
+    hw = BackendHardware.__new__(BackendHardware)
+    hw.manager = SimpleNamespace(config=cfg, backend=object())
+    assert hw.max_output_rate() == pytest.approx(2e6) and hw.output_rate() == pytest.approx(2e6)
+    hw.manager = SimpleNamespace(config=cfg, backend=SimulatedBackend(cfg))
+    assert hw.output_rate() == pytest.approx(500e3) and hw.max_output_rate() == pytest.approx(2e6)
+    hw.manager = None
+    assert hw.output_rate() is None

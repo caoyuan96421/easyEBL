@@ -188,6 +188,7 @@ class BeamCalConfig:
     pitch_um: float = 1.0
     pixels: int = 5000  # image: pixels × pixels over the current full field
     frames: int = 1
+    speed: str = "Slow 1"  # the image's scan speed (easyEBL's presets: BEAMCAL_SPEEDS)
     max_rms_um: float = 0.05  # a fit worse than this (rms) is refused
     position: str = ""  # named stage position of the calibration grid
     filter_periods: float = 3.0  # low-pass sigma, in grid periods
@@ -203,6 +204,19 @@ class BeamCalConfig:
     def from_dict(cls, d: dict | None) -> "BeamCalConfig":
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in (d or {}).items() if k in known})
+
+
+#: the scan speeds the beam calibration image can be taken at
+BEAMCAL_SPEEDS = ("Fast 1", "Fast 2", "Slow 1", "Slow 2", "Slow 3")
+
+
+def image_time_s(pixels: int, frames: int, speed: str) -> float:
+    """About how long a pixels × pixels image takes at scan speed *speed* (s)."""
+    from ..imaging.engine.settings import speed_by_name
+
+    sp = speed_by_name(speed)
+    n = int(pixels)
+    return int(frames) * (n * (n * sp.dwell_s + sp.preline_s + sp.flyback_s) + sp.frame_settle_s)
 
 
 # ====================================================================== helpers
@@ -500,8 +514,8 @@ def synthetic_grid(n_px: int, field_um: float, pitch_um: float = 1.0, sx: float 
 def measure_beam_calibration(hw, config: BeamCalConfig, condition, log: Callable[[str], None] = print,
                              check: Callable[[], None] = lambda: None,
                              on_image: Callable | None = None) -> BeamCalibration:
-    """Image the full field (``hw.capture_image(width_um, px, frames)`` → ``(image, (px_um,
-    py_um))``, centred) at ``config.pixels`` and fit the grid.  *check()* raises to abort
+    """Image the full field (``hw.capture_image(width_um, px, frames, speed)`` → ``(image,
+    (px_um, py_um))``, centred) at ``config.pixels`` and ``config.speed`` and fit the grid.  *check()* raises to abort
     between stages; ``on_image(image, pixel_um)`` after the capture.  A refused fit raises
     :class:`BeamCalError` with the result attached (its condition set)."""
     log = log or (lambda text: None)
@@ -509,8 +523,10 @@ def measure_beam_calibration(hw, config: BeamCalConfig, condition, log: Callable
     field_um = float(hw.field_um())
     check()
     log(f"beam calibration: imaging {field_um:.4g} µm at {config.pixels} px "
-        f"({field_um / config.pixels * 1e3:.0f} nm pixels), grid pitch {config.pitch_um:g} µm")
-    img, pixel = hw.capture_image(field_um, int(config.pixels), int(config.frames))
+        f"({field_um / config.pixels * 1e3:.0f} nm pixels), {config.speed} "
+        f"(≈ {image_time_s(config.pixels, config.frames, config.speed) / 60:.1f} min), "
+        f"grid pitch {config.pitch_um:g} µm")
+    img, pixel = hw.capture_image(field_um, int(config.pixels), int(config.frames), speed=config.speed)
     if on_image is not None:
         on_image(img, pixel)
     check()

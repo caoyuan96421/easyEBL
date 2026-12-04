@@ -82,8 +82,7 @@ def _draw_data_bar(p: QtGui.QPainter, rect: QtCore.QRectF, frame, info: dict) ->
     y = rect.center().y() + fm.ascent() / 2 - 2
     mag = display_magnification(image_magnification(info.get("column_mag"), info.get("field_um"), cfg.width_um)
                                 if cfg else None)
-    simple = bool(info.get("simple"))  # the small view: total magnification and scale bar only
-    items = [mag] if simple else [info.get("kv", "-- kV"), info.get("wd", "WD --"), mag, info.get("detector", "SE")]
+    items = [info.get("kv", "-- kV"), info.get("wd", "WD --"), mag, info.get("detector", "SE")]
     x = rect.left() + 8
     for t in items:
         p.drawText(QtCore.QPointF(x, y), t)
@@ -96,7 +95,7 @@ def _draw_data_bar(p: QtGui.QPainter, rect: QtCore.QRectF, frame, info: dict) ->
         bar_px = L / um_per_px
         label = format_length(L)
         lw = fm.horizontalAdvance(label)
-        right = rect.right() - 10 - (0 if simple else fm.horizontalAdvance("0000-00-00 00:00") + 16)
+        right = rect.right() - 10 - fm.horizontalAdvance("0000-00-00 00:00") - 16
         x1 = right
         x0 = x1 - bar_px
         if x0 > x + lw + 10:
@@ -110,8 +109,6 @@ def _draw_data_bar(p: QtGui.QPainter, rect: QtCore.QRectF, frame, info: dict) ->
                 xt = x0 + bar_px * k / 10
                 p.drawLine(QtCore.QPointF(xt, yb - (5 if k in (0, 10) else 3)), QtCore.QPointF(xt, yb - 1))
             p.drawText(QtCore.QPointF(x0 - lw - 8, y), label)
-        if simple:
-            return
         p.setPen(QtGui.QColor(200, 200, 200))
         ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(frame.timestamp))
         p.drawText(QtCore.QPointF(rect.right() - 8 - fm.horizontalAdvance(ts), y), ts)
@@ -194,11 +191,10 @@ class SEMImageView(QtWidgets.QWidget):
         self._pick_prompt: str | None = None  # pick mode on when not None
         self._pick_targets: list = []  # crosses (field µm)
         self._pick_centre_cross = False  # a cross at the image centre (centring pick)
-        #: the small view: drag = beam shift and wheel = scan zoom without Shift, a click (no drag)
-        #: picks; no measuring, no digital zoom, a data bar with the magnification and scale bar only
-        self.simple = False
-        self._press = None
-        self._moved = False
+        #: Corrected View: a 2×2 map of the field (µm) to the shown coordinates (e.g. the chip's or the
+        #: stage's), about the scan centre – the image drawn through it and cropped to the largest
+        #: rectangle inside; None: the image as scanned
+        self.correction = None
 
     # ---------------------------------------------------------------- data
     def set_frame(self, frame, levels) -> None:
@@ -266,8 +262,48 @@ class SEMImageView(QtWidgets.QWidget):
     def _widget_point(self, x: float, y: float) -> QtCore.QPointF:
         cfg, r = self._frame.config, self.image_rect()
         col, row = _field_to_pixel(cfg, x, y)
-        return QtCore.QPointF(r.left() + (col + 0.5) / cfg.nx * r.width(),
-                              r.top() + (row + 0.5) / cfg.ny * r.height())
+        pt = QtCore.QPointF(r.left() + (col + 0.5) / cfg.nx * r.width(), r.top() + (row + 0.5) / cfg.ny * r.height())
+        d = self.display_transform()
+        return pt if d is None else d.map(pt)
+
+    def display_transform(self) -> QtGui.QTransform | None:
+        """Corrected View: the widget map from the image as scanned to the image shown (None: off).
+        The field's linear map *correction* in widget pixels, about the image centre, enlarged so the
+        largest centred rectangle of the image's shape inside the turned image fills the image rect."""
+        t = self.correction
+        f = self._frame
+        if t is None or f is None or self._qimg is None:
+            return None
+        cfg, r = f.config, self.image_rect()
+        pw, ph = cfg.pixel_size_um
+        if r.width() <= 0 or r.height() <= 0 or pw <= 0 or ph <= 0:
+            return None
+        c, s = math.cos(cfg.rotation_rad), math.sin(cfg.rotation_rad)
+        # field µm (about the scan centre) → widget px: rotate by −rotation, px per µm, y down
+        w = np.diag([r.width() / (cfg.nx * pw), -r.height() / (cfg.ny * ph)]) @ np.array([[c, s], [-s, c]])
+        a = w @ np.asarray(t, float).reshape(2, 2) @ np.linalg.inv(w)
+        # the largest centred rectangle (the image rect × k) inside the turned image rect
+        hw, hh = r.width() / 2.0, r.height() / 2.0
+        corners = np.array([[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]]) @ a.T
+        k = np.inf
+        for i in range(4):
+            p0, p1 = corners[i], corners[(i + 1) % 4]
+            n = np.array([p1[1] - p0[1], -(p1[0] - p0[0])])
+            d = float(n @ p0)
+            if d < 0:  # the outward normal
+                n, d = -n, -d
+            k = min(k, d / (abs(n[0]) * hw + abs(n[1]) * hh))
+        if not np.isfinite(k) or k <= 0:
+            return None
+        m = a / k
+        cx, cy = r.center().x(), r.center().y()
+        return QtGui.QTransform(m[0, 0], m[1, 0], m[0, 1], m[1, 1],
+                                cx - m[0, 0] * cx - m[0, 1] * cy, cy - m[1, 0] * cx - m[1, 1] * cy)
+
+    def display_scale(self) -> float:
+        """Shown px per scanned px (Corrected View: the enlargement of the crop; else 1)."""
+        d = self.display_transform()
+        return 1.0 if d is None else math.sqrt(abs(d.determinant()))
 
     # ------------------------------------------------------------ geometry
     def _area(self) -> QtCore.QRectF:
@@ -341,8 +377,13 @@ class SEMImageView(QtWidgets.QWidget):
         if self._qimg is None:
             return None
         r = self.image_rect()
-        if not r.contains(pos) or not self._area().contains(pos):
+        if not self._area().contains(pos) or not r.contains(pos):
             return None
+        d = self.display_transform()
+        if d is not None:
+            pos = d.inverted()[0].map(pos)
+            if not r.contains(pos):
+                return None
         col = (pos.x() - r.left()) / r.width() * self._qimg.width() - 0.5
         row = (pos.y() - r.top()) / r.height() * self._qimg.height() - 0.5
         return col, row
@@ -354,10 +395,17 @@ class SEMImageView(QtWidgets.QWidget):
         p.fillRect(self.rect(), QtGui.QColor(16, 16, 18))
         r = self.image_rect()
         vis = r.intersected(self._area())
+        disp = self.display_transform()
         if self._qimg is not None:
             down = r.width() < self._qimg.width()
-            p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, down)
-            if not vis.isEmpty():  # only the visible part of the image (a 5000² capture zoomed in)
+            p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, down or disp is not None)
+            if disp is not None and not vis.isEmpty():  # Corrected View: turned, cropped to the image rect
+                p.save()
+                p.setClipRect(vis)
+                p.setTransform(disp)
+                p.drawImage(r, self._qimg)
+                p.restore()
+            elif not vis.isEmpty():  # only the visible part of the image (a 5000² capture zoomed in)
                 sx, sy = self._qimg.width() / r.width(), self._qimg.height() / r.height()
                 src = QtCore.QRectF((vis.left() - r.left()) * sx, (vis.top() - r.top()) * sy,
                                     vis.width() * sx, vis.height() * sy)
@@ -378,7 +426,10 @@ class SEMImageView(QtWidgets.QWidget):
             if self.show_scan_line and f is not None and not f.complete and f.scan_row is not None:
                 y = r.top() + (f.scan_row + 1) / f.config.ny * r.height()
                 p.setPen(QtGui.QPen(QtGui.QColor(255, 210, 0, 200), 1))
-                p.drawLine(QtCore.QPointF(r.left(), y), QtCore.QPointF(r.right(), y))
+                a, b = QtCore.QPointF(r.left(), y), QtCore.QPointF(r.right(), y)
+                if disp is not None:
+                    a, b = disp.map(a), disp.map(b)
+                p.drawLine(a, b)
             if self.show_crosshair:
                 # solid, with a dark outline so it reads on bright and dark specimens alike
                 c = r.center()
@@ -430,7 +481,7 @@ class SEMImageView(QtWidgets.QWidget):
         else:
             p.setPen(QtGui.QColor(120, 120, 120))
             p.drawText(self.rect().adjusted(0, 0, 0, -BAR_H), QtCore.Qt.AlignCenter, "No image – press Run")
-        if self._pick_prompt is not None and not self.simple:  # (the small view: in its own bar)
+        if self._pick_prompt is not None:
             font = QtGui.QFont("Segoe UI", 11, QtGui.QFont.Bold)
             p.setFont(font)
             box = QtCore.QRectF(8, 8, self.width() - 16, QtGui.QFontMetrics(font).height() * 2 + 12)
@@ -439,7 +490,7 @@ class SEMImageView(QtWidgets.QWidget):
             p.drawText(box.adjusted(8, 4, -8, -4), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter | QtCore.Qt.TextWordWrap,
                        self._pick_prompt)
         info = dict(self.info)
-        info["image_width_px"] = r.width()
+        info["image_width_px"] = r.width() * (self.display_scale() if disp is not None else 1.0)
         bar = QtCore.QRectF(0, self.height() - BAR_H, self.width(), BAR_H)
         if self._frame is not None:
             # the data bar spans the (visible) image width, like on the SEM screen
@@ -453,27 +504,7 @@ class SEMImageView(QtWidgets.QWidget):
         px = self._to_pixel(pos)
         return None if px is None or self._frame is None else _pixel_to_field(self._frame.config, *px)
 
-    def _simple_press(self, ev) -> None:
-        if ev.button() == QtCore.Qt.LeftButton and self._frame is not None:
-            self._press = ev.position()
-            self._drag = ev.position()
-            self._moved = False
-
-    def _simple_release(self, ev) -> None:
-        press, moved = self._press, self._moved
-        self._press = None
-        self._drag = None
-        self._moved = False
-        self.setCursor(QtCore.Qt.CrossCursor)
-        if press is not None and not moved and self._pick_prompt is not None:
-            xy = self._field_at(press)
-            if xy is not None:
-                self.pointPicked.emit(*xy)
-
     def mousePressEvent(self, ev):  # noqa: N802
-        if self.simple:
-            self._simple_press(ev)
-            return
         btn, shift = ev.button(), bool(ev.modifiers() & QtCore.Qt.ShiftModifier)
         if btn == QtCore.Qt.RightButton:
             self.contextRequested.emit(self._field_at(ev.position()), ev.globalPosition().toPoint())
@@ -511,11 +542,10 @@ class SEMImageView(QtWidgets.QWidget):
         elif self._drag is not None and f is not None:
             d = ev.position() - self._drag
             r = self.image_rect()
-            if self.simple and not self._moved:
-                if abs(d.x()) + abs(d.y()) < 4:
-                    return
-                self._moved = True
-                self.setCursor(QtCore.Qt.ClosedHandCursor)
+            disp = self.display_transform()
+            if disp is not None:  # the drag in the image as scanned
+                inv = disp.inverted()[0]
+                d = inv.map(ev.position()) - inv.map(self._drag)
             if r.width() > 0 and (abs(d.x()) + abs(d.y())) >= 3:
                 cfg = f.config
                 um_x = -d.x() / r.width() * cfg.width_um
@@ -533,9 +563,6 @@ class SEMImageView(QtWidgets.QWidget):
         self.pointerMoved.emit(self._field_at(ev.position()))
 
     def mouseReleaseEvent(self, ev):  # noqa: N802
-        if self.simple:
-            self._simple_release(ev)
-            return
         if self._drawing:
             self._drawing = False
             if (self.measure_length_um() or 0.0) <= 0.0:
@@ -551,7 +578,7 @@ class SEMImageView(QtWidgets.QWidget):
         steps = int(round(delta / 120))
         if not steps:
             return
-        if self.simple or ev.modifiers() & QtCore.Qt.ShiftModifier:
+        if ev.modifiers() & QtCore.Qt.ShiftModifier:
             self.zoomSteps.emit(steps)  # the scanned region
         else:
             self.set_digital_zoom(self._dz * (2 ** (steps / 3)), ev.position())  # three notches: ×2

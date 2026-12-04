@@ -8,8 +8,9 @@
 * focus by hand – a prompt that does not block the other windows, with the SEM window scanning
   live (before a beam calibration);
 * marks – the SEM imaging window: the scan zooms onto the predicted mark (beam shift + scan
-  width, the column is not touched); each click centres the scan there, *Confirm* takes the scan
-  centre (centring pick mode);
+  width, the column is not touched) but does not start – the user takes a Single image or Loops
+  (the blanker stays engaged until then); each click centres the scan there, *Confirm* takes the
+  scan centre (centring pick mode);
 * exposure – :class:`~easyebl.litho.writer.LithoWriter` on its own DAQ handle (the imaging
   engine is stopped first, so it does not scan over the resist).
 
@@ -133,6 +134,30 @@ class BackendHardware(LithoHardware):
         self.move_dialogs = 0  # how many were shown
         self.focus_prompt = None  # the "focus and stigmate" prompt while it waits
         self.on_focus_prompt = lambda on: None  # (GUI thread) True: the prompt shows, False: answered
+
+    # ---------------------------------------------------------------- output rate
+    #: the simulator streams no faster than this (as the imaging engine: it is lighter)
+    SIMULATED_RATE = 500e3
+
+    def max_output_rate(self):
+        """The DAQ's limit for the X / Y stream, on its clock (2 MS/s on the USB-6363)."""
+        from ..compiler import device_rate
+
+        cfg = getattr(self.manager, "config", None) if self.manager is not None else None
+        if cfg is None:
+            return None
+        return device_rate(cfg.max_ao_rate_for(cfg.stream_ao_channels))
+
+    def output_rate(self):
+        """The exposure streams at the DAQ's top output rate (the simulator at most 500 kS/s)."""
+        r = self.max_output_rate()
+        if r is None:
+            return None
+        from ...hal.simulated import SimulatedBackend
+
+        if isinstance(getattr(self.manager, "backend", None), SimulatedBackend):
+            r = min(r, self.SIMULATED_RATE)
+        return r
 
     # ---------------------------------------------------------------- column
     def _autotune(self):
@@ -284,10 +309,10 @@ class BackendHardware(LithoHardware):
             return None
         return self.bundle.sem.magnification() or getattr(self.bundle.field_scale, "magnification", None)
 
-    def capture_image(self, width_um, px, frames=1):
+    def capture_image(self, width_um, px, frames=1, speed=None):
         """A centred photo scan of *width_um* (scan rotation 0) with the imaging engine – narrowed to the
         widest that fits the ±10 V range when the scan waveform (line start, flyback) would not; the
-        returned pixel size is the one scanned."""
+        returned pixel size is the one scanned.  *speed*: a scan speed preset name (None: as set)."""
         n = int(px)
         geo = dict(nx=n, ny=n, center_um=(0.0, 0.0), rotation_rad=0.0)
         w = float(width_um)
@@ -297,7 +322,7 @@ class BackendHardware(LithoHardware):
             w = fit
         else:
             self.status(f"imaging {w:.4g} µm at {n} px")
-        f = self.engine.capture(frames=int(frames), width_um=w, **geo)
+        f = self.engine.capture(frames=int(frames), width_um=w, speed=speed, **geo)
         c = self.engine.config
         per_frame = self.engine.frame_time_s() * n * n / max(1, c.nx * c.ny)  # this capture's pixels
         frame = f.result(max(60.0, 4 * frames * per_frame + 30.0))
@@ -348,15 +373,14 @@ class BackendHardware(LithoHardware):
         out = []
         try:
             for r in requests:
-                self.status(f"{r.label}: click the mark in the SEM window")
+                self.status(f"{r.label}: Single or Loop in the SEM window, then click the mark")
 
                 def show(fut, r=r):
                     sem = self.open_sem()
                     if sem is None:
                         raise RuntimeError("cannot open the SEM imaging window")
                     self._sem = sem
-                    self.engine.set_field_of_view(r.view_um, center_um=r.predicted_xcs)
-                    self.engine.run()
+                    self.engine.set_field_of_view(r.view_um, center_um=r.predicted_xcs)  # not started: the user scans
                     sem.request_pick(f"{r.label} (CCS {r.ccs[0]:.2f}, {r.ccs[1]:.2f} µm) – "
                                      "predicted at the magenta cross, centre it on the green one",
                                      lambda xy: fut.done() or fut.set_result(xy), targets=[r.predicted_xcs])
@@ -418,10 +442,10 @@ class BackendHardware(LithoHardware):
         sem = getattr(self.bundle, "sem", None) if self.bundle is not None else None
         if sem is None or not self.bundle.connected:
             raise RuntimeError("the microscope is not connected")
-        self.status("SEM: RUN mode, Slow scan 1")
+        self.status("SEM: RUN mode, Slow scan 2")
         # only what is not so already: the SEM refuses RUN ON when running (E2, "unexecutable")
         self._ensure(sem, "RUN", "running", True, lambda: sem.set_running(True))
-        self._ensure(sem, "SCAN", "scan", "1", lambda: sem.set_scan("1"))
+        self._ensure(sem, "SCAN", "scan", "2", lambda: sem.set_scan("2"))
 
     @staticmethod
     def _ensure(sem, item: str, key: str, want, send) -> None:

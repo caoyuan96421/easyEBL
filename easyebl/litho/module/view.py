@@ -26,7 +26,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..coords import StageAxes
 from ..geometry import Dot, Polygon
 from ...core.transforms import AffineTransform
-from ..schedule import FIELD0_NAME, Exposure, PatternSpec, exposure_fields
+from ..schedule import FIELD0_NAME, Exposure, PatternSpec, exposure_fields, exposure_points, field_pattern
 from ..writer import build_runs, order_elements
 
 
@@ -294,6 +294,14 @@ class StageView(pg.PlotWidget):
         self._chip_labels: list = []
         for it in (self._origins, self._global, self._local, self._positions, self._stage, self._chips):
             self.addItem(it)
+        # the exposed pattern, filled while it is written (set_written)
+        self._written: dict = {}  # (step, field index) -> fraction written (0 … 1)
+        self._fill_fields: dict = {}  # (step, field index) -> ([polygon SCS], cumulative weight, [colour key])
+        self._fill_items: dict = {}  # colour -> QGraphicsPathItem
+        self._fill_timer = QtCore.QTimer(self)
+        self._fill_timer.setSingleShot(True)
+        self._fill_timer.setInterval(200)  # at most ~5 redraws / s while writing
+        self._fill_timer.timeout.connect(self._update_fill)
         # drawing modes
         self.color_mode = "plain"  # "plain" | "field" | "dose"
         self.show_order = False
@@ -401,6 +409,7 @@ class StageView(pg.PlotWidget):
         by_field, by_dose = [], []  # (field number, shape), (dose factor, shape)
         field0 = []  # (stage centre, half field) of the dummy Global Align fields
         order_pts, order_in = [], []
+        fill_fields = {}
         n_field = 0
         other = []  # every layer of the GDS, gray: the exposed ones are drawn over them
         boxes = []
@@ -438,7 +447,7 @@ class StageView(pg.PlotWidget):
                     continue
                 order_pts.append(tgt)
                 try:
-                    pat = library.get(defs[fp.index].spec(op))
+                    pat = field_pattern(defs[fp.index], op, library, fp.map, p.field_um)
                 except Exception:  # noqa: BLE001
                     pat = []
                 c = np.asarray(fp.centre_ccs, float)
@@ -452,6 +461,9 @@ class StageView(pg.PlotWidget):
                     (sel_warned if fp.warnings else sel).extend(shapes)
                 else:
                     (warned if fp.warnings else normal).extend(shapes)
+                if (i, fp.index) in self._written:  # written (in part): the polygons in the writing order
+                    fill_fields[(i, fp.index)] = self._fill_data(op, schedule, pat, shapes, n_field,
+                                                                 fp.warnings, is_sel)
                 n_field += 1
                 if self.show_order or self.show_dots:
                     params = _exposure_params(op, schedule)
@@ -465,7 +477,9 @@ class StageView(pg.PlotWidget):
                 other.extend(g.to_scs(s_) for s_ in _shapes(_whole_gds(op, library)))
         self._other.setData(*outline_arrays(other))
         self._dot_fields = dot_fields
+        self._fill_fields = fill_fields
         self._draw_modes(by_field, by_dose, order_pts, order_in)
+        self._update_fill()
         self._patterns.setData(*outline_arrays(normal))
         self._warn.setData(*outline_arrays(warned))
         self._selected.setData(*outline_arrays(sel))
@@ -490,6 +504,111 @@ class StageView(pg.PlotWidget):
         if not self._fitted and boxes:
             self._fitted = True
             self.zoom_all()
+
+    # ---------------------------------------------------------------- written fill
+    def _fill_data(self, op, schedule, pat, shapes, n_field, warned, is_sel):
+        """One field's polygons in the writing order, the cumulative share of its beam time, and the
+        colour key of each (plain / field number / dose factor)."""
+        step = op.step_nm * 1e-3
+        try:
+            order = order_elements(list(pat), _exposure_params(op, schedule).order)
+        except Exception:  # noqa: BLE001
+            order = list(pat)
+        pos = {id(e): k for k, e in enumerate(pat)}
+        polys, w, keys = [], [], []
+        for e in order:
+            w.append(exposure_points([e], step))
+            if isinstance(e, Polygon):
+                polys.append(shapes[pos[id(e)]])
+                keys.append(("field", n_field) if self.color_mode == "field" else
+                            ("dose", float(e.dose_factor)) if self.color_mode == "dose" else
+                            ("plain", bool(warned)))
+            else:
+                polys.append(None)  # a line / dot: no area to fill
+                keys.append(None)
+        cum = np.cumsum(w) if w else np.zeros(0)
+        if len(cum) and cum[-1] > 0:
+            cum = cum / cum[-1]
+        return polys, cum, keys
+
+    def set_written(self, step: int, field: int, fraction: float) -> None:
+        """Field *field* of Exposure *step* is written up to *fraction* (0 … 1; None: forget it): its
+        polygons are drawn filled in the writing order (redrawn at most ~5 × / s)."""
+        key = (int(step), int(field))
+        if fraction is None:
+            self._written.pop(key, None)
+        else:
+            self._written[key] = max(0.0, min(1.0, float(fraction)))
+        if key not in self._fill_fields and fraction is not None and self._ctx is not None:
+            self.set_schedule(*self._ctx)  # its polygons are needed now
+            return
+        if not self._fill_timer.isActive():
+            self._fill_timer.start()
+
+    def clear_written(self) -> None:
+        self._written.clear()
+        self._fill_fields = {}
+        self._update_fill()
+
+    @property
+    def written(self) -> dict:
+        return dict(self._written)
+
+    def _fill_color(self, key) -> tuple:
+        kind, v = key
+        if kind == "field":
+            return FIELD_COLORS[v % len(FIELD_COLORS)]
+        if kind == "dose":
+            if v <= 0:
+                return C_DOSE_ZERO
+            lo, hi = self.dose_range or (v, v)
+            t = 0.5 if hi - lo <= 1e-12 else (v - lo) / (hi - lo)
+            b = min(DOSE_BINS - 1, int(t * DOSE_BINS))
+            return _dose_color(b / (DOSE_BINS - 1))
+        return C_WARN if v else C_PATTERN
+
+    def _update_fill(self) -> None:
+        paths: dict = {}
+        for key, frac in self._written.items():
+            data = self._fill_fields.get(key)
+            if data is None or frac <= 0:
+                continue
+            polys, cum, keys = data
+            n = len(polys) if frac >= 1.0 else int(np.searchsorted(cum, frac, side="right"))
+            for poly, ck in zip(polys[:n], keys[:n]):
+                if poly is None:
+                    continue
+                col = self._fill_color(ck)
+                path = paths.get(col)
+                if path is None:
+                    path = paths[col] = QtGui.QPainterPath()
+                    path.setFillRule(QtCore.Qt.WindingFill)
+                path.addPolygon(QtGui.QPolygonF([QtCore.QPointF(float(x), float(y)) for x, y in poly]))
+        for col, it in list(self._fill_items.items()):
+            if col not in paths:
+                it.setPath(QtGui.QPainterPath())
+        for col, path in paths.items():
+            it = self._fill_items.get(col)
+            if it is None:
+                it = QtWidgets.QGraphicsPathItem()
+                it.setPen(QtGui.QPen(QtCore.Qt.NoPen))
+                it.setBrush(QtGui.QBrush(QtGui.QColor(*col[:3], 200)))
+                it.setZValue(-1)  # under the outlines and markers
+                self.addItem(it)
+                self._fill_items[col] = it
+            it.setPath(path)
+
+    def filled_count(self) -> int:
+        """How many polygons are drawn filled now."""
+        n = 0
+        for key, frac in self._written.items():
+            data = self._fill_fields.get(key)
+            if data is None or frac <= 0:
+                continue
+            polys, cum, _ = data
+            k = len(polys) if frac >= 1.0 else int(np.searchsorted(cum, frac, side="right"))
+            n += sum(p is not None for p in polys[:k])
+        return n
 
     def _field_dots(self, pat, params) -> np.ndarray:
         """The exposure points of one field's pattern (field µm), kept per pattern and fill."""

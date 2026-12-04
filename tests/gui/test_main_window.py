@@ -1,4 +1,5 @@
 """The easyEBL main window: tabs, side bars, bottom bar, menus / shortcuts per tab, Esc, fonts (offscreen Qt)."""
+import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
@@ -40,9 +41,9 @@ def test_the_main_window_holds_every_subsystem(ui):
     assert mw.sem is not None and mw.eds is not None and mw.litho is not None and mw.mic is not None
     assert [mw.left_tabs.tabText(i) for i in range(mw.left_tabs.count())] == ["Column", "Stage"]
     assert mw.monitor is not None
-    # bottom: messages | calibration, alignment, small SEM view | EDS live spectrum
-    assert [mw.bottom_split.widget(i) for i in range(3)] == [mw.messages_box, mw.bottom, mw.spectrum_box]
-    assert [mw.bottom.tabText(i) for i in range(mw.bottom.count())] == ["Calibration", "Alignment", "SEM view"]
+    # bottom: messages | EDS live spectrum
+    assert mw.bottom_split.count() == 2 and mw.bottom_split.widget(0) is mw.messages_box
+    assert mw.bottom_split.widget(1) is mw.spectrum_box
     assert mw.live_spectrum is not None and mw.live_spectrum.parent() is mw.spectrum_box
     # left: Column / Stage (with the stage positions), the beam monitor; not in the Lithography's tabs
     lv = mw.left.layout()
@@ -136,74 +137,14 @@ def test_open_shows_tabs_and_the_menu_bar(ui):
     assert "Microscope…" not in texts and not hasattr(ui.backend.microscope, "show_window")
 
 
-def test_marker_picks_in_the_small_sem_view(ui):
-    """The lithography's SEM window is the SEM tab's; with the Lithography tab in front the pick
-    shows in the small SEM view of the bottom bar too (brought forward, highlighted), and a click
-    there answers it."""
+def test_marker_picks_bring_the_sem_tab_forward(ui):
+    """The lithography's SEM window is the SEM tab's: a marker pick brings it forward; no small SEM
+    view, no Calibration / Alignment pages in the bottom bar."""
     mw = ui.main
     mw.show_tab("litho")
-    mw.bottom.setCurrentIndex(0)
     sem = ui._sem_for_litho()
-    mini = mw.sem_mini
-    assert sem is mw.sem and mw.bottom.currentWidget() is mini
-    mw.bottom.setCurrentIndex(0)
-    got = []
-    sem.request_pick("Global marker 1", got.append, targets=[(3.0, -4.0)], centre=False)
-    mini.refresh()
-    assert mw.bottom.currentWidget() is mini and mini.highlighted  # forward when a pick starts
-    assert mini.view.pick_mode and mini.b_cancel.isVisibleTo(mini)
-    mini.view.pointPicked.emit(3.5, -4.25)
-    assert got == [(3.5, -4.25)]
-    mini.refresh()
-    assert not mini.view.pick_mode and not mini.highlighted
-
-
-def test_the_small_sem_view_tools_and_mouse(ui, qtbot):
-    mw = ui.main
-    mini, sem = mw.sem_mini, mw.sem
-    assert [a.text() for a in mini.toolbar.actions()] == ["Zoom in", "Zoom out", "Run", "Single", "Auto C/B"]
-    w0 = sem.engine.config.width_um
-    mini.a_zoom_in.trigger()
-    assert sem.engine.config.width_um < w0
-    mini.a_zoom_out.trigger()
-    assert sem.engine.config.width_um == pytest.approx(w0)
-    # simple view: no measuring / digital zoom, the data bar with the magnification and scale bar only
-    v = mini.view
-    assert v.simple and not v.show_fov_inset
-    mini.refresh()
-    assert v.info.get("simple") and v.info.get("column_mag") == sem.view.info.get("column_mag")
-    # the wheel zooms the scan without Shift; a drag shifts the beam; a click without a drag picks
-    zooms, shifts, picks = [], [], []
-    v.zoomSteps.connect(zooms.append)
-    v.shiftDragged.connect(lambda dx, dy: shifts.append((dx, dy)))
-    v.pointPicked.connect(lambda x, y: picks.append((x, y)))
-    sem.engine.single()
-    qtbot.waitUntil(lambda: sem.engine.latest() is not None, timeout=10000)
-    v.resize(400, 320)
-    v.set_frame(sem.engine.latest(), sem.levels())
-    c = v.image_rect().center()
-    ev = QtGui.QWheelEvent(c, v.mapToGlobal(c.toPoint()), QtCore.QPoint(), QtCore.QPoint(0, 120),
-                           QtCore.Qt.NoButton, QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False)
-    v.wheelEvent(ev)
-    assert zooms == [1] and v.digital_zoom == 1.0
-
-    def mouse(kind, pos, button=QtCore.Qt.LeftButton):
-        typ = {"press": QtCore.QEvent.MouseButtonPress, "move": QtCore.QEvent.MouseMove,
-               "release": QtCore.QEvent.MouseButtonRelease}[kind]
-        held = QtCore.Qt.NoButton if kind == "release" else button
-        e = QtGui.QMouseEvent(typ, pos, v.mapToGlobal(pos.toPoint()), button if kind != "move" else QtCore.Qt.NoButton,
-                              held, QtCore.Qt.NoModifier)
-        {"press": v.mousePressEvent, "move": v.mouseMoveEvent, "release": v.mouseReleaseEvent}[kind](e)
-
-    mouse("press", c)
-    mouse("move", c + QtCore.QPointF(30, 10))
-    mouse("release", c + QtCore.QPointF(30, 10))
-    assert shifts and v.measure_line() is None and picks == []
-    v.start_pick("pick", [])
-    mouse("press", c)
-    mouse("release", c)
-    assert len(picks) == 1 and v.measure_line() is None
-    v.stop_pick()
+    assert sem is mw.sem and mw.tabs.currentWidget() is mw._pages["sem"]
+    assert not hasattr(mw, "sem_mini") and not hasattr(mw, "calibration_view") and not hasattr(mw, "bottom")
 
 
 def test_messages_of_every_subsystem_in_one_list(ui):
@@ -338,15 +279,6 @@ def test_one_font_size_everywhere(ui):
             assert w.font().pointSizeF() == pt, (w, w.font().pointSizeF())
 
 
-def test_calibration_and_alignment_pages(ui):
-    mw = ui.main
-    rows = mw.calibration_view.rows()
-    assert [r[0][0].split()[0] for r in rows] == ["100", "250", "500"]
-    assert rows[0][3][0] == "not recorded" and rows[0][5][0] == "none"
-    lw = mw.litho
-    assert mw.alignment_view.rows() == [] or all(len(r) == 4 for r in mw.alignment_view.rows())
-
-
 def test_layout_is_saved_and_restored(ui, tmp_path):
     mw = ui.main
     mw.tabs.setCurrentIndex(2)
@@ -361,7 +293,7 @@ def test_reconnect_rebuilds_the_subsystems(ui):
     old = mw.sem
     assert ui.restart_backend(ask=False)
     assert mw.sem is not None and mw.sem is not old and mw.sem.engine is ui.backend.engine
-    assert mw.tabs.count() == 3 and mw.left_tabs.count() == 2 and mw.bottom.count() == 3
+    assert mw.tabs.count() == 3 and mw.left_tabs.count() == 2 and mw.bottom_split.count() == 2
     assert mw.mic.positions_tab is not None and mw.live_spectrum.parent() is mw.spectrum_box
     assert sum(1 for a in mw.menuBar().actions() if a.text() == "&Schedule") == 1
 
@@ -381,7 +313,7 @@ def test_closing_the_window_shuts_easyebl_down(ui, qtbot):
 
 
 def test_auto_cb_is_the_sems_abc_with_the_scan_handed_back(ui, qtbot):
-    """Auto C/B (SEM toolbar, small SEM view): a modal window; our scan stops – the SEM gets its scan
+    """Auto C/B (SEM toolbar): a modal window; our scan stops – the SEM gets its scan
     back – the SEM's ABC runs (its reply ends it), the live scan resumes and Auto levels runs."""
     sem = ui.main.sem
     eng, mic = sem.engine, sem.mic
@@ -395,7 +327,7 @@ def test_auto_cb_is_the_sems_abc_with_the_scan_handed_back(ui, qtbot):
     mic.auto_brightness_contrast = abc
     eng.run()
     qtbot.waitUntil(lambda: eng.state.value == "live", timeout=10000)
-    assert sem.a_acb.isEnabled() and ui.main.sem_mini.a_acb.text() == "Auto C/B"
+    assert sem.a_acb.isEnabled()
     t = sem.auto_contrast_brightness()
     assert t is not None and sem.abc_running and not sem.abc_available
     dlg = sem.busy
@@ -558,3 +490,52 @@ def test_a_running_schedule_locks_the_column(ui, qtbot):
         lw._set_running_ui(False)
     assert mic.run_lock == "" and all(w.isEnabled() for w in locked + focus) and mic.l_lock.isHidden()
     assert sem.a_af.isEnabled() and sem.a_aga.isEnabled()
+
+
+def test_corrected_view_follows_the_lithography(ui):
+    """The SEM tab's Corrected View: from the Lithography – greyed out without a field size, the stage
+    (STS) on by itself once one is selected, each chip of the schedule (CCS) to choose from."""
+    mw = ui.main
+    sem, lw = mw.sem, mw.litho
+    st = lw.settings
+    st.field_size = ""
+    sem.sync_corrected_view()
+    assert not sem.a_corr.isEnabled() and sem.corrected_view() is None
+    st.field_size = "250 µm"
+    sem.sync_corrected_view()
+    assert sem.corrected_view() == "stage" and sem.a_corr.text() == "Corrected View (Stage)"
+    keys = [k for k, _, _ in lw.corrected_views()["options"]]
+    assert keys == ["stage"] + [f"chip:{c.name}" for c in lw.schedule.chips]
+    # no field calibration: the stage axes – the S-3000's mirror turned back: no rotation shown
+    m = lw.corrected_views()["options"][0][2]
+    assert np.allclose(m, np.eye(2))
+    # with a beam calibration the deflection's own scale / shear is taken out first (bcs = L·xcs):
+    # else a turned image looks sheared; Center with stage moves by inv(B)·L·d
+    from easyebl.litho.beamcal import BeamCalibration
+
+    bc = BeamCalibration(sx=1.02, sy=0.97, shear=0.03)
+    lw.beamcal = lambda condition=None: bc
+    info = lw.corrected_views()
+    assert np.allclose(info["options"][0][2], bc.L)
+    assert np.allclose(info["stage_move"], np.diag([-1.0, 1.0]) @ bc.L)
+    del lw.beamcal
+
+
+def test_resync_from_the_hardware_menu(ui, monkeypatch):
+    """An uncertain microscope link: Hardware → Resync (and a click on the Microscope light) resyncs."""
+    from easyebl.app.backend import ComponentStatus
+
+    mw = ui.main
+    st = dict(ui.backend.status())
+    st["microscope"] = ComponentStatus("warn", "COM1: no reply – check the SEM, then Resync (Hardware menu)")
+    mw.update_status(st, ui.config)
+    assert mw.a_resync.isEnabled() and "Resync" in mw.status_labels["microscope"].text()
+    calls = []
+    monkeypatch.setattr(mw.mic, "resync", lambda: calls.append(1))
+    mw.a_resync.trigger()
+    assert calls == [1] and not mw.a_resync.isEnabled()  # resynced: the status read again
+    mw.update_status(st, ui.config)
+    mw.status_box_microscope.mousePressEvent(None)
+    assert len(calls) == 2
+    mw.update_status(ui.backend.status(), ui.config)  # connected again
+    assert not mw.a_resync.isEnabled() and mw.status_labels["microscope"].text() == "Microscope"

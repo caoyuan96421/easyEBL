@@ -267,6 +267,38 @@ class NIDAQBackend(DAQBackend):
             data = t.read(number_of_samples_per_channel=n, timeout=max(2.0, 2.0 * n / float(rate) + 1.0))
         return np.asarray(data, dtype=float).reshape(len(physical), n)
 
+    def run_ai_stream(self, physical: str, rate: float, block: int, on_block, abort,
+                      ai_range_v: float | None = None) -> int:
+        """Continuous AI task on one physical channel, read in blocks until *abort*."""
+        from nidaqmx.constants import AcquisitionType, TerminalConfiguration
+        from nidaqmx.stream_readers import AnalogSingleChannelReader
+
+        cfg = self.config
+        lim = cfg.ai_range_v if ai_range_v is None else float(ai_range_v)
+        term = getattr(TerminalConfiguration, cfg.ai_terminal, TerminalConfiguration.DIFF)
+        n = int(block)
+        buf = np.empty(n, dtype=np.float64)
+        k = 0
+        try:
+            with self._nidaqmx.Task("easyebl_scope") as t:
+                t.ai_channels.add_ai_voltage_chan(self._phys(physical), terminal_config=term,
+                                                  min_val=-lim, max_val=lim)
+                t.timing.cfg_samp_clk_timing(float(rate), sample_mode=AcquisitionType.CONTINUOUS,
+                                             samps_per_chan=max(4 * n, int(rate)))
+                reader = AnalogSingleChannelReader(t.in_stream)
+                t.start()
+                while not abort.is_set():
+                    reader.read_many_sample(buf, number_of_samples_per_channel=n,
+                                            timeout=max(2.0, 2.0 * n / float(rate) + 1.0))
+                    on_block(buf)
+                    k += n
+        except Exception as e:  # noqa: BLE001
+            mapped = _classify_daq_error(e)
+            if mapped is not None:
+                raise mapped from e
+            raise
+        return k
+
     def read_ao_readback(self, physical) -> dict | None:
         """The X-series internal channels ``_aoN_vs_aognd`` measure each AO output."""
         from nidaqmx.constants import AcquisitionType

@@ -12,7 +12,8 @@ import numpy as np
 
 from ..core.transforms import AffineTransform
 
-__all__ = ["Polygon", "Polyline", "Dot", "Pattern", "points_in_polygon", "regular_polygon", "rectangle"]
+__all__ = ["Polygon", "Polyline", "Dot", "Pattern", "points_in_polygon", "regular_polygon", "rectangle", "clip_pattern",
+           "with_dose_factor"]
 
 
 def _as_points(p) -> np.ndarray:
@@ -215,3 +216,110 @@ def rectangle(x0: float, y0: float, x1: float, y1: float, **kw) -> Polygon:
 def regular_polygon(cx: float, cy: float, r: float, n: int = 64, **kw) -> Polygon:
     a = np.linspace(0, 2 * np.pi, n, endpoint=False)
     return Polygon(np.column_stack([cx + r * np.cos(a), cy + r * np.sin(a)]), **kw)
+
+
+# ------------------------------------------------------------------ clipping to a rectangle
+def _clip_ring(p: np.ndarray, box: tuple) -> np.ndarray:
+    """Sutherland–Hodgman: closed ring *p* clipped to the rectangle *box* (x0, y0, x1, y1).  A
+    concave ring may come out as one ring with zero-width bridges along the box edge – the same
+    area under the even–odd (and nonzero) rule."""
+    x0, y0, x1, y1 = box
+    for axis, lim, keep_lt in ((0, x0, False), (0, x1, True), (1, y0, False), (1, y1, True)):
+        if not len(p):
+            break
+        c = p[:, axis]
+        inside = c <= lim if keep_lt else c >= lim
+        if inside.all():
+            continue
+        out = []
+        n = len(p)
+        for k in range(n):
+            a, b = p[k - 1], p[k]
+            ia, ib = inside[k - 1], inside[k]
+            if ib:
+                if not ia:
+                    t = (lim - a[axis]) / (b[axis] - a[axis])
+                    out.append(a + t * (b - a))
+                out.append(b)
+            elif ia:
+                t = (lim - a[axis]) / (b[axis] - a[axis])
+                out.append(a + t * (b - a))
+        p = np.asarray(out, float).reshape(-1, 2)
+        if len(p):
+            p[:, axis] = np.where(np.isclose(p[:, axis], lim, rtol=0, atol=1e-12), lim, p[:, axis])
+    if len(p):
+        keep = np.any(np.abs(p - np.roll(p, 1, axis=0)) > 1e-12, axis=1)  # consecutive duplicates
+        p = p[keep]
+    return p
+
+
+def _clip_segments(p: np.ndarray, box: tuple) -> list:
+    """Liang–Barsky on every segment of the open path *p*: the pieces inside *box*, as point arrays."""
+    x0, y0, x1, y1 = box
+    runs, cur = [], []
+    for a, b in zip(p[:-1], p[1:]):
+        d = b - a
+        t0, t1 = 0.0, 1.0
+        ok = True
+        for q, r in ((-d[0], a[0] - x0), (d[0], x1 - a[0]), (-d[1], a[1] - y0), (d[1], y1 - a[1])):
+            if q == 0:
+                if r < 0:
+                    ok = False
+                    break
+                continue
+            t = r / q
+            if q < 0:
+                t0 = max(t0, t)
+            else:
+                t1 = min(t1, t)
+        if not ok or t0 > t1:
+            if cur:
+                runs.append(cur)
+                cur = []
+            continue
+        pa, pb = a + t0 * d, a + t1 * d
+        if cur and np.allclose(cur[-1], pa, rtol=0, atol=1e-12):
+            cur.append(pb)
+        else:
+            if cur:
+                runs.append(cur)
+            cur = [pa, pb]
+        if t1 < 1.0:  # leaves the box
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+    return [np.asarray(r, float) for r in runs]
+
+
+def clip_pattern(pattern: "Pattern", box: tuple) -> tuple:
+    """*pattern* cut at the rectangle *box* (x0, y0, x1, y1): polygons clipped to it, lines cut
+    (a line leaving and re-entering becomes several), dots outside dropped.  Returns (pattern, the
+    number of elements that were cut or dropped)."""
+    x0, y0, x1, y1 = box
+    out, cut = [], 0
+    for e in pattern:
+        b = e.bbox
+        if b[0] >= x0 and b[1] >= y0 and b[2] <= x1 and b[3] <= y1:
+            out.append(e)
+            continue
+        cut += 1
+        if b[2] < x0 or b[0] > x1 or b[3] < y0 or b[1] > y1:
+            continue  # wholly outside
+        if e.kind == "area":
+            p = _clip_ring(e.points, box)
+            if len(p) >= 3 and abs(0.5 * float(np.dot(p[:, 0], np.roll(p[:, 1], -1))
+                                               - np.dot(p[:, 1], np.roll(p[:, 0], -1)))) > 1e-12:
+                out.append(replace(e, points=p))
+        elif e.kind == "line":
+            for r in _clip_segments(e.points, box):
+                if len(r) >= 2 and np.hypot(*(r[-1] - r[0])) + np.sum(np.hypot(*np.diff(r, axis=0).T)) > 0:
+                    out.append(replace(e, points=r))
+        elif x0 <= e.x <= x1 and y0 <= e.y <= y1:
+            out.append(e)
+    return Pattern(out, pattern.name, pattern.source), cut
+
+
+def with_dose_factor(e, factor: float):
+    """Element *e* with its dose factor × *factor*."""
+    return replace(e, dose_factor=float(e.dose_factor) * float(factor))

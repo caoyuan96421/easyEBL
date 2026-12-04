@@ -301,5 +301,5 @@ class SystemBackend:
             return ComponentStatus("sim", "S-3000 simulator") if b.link.simulated else \
                 ComponentStatus("ok", f"S-3000 on {port}")
         if state == "uncertain":
-            return ComponentStatus("warn", f"{port}: no reply – check the SEM, then Resync (Microscope window)")
+            return ComponentStatus("warn", f"{port}: no reply – check the SEM, then Resync (Hardware menu)")
         return ComponentStatus("error", f"{port}: {state}" + (f" – {b.link.error}" if b.link.error else ""))

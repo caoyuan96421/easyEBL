@@ -14,8 +14,8 @@ from easyebl.litho.faraday import FaradayCupError, find_cup_centre
 from easyebl.litho.fieldcal import Condition
 from easyebl.litho.beamcal import BeamCalibration
 from easyebl.litho.runner import ScheduleRunner, SimulatedHardware, params_for_dose
-from easyebl.litho.schedule import (BeamCurrentStep, Chip, ColumnSetting, Exposure, PatternLibrary, Schedule,
-                                    ScheduleError, beam_current_for, column_current_measured, plan)
+from easyebl.litho.schedule import (BeamCalibrationStep, BeamCurrentStep, Chip, ColumnSetting, Exposure, PatternLibrary, Schedule,
+                                    ScheduleError, beam_current_for, plan)
 from easyebl.litho.settings import FieldSize, StagePosition
 
 
@@ -179,9 +179,9 @@ POS = {"Calibration sample": StagePosition("Calibration sample", 1000.0, 1000.0,
 
 
 def _schedule(gds, current=0.0, skip=False):
-    s = Schedule([ColumnSetting(field_size="100 µm", current_pa=current)], chips=[Chip("A", ORIGIN)])
+    s = Schedule([ColumnSetting(field_size="100 µm")], chips=[Chip("A", ORIGIN)])
     s[1].reuse = True
-    s[2].skip = skip
+    s[2].skip, s[2].current_pa = skip, current
     s.add(Exposure(chip="A", path=gds, layers=[(1, 0)], dose_uC_cm2=300.0, step_nm=20.0))
     return s
 
@@ -196,20 +196,18 @@ def test_dose_to_dwell():
 
 
 def test_which_current_applies():
-    s = Schedule([ColumnSetting(current_pa=50.0)])
-    s.add(Exposure(chip="A"), ColumnSetting(preset="hi", current_pa=0.0), Exposure(chip="A"),
-          ColumnSetting(current_pa=0.0), BeamCurrentStep(), Exposure(chip="A"))
-    assert beam_current_for(s, 3) == (50.0, True)  # the fixed Measure beam current step replaces the 50 pA
-    assert column_current_measured(s, 0) and not column_current_measured(s, 4)
-    assert beam_current_for(s, 5) == (0.0, False)  # a new beam preset, no current: 0 pA
-    assert column_current_measured(s, 6)  # an added Measure beam current step follows
-    assert beam_current_for(s, 8) == (0.0, True)
+    s = Schedule([ColumnSetting(), BeamCalibrationStep(), BeamCurrentStep(current_pa=50.0)])
+    s.add(Exposure(chip="A"), ColumnSetting(preset="hi"), Exposure(chip="A"),
+          ColumnSetting(), BeamCurrentStep(skip=True, current_pa=80.0), Exposure(chip="A"))
+    assert beam_current_for(s, 3) == (0.0, True)  # measured: the typed 50 pA is not used
+    assert beam_current_for(s, 5) == (0.0, False)  # another beam preset: no current
+    assert beam_current_for(s, 8) == (80.0, False)  # a skipped step: its typed current
     s[2].skip = True
-    assert beam_current_for(s, 3) == (50.0, False) and not column_current_measured(s, 0)
+    assert beam_current_for(s, 3) == (50.0, False)
     s[7].enabled = False
-    assert beam_current_for(s, 8) == (0.0, False)  # a kept beam with 0 pA keeps what is in force
-    s[4].current_pa = 80.0
-    assert beam_current_for(s, 8) == (80.0, False)
+    assert beam_current_for(s, 8) == (0.0, False)  # the beam changed at step 5, nothing after
+    s[4].preset = ""
+    assert beam_current_for(s, 8) == (50.0, False)  # a kept beam keeps the current in force
 
 
 def test_plan_errors_without_a_current(frac_gds):
@@ -217,12 +215,12 @@ def test_plan_errors_without_a_current(frac_gds):
     bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
     s = _schedule(frac_gds, current=0.0, skip=True)
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
-    assert any("beam current 0 pA" in e for e in ps[3].errors)
-    s[0].current_pa = 120.0
+    assert any("no beam current" in e for e in ps[3].errors)
+    s[2].current_pa = 120.0
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
     assert not ps[3].errors and ps[3].current_pa == 120.0 and not ps[3].measured
     s[2].skip = False  # measured: no error, also with 0 pA typed
-    s[0].current_pa = 0.0
+    s[2].current_pa = 0.0
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, beamcals=bc)
     assert not ps[3].errors and ps[3].measured
     no_cup = {k: v for k, v in POS.items() if v.role != "faraday"}
@@ -243,6 +241,7 @@ def test_measure_beam_current_then_expose(frac_gds):
     assert ("move", CUP[0], CUP[1]) in moves
     i = hw.calls.index(("move", CUP[0], CUP[1]))
     assert all(len(c) == 3 for c in hw.calls[i:i + 1])
+    assert hw.captures[0][0] == pytest.approx(100.0)  # the image: the full field by default
     (px, py), = hw.parked
     assert np.hypot(px + 4.0, py + 3.0) < 1.0  # the image's x is mirrored against the stage (S-3000 axes)
     assert r.current_pa == pytest.approx(250.0) and r.measured_pa == pytest.approx(250.0)
@@ -254,7 +253,7 @@ def test_measure_beam_current_then_expose(frac_gds):
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
                        field_sizes=SIZES)
     assert r.run() == "failed" and r.states[2] == "failed" and not hw.exposures
-    # skipped: the Column setting's current; 0 pA there: the Exposure fails
+    # skipped: the typed current; none: the Exposure fails
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds, current=0.0, skip=True), hw, library=PatternLibrary(), positions=POS,
                        beamcals=bc, field_sizes=SIZES)

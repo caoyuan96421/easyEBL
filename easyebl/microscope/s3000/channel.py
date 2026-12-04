@@ -126,8 +126,17 @@ class LineChannel:
 
     @property
     def partial(self) -> bytes:
-        """Bytes received since the last CR (retained, never discarded)."""
+        """Bytes received since the last CR (retained until :meth:`discard_partial`)."""
         return bytes(self._buf)
+
+    def discard_partial(self, note: str = "") -> bytes:
+        """Drop the bytes received since the last CR (a broken reply, before a read is retried);
+        logged.  Returns them."""
+        data = bytes(self._buf)
+        if data:
+            del self._buf[: len(data)]
+            self._append_log(LogEntry(time.time(), "RX", data, note or "partial line discarded"))
+        return data
 
     # ------------------------------------------------------------------ I/O
     @property

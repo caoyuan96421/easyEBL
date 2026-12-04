@@ -193,6 +193,12 @@ class HardwareDebugDialog(QtWidgets.QDialog):
         v.addWidget(self.ai_label)
         self.ai = _table(["Channel", "Function", "Mean (V)", "RMS (mV)"], len(self.ai_names))
         v.addWidget(self.ai)
+        self.b_scope = QtWidgets.QPushButton("Oscilloscope / FFT…")
+        self.b_scope.setToolTip("Stream one input on its own: waveform and spectrum (stops SEM / EDS imaging)")
+        self.b_scope.clicked.connect(self.open_scope)
+        self.b_scope.setEnabled(self.mgr is not None)
+        v.addWidget(self.b_scope)
+        self.scope = None
         split.addWidget(g, 1)
 
         # --- picoammeter (beam current)
@@ -493,8 +499,36 @@ class HardwareDebugDialog(QtWidgets.QDialog):
         else:
             self.dp5_diag.setPlainText(f"cannot read: {data}")
 
+    # ------------------------------------------------------------------ oscilloscope
+    def open_scope(self):
+        """The Oscilloscope / FFT window (one), on the input selected in the AI table."""
+        from .scope import ScopeDialog
+
+        if self.scope is not None:
+            self.scope.raise_()
+            self.scope.activateWindow()
+            return self.scope
+        row = self.ai.currentRow()
+        ch = self.ai_names[row] if 0 <= row < len(self.ai_names) else None
+        mw = self.parent()
+        prepare = getattr(mw, "free_daq", None)
+        users = getattr(mw, "beam_users", None)
+        mgr = self.mgr
+
+        def scanning():  # a scan to ride along: SEM / EDS imaging (or any stream but the scope's)
+            return bool(users and users()) or mgr.active_owner not in (None, "oscilloscope")
+
+        d = ScopeDialog(self.backend, mw or self, prepare=prepare, channel=ch, scanning=scanning)
+        d.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        d.finished.connect(lambda _r: setattr(self, "scope", None))
+        self.scope = d
+        d.show()
+        return d
+
     # ------------------------------------------------------------------ closing
     def done(self, r) -> None:  # noqa: D401 - Qt override
+        if self.scope is not None:
+            self.scope.reject()
         self.timer.stop()
         if self.handle is not None:
             try:
