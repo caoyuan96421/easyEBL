@@ -139,7 +139,6 @@ class LithoSettings:
     last_dir: str = ""
     sample_stages: dict = field(default_factory=lambda: dict(SAMPLE_STAGES))  # {name: diameter mm}
     sample_stage: str = "15mm Hitachi mount"  # the mount outlined in the Litho window ("": none)
-    show_stage: bool = True  # Show Stage (toolbar)
     path: str = field(default="", repr=False, compare=False)
     #: {field size: WD1} focused by hand this session (not saved; else the nominal WD)
     wd1_session: dict = field(default_factory=dict, repr=False, compare=False)
@@ -324,8 +323,7 @@ class LithoSettings:
                 "fieldcals": {k: v.to_dict() for k, v in self.fieldcals.items()},
                 "fieldcal_config": self.fieldcal_config.to_dict(),
                 "last_dir": self.last_dir,
-                "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage,
-                "show_stage": self.show_stage}
+                "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage}
 
     @classmethod
     def load(cls, path: str | None = None) -> "LithoSettings":
@@ -346,8 +344,7 @@ class LithoSettings:
                 ("fieldcal_config", FieldCalConfig.from_dict),
                 ("last_dir", str),
                 ("sample_stages", lambda v: {str(k): float(x) for k, x in v.items() if float(x) > 0}),
-                ("sample_stage", str),
-                ("show_stage", bool)):
+                ("sample_stage", str)):
             if key in d:
                 try:  # as stored: the sync to the selected field size comes after the migration below
                     object.__setattr__(s, key, fn(d[key]))

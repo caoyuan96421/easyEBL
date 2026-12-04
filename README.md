@@ -507,11 +507,11 @@ image*).  It shows:
   order they are written) and the **exposure points** themselves (*Show dots*: once the plot is zoomed in
   to 50 × 50 µm or less, only the points in the region shown – computed again as it moves; above
   400 000 points every n-th is drawn);
-- the **sample stage** (*Show Stage*, on by default): the mount as a thin grey circle, centred where
-  it is under the beam – stage (60 mm, 25 mm).  The stage list next to *Show Stage* in the toolbar
-  chooses it (or *No stage*); *Stage → Sample stages…* configures the list (name, diameter; all
-  round) – at first 15mm Hitachi mount (chosen), 40mm Hitachi mount, 150mm Wafer mount.  Kept in
-  litho.json.
+- the **sample stage**: the mount as a thin grey circle, centred where it is under the beam – stage
+  (60 mm, 25 mm).  A click on *Show Stage* (toolbar; pressed while a stage is shown) opens its menu:
+  *No stage*, the configured stages, *Sample stages…*; *Stage → Sample stages…* also configures the
+  list (name, diameter; all round) – at first 15mm Hitachi mount (shown), 40mm Hitachi mount, 150mm
+  Wafer mount.  Kept in litho.json.
   Display only: no effect on exposure, and not part of *Zoom to all*;
 - the alignment markers (Global: magenta, Local: cyan);
 - the named stage positions, and the stage with its current field of view: the full deflection

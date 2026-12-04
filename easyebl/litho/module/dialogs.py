@@ -23,7 +23,7 @@ class SampleStagesDialog(QtWidgets.QDialog):
 
         self.setWindowTitle("Sample stages")
         cx, cy = SAMPLE_STAGE_CENTRE_UM
-        info = QtWidgets.QLabel(f"The stages the toolbar's stage list offers.  Show Stage outlines the chosen one in "
+        info = QtWidgets.QLabel(f"The stages Show Stage's menu offers (toolbar).  It outlines the chosen one in "
                                 f"grey, centred where it is under the beam: stage ({cx / 1000:g} mm, "
                                 f"{cy / 1000:g} mm).  Display only: no effect on exposure.")
         info.setWordWrap(True)

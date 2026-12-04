@@ -1527,13 +1527,13 @@ def test_chip_rotation_scale_and_shear_columns(win, demo, qtbot):
 
 
 def test_show_stage_outlines_the_sample_stage(win, qtbot, monkeypatch):
-    """Show Stage (on by default): the mount chosen in the toolbar's list as a thin grey circle centred
-    at stage (60, 25) mm; Stage → Sample stages… configures the list; kept in the settings; display
-    only."""
+    """Show Stage: a click opens its menu (No stage, the configured stages, Sample stages…); the chosen
+    mount is a thin grey circle centred at stage (60, 25) mm and the button looks pressed; Stage →
+    Sample stages… configures the list; kept in the settings; display only."""
     from easyebl.litho.module.dialogs import SampleStagesDialog
 
     item = win.view._sample_stage
-    combo = win.stage_combo
+    button = win.tools.widgetForAction(win.a_show_stage)
 
     def circle():
         x, y = item.xData, item.yData
@@ -1542,23 +1542,28 @@ def test_show_stage_outlines_the_sample_stage(win, qtbot, monkeypatch):
         cx, cy = (x.max() + x.min()) / 2, (y.max() + y.min()) / 2
         return cx, cy, x.max() - x.min()
 
+    def menu():
+        win.stage_menu.aboutToShow.emit()
+        return {a.text(): a for a in win.stage_menu.actions() if a.text()}
+
+    assert not hasattr(win, "stage_combo")  # no list on the toolbar: only in Show Stage's menu
+    assert button.popupMode() == QtWidgets.QToolButton.InstantPopup and button.defaultAction().menu() is win.stage_menu
     assert list(win.settings.sample_stages) == ["15mm Hitachi mount", "40mm Hitachi mount", "150mm Wafer mount"]
-    assert [combo.itemText(i) for i in range(combo.count())] == ["No stage", "15mm Hitachi mount",
-                                                                  "40mm Hitachi mount", "150mm Wafer mount"]
-    assert win.a_show_stage.isChecked() and combo.currentData() == "15mm Hitachi mount"
+    m = menu()
+    assert list(m) == ["No stage", "15mm Hitachi mount  (⌀ 15 mm)", "40mm Hitachi mount  (⌀ 40 mm)",
+                       "150mm Wafer mount  (⌀ 150 mm)", "Sample stages…"]
+    assert m["15mm Hitachi mount  (⌀ 15 mm)"].isChecked() and win.a_show_stage.isChecked()
     assert circle() == pytest.approx((60000.0, 25000.0, 15000.0))
     plan_before = [p.fields for p in (win.plans or win.replan())]
-    combo.setCurrentIndex(combo.findData("150mm Wafer mount"))  # chosen in the toolbar
+    m["150mm Wafer mount  (⌀ 150 mm)"].trigger()
     assert win.settings.sample_stage == "150mm Wafer mount"
     assert circle() == pytest.approx((60000.0, 25000.0, 150000.0))
     assert [p.fields for p in win.replan()] == plan_before  # no effect on exposure
-    win.a_show_stage.setChecked(False)
-    assert circle() is None and not win.settings.show_stage
-    win.a_show_stage.setChecked(True)
-    assert circle()[2] == pytest.approx(150000.0)
-    combo.setCurrentIndex(0)
-    assert win.settings.sample_stage == "" and circle() is None
-    combo.setCurrentIndex(combo.findData("150mm Wafer mount"))
+    menu()["No stage"].trigger()
+    assert win.settings.sample_stage == "" and circle() is None and not win.a_show_stage.isChecked()
+    assert menu()["No stage"].isChecked()
+    menu()["150mm Wafer mount  (⌀ 150 mm)"].trigger()
+    assert win.a_show_stage.isChecked()
     # Stage → Sample stages…: add one, delete the chosen one (→ none), a bad row disables OK
     d = win.sample_stages_dialog(exec_=False)
     qtbot.addWidget(d)
@@ -1573,13 +1578,12 @@ def test_show_stage_outlines_the_sample_stage(win, qtbot, monkeypatch):
         return QtWidgets.QDialog.Accepted
 
     monkeypatch.setattr(SampleStagesDialog, "exec", edit)
-    win.sample_stages_dialog()
+    menu()["Sample stages…"].trigger()  # also from Show Stage's menu
     assert list(win.settings.sample_stages) == ["15mm Hitachi mount", "40mm Hitachi mount", "100mm Wafer mount"]
-    assert win.settings.sample_stage == "" and combo.currentIndex() == 0 and circle() is None
-    assert combo.itemText(3) == "100mm Wafer mount"
+    assert win.settings.sample_stage == "" and circle() is None
+    assert "100mm Wafer mount  (⌀ 100 mm)" in menu()
     win.set_sample_stage("100mm Wafer mount")
-    assert combo.currentData() == "100mm Wafer mount" and circle()[2] == pytest.approx(100000.0)
+    assert menu()["100mm Wafer mount  (⌀ 100 mm)"].isChecked() and circle()[2] == pytest.approx(100000.0)
     # kept in the settings file
     again = LithoSettings.load(win.settings.path)
     assert again.sample_stages == win.settings.sample_stages and again.sample_stage == "100mm Wafer mount"
-    assert again.show_stage

@@ -271,18 +271,14 @@ class LithoWindow(QtWidgets.QMainWindow):
                                   "the stage (Ctrl+M)", lambda: self.move_chip_dialog())
         self.a_move_stage = act("move_stage", "Move stage", "move the stage to a position, a marker or a stage "
                                 "position", lambda: self.move_stage_dialog())
-        self.a_show_stage = act("sample_stage", "Show Stage", "outline the sample stage (mount) chosen in the "
-                                "list next to it in grey; display only", None, True)
-        self.a_show_stage.setChecked(bool(self.settings.show_stage))
-        self.a_show_stage.toggled.connect(self._show_stage_toggled)
-        self.stage_combo = QtWidgets.QComboBox()
-        self.stage_combo.setToolTip("the sample stage (mount) Show Stage outlines; Stage → Sample stages… "
-                                    "configures the list")
-        self.stage_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
-        self._fill_stage_combo()
-        self.stage_combo.currentIndexChanged.connect(
-            lambda _: self.set_sample_stage(self.stage_combo.currentData() or ""))
-        tb.addWidget(self.stage_combo)
+        self.a_show_stage = act("sample_stage", "Show Stage", "outline a sample stage (mount) in grey: click to "
+                                "choose it (or No stage); display only")
+        self.a_show_stage.setCheckable(True)  # checked: a stage is shown (the menu sets it)
+        self.stage_menu = QtWidgets.QMenu(self)
+        self.stage_menu.aboutToShow.connect(self._fill_stage_menu)
+        self.a_show_stage.setMenu(self.stage_menu)
+        tb.widgetForAction(self.a_show_stage).setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self._fill_stage_menu()
         tb.addSeparator()
         self.a_color_field = act("color_field", "Color by Field", "each field's patterns in a colour of its own",
                                  lambda on: self._color_mode("field", on), True)
@@ -1031,34 +1027,34 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.view.getPlotItem().getViewBox().setRange(xRange=(t[:, 0].min() - h, t[:, 0].max() + h),
                                                           yRange=(t[:, 1].min() - h, t[:, 1].max() + h))
 
-    def _show_stage_toggled(self, on: bool) -> None:
-        self.settings.show_stage = bool(on)
-        self._save_settings_quietly()
-        self.update_sample_stage()
-
     def update_sample_stage(self) -> None:
-        """Draw the chosen sample stage (Show Stage on), centred at the stage position it is under the
-        beam at – display only."""
+        """Draw the chosen sample stage (none: nothing), centred at the stage position it is under the
+        beam at – display only; Show Stage looks pressed while one is shown."""
         from ..settings import SAMPLE_STAGE_CENTRE_UM
 
         d = self.settings.sample_stages.get(self.settings.sample_stage)
-        on = self.a_show_stage.isChecked() if hasattr(self, "a_show_stage") else self.settings.show_stage
-        self.view.set_sample_stage(SAMPLE_STAGE_CENTRE_UM if on and d else None, d * 1000.0 if d else None)
+        self.view.set_sample_stage(SAMPLE_STAGE_CENTRE_UM if d else None, d * 1000.0 if d else None)
+        if hasattr(self, "a_show_stage"):
+            self.a_show_stage.setChecked(bool(d))
 
-    def _fill_stage_combo(self) -> None:
-        """The toolbar's stage list: None and the configured stages, the chosen one selected."""
-        c = self.stage_combo
-        c.blockSignals(True)
-        c.clear()
-        c.addItem("No stage", "")
-        for n, d in self.settings.sample_stages.items():
-            c.addItem(n, n)
-            c.setItemData(c.count() - 1, f"⌀ {d:g} mm", QtCore.Qt.ToolTipRole)
-        c.setCurrentIndex(max(0, c.findData(self.settings.sample_stage)))
-        c.blockSignals(False)
+    def _fill_stage_menu(self) -> None:
+        """Show Stage's menu: No stage, the configured stages (the shown one checked), Sample stages…."""
+        m = self.stage_menu
+        m.clear()
+        group = QtGui.QActionGroup(m)
+        for name, text in [("", "No stage")] + [(n, f"{n}  (⌀ {d:g} mm)")
+                                                 for n, d in self.settings.sample_stages.items()]:
+            a = m.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(name == self.settings.sample_stage)
+            a.setData(name)
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, n=name: self.set_sample_stage(n))
+        m.addSeparator()
+        m.addAction("Sample stages…").triggered.connect(lambda: self.sample_stages_dialog())
 
     def sample_stages_dialog(self, exec_: bool = True):
-        """Stage → Sample stages…: the stages the toolbar's list offers (name, diameter)."""
+        """Stage → Sample stages… (also in Show Stage's menu): the stages offered (name, diameter)."""
         from .dialogs import SampleStagesDialog
 
         d = SampleStagesDialog(self.settings.sample_stages, self)
@@ -1076,20 +1072,15 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._save_settings_quietly()
         self.log("sample stages: " + (", ".join(f"{n} (⌀ {d:g} mm)" for n, d in self.settings.sample_stages.items())
                                       or "none"))
-        self._fill_stage_combo()
         self.update_sample_stage()
 
     def set_sample_stage(self, name: str) -> None:
-        """The stage Show Stage outlines ("": none) – as the toolbar's list does."""
+        """The stage Show Stage outlines ("": none) – as its menu does."""
         name = name if name in self.settings.sample_stages else ""
         if name != self.settings.sample_stage:
             self.settings.sample_stage = name
             self._save_settings_quietly()
             self.log(f"sample stage: {name or 'none'}")
-        if hasattr(self, "stage_combo") and self.stage_combo.currentData() != name:
-            self.stage_combo.blockSignals(True)
-            self.stage_combo.setCurrentIndex(max(0, self.stage_combo.findData(name)))
-            self.stage_combo.blockSignals(False)
         self.update_sample_stage()
 
     def _save_settings_quietly(self) -> None:
