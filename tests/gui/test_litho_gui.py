@@ -730,8 +730,8 @@ def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     win.tab_schedule.select(0)
     win.replan()
     texts = [a.text() for a in win.tools.actions() if a.text()]
-    assert texts == ["Zoom to pattern", "Move pattern", "Move stage", "Color by Field", "Color by Dose",
-                     "Writing order", "Show dots"]
+    assert texts == ["Zoom to pattern", "Move pattern", "Move stage", "Show Stage", "Color by Field",
+                     "Color by Dose", "Writing order", "Show dots"]
     assert win.tools.toolButtonStyle() == QtCore.Qt.ToolButtonTextUnderIcon
     v = win.view
     # by field: each field its colour
@@ -1524,3 +1524,43 @@ def test_chip_rotation_scale_and_shear_columns(win, demo, qtbot):
     ct.table.item(0, 5).setText("2")
     assert chip.name not in win.chips and chip.shear_mrad == 2.0 and chip.rotation_mrad == pytest.approx(0.0)
     assert chip.origin == pytest.approx((c[0] + 3.0, c[1]))
+
+
+def test_show_stage_outlines_the_sample_stage(win, qtbot, tmp_path, monkeypatch):
+    """Show Stage (on by default): the chosen mount as a thin grey circle centred at stage (60, 25) mm;
+    Stage → Sample stage… chooses it (or none); kept in the settings; display only."""
+    from easyebl.litho.module.dialogs import SampleStageDialog
+    from easyebl.litho.settings import SAMPLE_STAGES
+
+    assert set(SAMPLE_STAGES) == {"15mm Hitachi mount", "40mm Hitachi mount", "150mm Wafer mount"}
+    item = win.view._sample_stage
+
+    def circle():
+        x, y = item.xData, item.yData
+        if x is None or not len(x):
+            return None
+        cx, cy = (x.max() + x.min()) / 2, (y.max() + y.min()) / 2
+        return cx, cy, x.max() - x.min()
+
+    assert win.a_show_stage.isChecked() and win.settings.sample_stage == "15mm Hitachi mount"
+    assert circle() == pytest.approx((60000.0, 25000.0, 15000.0))
+    plan_before = [p.fields for p in (win.plans or win.replan())]
+    win.set_sample_stage("150mm Wafer mount")
+    assert circle() == pytest.approx((60000.0, 25000.0, 150000.0))
+    assert [p.fields for p in win.replan()] == plan_before  # no effect on exposure
+    win.a_show_stage.setChecked(False)
+    assert circle() is None and not win.settings.show_stage
+    win.a_show_stage.setChecked(True)
+    assert circle()[2] == pytest.approx(150000.0)
+    # the dialog: None hides it
+    d = win.sample_stage_dialog(exec_=False)
+    qtbot.addWidget(d)
+    assert d.buttons["150mm Wafer mount"].isChecked() and d.buttons[""].text() == "None"
+    monkeypatch.setattr(SampleStageDialog, "exec", lambda dlg: (dlg.buttons[""].setChecked(True),
+                                                                 QtWidgets.QDialog.Accepted)[1])
+    win.sample_stage_dialog()
+    assert win.settings.sample_stage == "" and circle() is None
+    # kept in the settings file
+    win.set_sample_stage("40mm Hitachi mount")
+    again = LithoSettings.load(win.settings.path)
+    assert again.sample_stage == "40mm Hitachi mount" and again.show_stage

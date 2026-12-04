@@ -61,8 +61,8 @@ window of the program, which runs in the foreground:
     the full names in the tool tips), **Auto C/B** (the SEM's ABC), Crosshair, Scan line, Field inset,
     **Corrected View**, Advanced…, Full screen;
   - *EDS*: the electron-image tools Pan, Point, Rectangle, Ellipse, Line, Map area;
-  - *Lithography*: Zoom to pattern, Move pattern, Move stage, Color by Field, Color by Dose,
-    Writing order, Show dots.
+  - *Lithography*: Zoom to pattern, Move pattern, Move stage, Show Stage, Color by Field, Color by
+    Dose, Writing order, Show dots.
 * **Left – the microscope**: *Column* (one HV ON / OFF button, exposure field size and
   magnification, focus and stigmator, beam current, SEM display), *Stage* (STOP ALL AXES,
   position – X / Y / Z on one row, R / T on the next –, jog, and the lithography's **Stage
@@ -502,6 +502,10 @@ image*).  It shows:
   order they are written) and the **exposure points** themselves (*Show dots*: once the plot is zoomed in
   to 50 × 50 µm or less, only the points in the region shown – computed again as it moves; above
   400 000 points every n-th is drawn);
+- the **sample stage** (*Show Stage*, on by default): the mount as a thin grey circle, centred where
+  it is under the beam – stage (60 mm, 25 mm).  *Stage → Sample stage…* chooses it: 15mm Hitachi
+  mount (default), 40mm Hitachi mount, 150mm Wafer mount (all round) or none; kept in litho.json.
+  Display only: no effect on exposure, and not part of *Zoom to all*;
 - the alignment markers (Global: magenta, Local: cyan);
 - the named stage positions, and the stage with its current field of view: the full deflection
   field (green) and, when the SEM imaging window scans a reduced or shifted area, that area (red).

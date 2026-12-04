@@ -318,6 +318,9 @@ class StageView(pg.PlotWidget):
                                      symbolBrush=pg.mkBrush(90, 190, 255, 200), pxMode=True)
         self._dots.setZValue(-1)
         self.addItem(self._dots)
+        self._sample_stage = pg.PlotDataItem(pen=pg.mkPen((160, 160, 160, 170), width=1))  # the mount
+        self._sample_stage.setZValue(-10)  # under everything
+        self.addItem(self._sample_stage)
         self.dots_note = ""
         self._dots_live = False  # the dots drawn now (Show dots on and zoomed in to DOTS_ZOOM_UM)
         self._dot_fields: list = []  # (stage box, pattern, params, chip map, CCS centre) of every written field
@@ -841,6 +844,16 @@ class StageView(pg.PlotWidget):
             self._stage.clear()
         else:
             self._stage.setData(pos=[np.asarray(pos, float)])
+
+    def set_sample_stage(self, centre=None, diameter_um: float | None = None) -> None:
+        """The sample stage (mount) as a thin grey circle at *centre* (stage µm) – display only (None:
+        hidden).  Not part of Zoom to all."""
+        if centre is None or not diameter_um:
+            self._sample_stage.clear()
+            return
+        t = np.linspace(0.0, 2.0 * np.pi, 361)
+        r = diameter_um / 2.0
+        self._sample_stage.setData(centre[0] + r * np.cos(t), centre[1] + r * np.sin(t))
 
     def zoom_all(self) -> None:
         items = [i for i in (self._plan_fov, self._patterns, self._warn, self._selected, self._selected_warn, self._fov, self._positions,

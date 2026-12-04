@@ -169,6 +169,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.set_schedule(self.schedule)
         self._set_running_ui(False)
         self._orient()
+        self.update_sample_stage()
         self._positions_changed()
         self._tick()
         self.resize(1500, 950)
@@ -245,6 +246,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         act(m, "Go to the selected step's first field", self.goto_selected_field)
         act(m, "Add the stage position to Stage Positions…", self.tab_positions.add_current)
         m.addSeparator()
+        act(m, "Sample stage…", lambda: self.sample_stage_dialog())
         act(m, "Stage settings…", self.edit_axes)
 
     def _make_toolbar(self):
@@ -269,6 +271,10 @@ class LithoWindow(QtWidgets.QMainWindow):
                                   "the stage (Ctrl+M)", lambda: self.move_chip_dialog())
         self.a_move_stage = act("move_stage", "Move stage", "move the stage to a position, a marker or a stage "
                                 "position", lambda: self.move_stage_dialog())
+        self.a_show_stage = act("sample_stage", "Show Stage", "outline the sample stage (mount) in grey – "
+                                "Stage → Sample stage… chooses it; display only", None, True)
+        self.a_show_stage.setChecked(bool(self.settings.show_stage))
+        self.a_show_stage.toggled.connect(self._show_stage_toggled)
         tb.addSeparator()
         self.a_color_field = act("color_field", "Color by Field", "each field's patterns in a colour of its own",
                                  lambda on: self._color_mode("field", on), True)
@@ -1016,6 +1022,43 @@ class LithoWindow(QtWidgets.QMainWindow):
             h = plans[i].field_um * 0.6
             self.view.getPlotItem().getViewBox().setRange(xRange=(t[:, 0].min() - h, t[:, 0].max() + h),
                                                           yRange=(t[:, 1].min() - h, t[:, 1].max() + h))
+
+    def _show_stage_toggled(self, on: bool) -> None:
+        self.settings.show_stage = bool(on)
+        self._save_settings_quietly()
+        self.update_sample_stage()
+
+    def update_sample_stage(self) -> None:
+        """Draw the chosen sample stage (Show Stage on), centred at the stage position it is under the
+        beam at – display only."""
+        from ..settings import SAMPLE_STAGE_CENTRE_UM, SAMPLE_STAGES
+
+        d = SAMPLE_STAGES.get(self.settings.sample_stage)
+        on = self.a_show_stage.isChecked() if hasattr(self, "a_show_stage") else self.settings.show_stage
+        self.view.set_sample_stage(SAMPLE_STAGE_CENTRE_UM if on and d else None, d * 1000.0 if d else None)
+
+    def sample_stage_dialog(self, exec_: bool = True):
+        """Stage → Sample stage…: the mount outlined by Show Stage (or none)."""
+        from .dialogs import SampleStageDialog
+
+        d = SampleStageDialog(self.settings.sample_stage, self)
+        if not exec_:
+            return d
+        if d.exec() == QtWidgets.QDialog.Accepted:
+            self.set_sample_stage(d.value())
+        return d
+
+    def set_sample_stage(self, name: str) -> None:
+        self.settings.sample_stage = name or ""
+        self._save_settings_quietly()
+        self.log(f"sample stage: {name or 'none'}")
+        self.update_sample_stage()
+
+    def _save_settings_quietly(self) -> None:
+        try:
+            self.settings.save()
+        except OSError as e:
+            self.log(f"settings not saved: {e}")
 
     def _orient(self):
         self.view.set_orientation(self.axes, self.a_as_sem.isChecked())

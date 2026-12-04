@@ -7,7 +7,42 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..coords import StageAxes
 from .tabs import _selected_row, _spin, _table
 
-__all__ = ["StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
+__all__ = ["SampleStageDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
+
+
+class SampleStageDialog(QtWidgets.QDialog):
+    """The sample stage (mount) Show Stage outlines – one of :data:`~easyebl.litho.settings.SAMPLE_STAGES`
+    or none.  Display only: no effect on exposure."""
+
+    def __init__(self, current: str = "", parent=None):
+        super().__init__(parent)
+        from ..settings import SAMPLE_STAGE_CENTRE_UM, SAMPLE_STAGES
+
+        self.setWindowTitle("Sample stage")
+        cx, cy = SAMPLE_STAGE_CENTRE_UM
+        info = QtWidgets.QLabel(f"Show Stage (toolbar) outlines the mount in grey; its centre is under the beam "
+                                f"at stage ({cx / 1000:g} mm, {cy / 1000:g} mm).  Display only: no effect on "
+                                "exposure.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#9aa")
+        self.group = QtWidgets.QButtonGroup(self)
+        self.buttons = {}
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(info)
+        for name, label in [("", "None")] + [(n, f"{n}  (⌀ {d:g} mm)") for n, d in SAMPLE_STAGES.items()]:
+            b = QtWidgets.QRadioButton(label)
+            self.group.addButton(b)
+            self.buttons[name] = b
+            lay.addWidget(b)
+        self.buttons.get(current, self.buttons[""]).setChecked(True)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def value(self) -> str:
+        """The chosen mount's name ("": none)."""
+        return next((n for n, b in self.buttons.items() if b.isChecked()), "")
 
 
 class StageAxesDialog(QtWidgets.QDialog):

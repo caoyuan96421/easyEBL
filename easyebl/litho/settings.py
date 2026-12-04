@@ -26,7 +26,7 @@ import os
 from .beamcal import BeamCalibration
 from .fieldcal import Condition, FieldCalConfig, FieldCalResult
 
-__all__ = ["LithoSettings", "StagePosition", "FieldSize", "DEFAULT_FIELD_SIZES", "default_litho_settings_path",
+__all__ = ["SAMPLE_STAGES", "SAMPLE_STAGE_CENTRE_UM", "LithoSettings", "StagePosition", "FieldSize", "DEFAULT_FIELD_SIZES", "default_litho_settings_path",
            "CALIBRATION", "FARADAY", "ROLE_NAMES"]
 
 CALIBRATION = "calibration"
@@ -72,6 +72,12 @@ class FieldSize:
     @classmethod
     def from_dict(cls, d: dict) -> "FieldSize":
         return cls(d["name"], d["magnification"], d["wd_mm"])
+
+
+#: the sample stages (mounts) the Litho window can outline: {name: diameter (mm)} – all round
+SAMPLE_STAGES: dict = {"15mm Hitachi mount": 15.0, "40mm Hitachi mount": 40.0, "150mm Wafer mount": 150.0}
+#: the stage position (µm) a mount's centre is under the beam at
+SAMPLE_STAGE_CENTRE_UM: tuple = (60000.0, 25000.0)
 
 
 def DEFAULT_FIELD_SIZES() -> list:  # noqa: N802 - a fresh list each time
@@ -130,6 +136,8 @@ class LithoSettings:
     fieldcals: dict = field(default_factory=dict)  # {field size name: FieldCalResult}
     fieldcal_config: FieldCalConfig = field(default_factory=FieldCalConfig)
     last_dir: str = ""
+    sample_stage: str = "15mm Hitachi mount"  # the mount outlined in the Litho window ("": none)
+    show_stage: bool = True  # Show Stage (toolbar)
     path: str = field(default="", repr=False, compare=False)
     #: {field size: WD1} focused by hand this session (not saved; else the nominal WD)
     wd1_session: dict = field(default_factory=dict, repr=False, compare=False)
@@ -313,7 +321,8 @@ class LithoSettings:
                 "field_size": self.field_size,
                 "fieldcals": {k: v.to_dict() for k, v in self.fieldcals.items()},
                 "fieldcal_config": self.fieldcal_config.to_dict(),
-                "last_dir": self.last_dir}
+                "last_dir": self.last_dir,
+                "sample_stage": self.sample_stage, "show_stage": self.show_stage}
 
     @classmethod
     def load(cls, path: str | None = None) -> "LithoSettings":
@@ -332,7 +341,9 @@ class LithoSettings:
                 ("field_size", str),
                 ("fieldcals", lambda v: {str(k): FieldCalResult.from_dict(c) for k, c in v.items()}),
                 ("fieldcal_config", FieldCalConfig.from_dict),
-                ("last_dir", str)):
+                ("last_dir", str),
+                ("sample_stage", lambda v: str(v) if str(v) in SAMPLE_STAGES else ""),
+                ("show_stage", bool)):
             if key in d:
                 try:  # as stored: the sync to the selected field size comes after the migration below
                     object.__setattr__(s, key, fn(d[key]))

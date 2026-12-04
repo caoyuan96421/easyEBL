@@ -295,6 +295,13 @@ def _move_stage(p):
     _arrow(p, 21, 16, 29, 16)
 
 
+def _sample_stage(p):
+    _pen(p, QtGui.QColor(170, 170, 170), 1.4)
+    p.drawEllipse(QtCore.QPointF(16, 16), 12, 12)
+    _pen(p, FG, 1.2)
+    p.drawRect(QtCore.QRectF(12, 12, 8, 8))
+
+
 def _color_field(p):
     p.setPen(QtCore.Qt.NoPen)
     for (x, y), c in zip(((4, 4), (17, 4), (4, 17), (17, 17)),
@@ -341,7 +348,7 @@ _DRAW = {
     "scan_line": _scan_line, "inset": _inset, "advanced": _advanced, "full_screen": _full_screen, "column": _column,
     "pan": _pan, "point": _point, "rect": _rect, "ellipse": _ellipse, "line": _line, "map": _map,
     "zoom_in": _zoom_in, "zoom_out": _zoom_out, "zoom_pattern": _zoom_pattern,
-    "move_pattern": _move_pattern, "move_stage": _move_stage, "color_field": _color_field,
+    "move_pattern": _move_pattern, "move_stage": _move_stage, "sample_stage": _sample_stage, "color_field": _color_field,
     "color_dose": _color_dose, "order": _order, "dots": _dots,
 }
 NAMES = tuple(_DRAW)
