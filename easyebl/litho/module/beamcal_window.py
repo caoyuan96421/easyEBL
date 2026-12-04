@@ -42,7 +42,7 @@ class BeamCalWindow(QtWidgets.QDialog):
         self._img = pg.ImageItem(axisOrder="row-major", autoDownsample=True)
         self._vb.addItem(self._img)
         self.image.setMinimumSize(320, 320)
-        self.image_hint = QtWidgets.QLabel("wheel: zoom · drag: pan · right click: View All")
+        self.image_hint = QtWidgets.QLabel("Wheel: zoom · drag: pan · right click: View All")
         self.image_hint.setStyleSheet("color:#9aa")
 
         self.numbers = QtWidgets.QLabel()
@@ -120,7 +120,7 @@ class BeamCalWindow(QtWidgets.QDialog):
                             f"{field_um:.4g} µm · {pixels} × {pixels} px ({field_um / max(1, pixels) * 1e3:.0f} nm)")
         self.bar.setRange(0, 0)
         self.bar.show()
-        self.step.setText("moving to the grid sample, then imaging the whole field…")
+        self.step.setText("Moving to the grid sample, then imaging the whole field…")
         self.step.setStyleSheet("")
         self._img.clear()
         self.results.hide()
@@ -131,7 +131,7 @@ class BeamCalWindow(QtWidgets.QDialog):
         lo, hi = np.percentile(img[:: max(1, img.shape[0] // 512), :: max(1, img.shape[1] // 512)], (0.5, 99.5))
         self._img.setImage(img, levels=(float(lo), float(hi)))
         self._vb.autoRange(padding=0)
-        self.step.setText("fitting the grid…")
+        self.step.setText("Fitting the grid…")
 
     def failed(self, message: str) -> None:
         self.awaiting = False
@@ -156,7 +156,7 @@ class BeamCalWindow(QtWidgets.QDialog):
                                                            if self.awaiting else ""))
             self.step.setStyleSheet("color:#f77")
         else:
-            self.step.setText("measured: Accept to keep it for this condition, Discard to drop it"
+            self.step.setText("Measured: Accept to keep it for this condition, Discard to drop it"
                               if self.awaiting else "measured")
             self.step.setStyleSheet("color:#5d5")
         self._fill(res)
@@ -175,15 +175,15 @@ class BeamCalWindow(QtWidgets.QDialog):
         rows = [
             row("X scale", f"{res.sx:.6f}", f"{(res.sx - 1) * 1e6:+.0f} ppm"),
             row("Y scale", f"{res.sy:.6f}", f"{(res.sy - 1) * 1e6:+.0f} ppm"),
-            row("shear", f"{res.shear * 1e3:+.3f} mrad"),
-            row("pincushion k", f"{res.k:+.3e} µm⁻²", "barrel" if res.k < 0 else "pincushion" if res.k > 0 else ""),
-            row("distortion at the corner", f"{edge * 1e3:+.0f} nm"),
-            row("fit rms", f"{res.rms_um * 1e3:.1f} nm"),
-            row("worst residual", f"{res.max_um * 1e3:.1f} nm"),
-            row("image used", f"{res.used * 100:.0f} %", "edges are left out"),
-            row("<i>grid rotation</i>", f"{res.rotation_mrad:+.2f} mrad", "not used"),
-            row("<i>grid shift</i>", f"({res.shift_um[0]:+.3f}, {res.shift_um[1]:+.3f}) µm", "not used"),
-            row("grid pitch", f"{res.pitch_um:g} µm"),
+            row("Shear", f"{res.shear * 1e3:+.3f} mrad"),
+            row("Pincushion k", f"{res.k:+.3e} µm⁻²", "barrel" if res.k < 0 else "pincushion" if res.k > 0 else ""),
+            row("Distortion at the corner", f"{edge * 1e3:+.0f} nm"),
+            row("Fit rms", f"{res.rms_um * 1e3:.1f} nm"),
+            row("Worst residual", f"{res.max_um * 1e3:.1f} nm"),
+            row("Image used", f"{res.used * 100:.0f} %", "edges are left out"),
+            row("<i>Grid rotation</i>", f"{res.rotation_mrad:+.2f} mrad", "not used"),
+            row("<i>Grid shift</i>", f"({res.shift_um[0]:+.3f}, {res.shift_um[1]:+.3f}) µm", "not used"),
+            row("Grid pitch", f"{res.pitch_um:g} µm"),
         ]
         cond = res.condition.describe() if res.condition is not None else "?"
         self.numbers.setText("<table>" + "".join(rows) + "</table>"
@@ -203,7 +203,7 @@ class BeamCalWindow(QtWidgets.QDialog):
         self._dots.setData(pos=x)
         sq = np.array([[-h, -h], [h, -h], [h, h], [-h, h], [-h, -h]])
         self._field.setData(sq[:, 0], sq[:, 1])
-        self.plot_title.setText(f"beam position error (scale, shear, pincushion): largest {mx * 1e3:.0f} nm, "
+        self.plot_title.setText(f"Beam position error (scale, shear, pincushion): largest {mx * 1e3:.0f} nm, "
                                 f"drawn × {scale:.3g}")
         self.plot.autoRange()
 
@@ -213,8 +213,8 @@ class BeamCalWindow(QtWidgets.QDialog):
             return
         self.awaiting = False
         over = ok and getattr(self.result, "problem", None) is not None
-        self.step.setText(("used anyway (override): in use for this condition" if over
-                           else "accepted: in use for this condition") if ok else "discarded")
+        self.step.setText(("Used anyway (override): in use for this condition" if over
+                           else "Accepted: in use for this condition") if ok else "Discarded")
         self.step.setStyleSheet("color:#5d5" if ok else "color:#fb4")
         self._buttons("done")
         self.decided.emit(bool(ok))
@@ -222,7 +222,7 @@ class BeamCalWindow(QtWidgets.QDialog):
     def cancel(self) -> None:
         if self.awaiting:
             self.awaiting = False
-            self.step.setText("aborted")
+            self.step.setText("Aborted")
             self._buttons("done")
 
     def closeEvent(self, ev):  # noqa: N802

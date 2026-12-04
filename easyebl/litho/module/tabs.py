@@ -281,8 +281,8 @@ class StagePositionsTab(QtWidgets.QWidget):
         name = QtWidgets.QLineEdit(self.settings.unique_name())
         x, y = _spin(0, 0, 1e6, 2), _spin(0, 0, 1e6, 2)
         dz = _spin(0, -1e6, 1e6, 1)
-        dz.setToolTip("its Z relative to the calibration sample's (µm, positive away from the gun)")
-        f.addRow("name", name)
+        dz.setToolTip("Its Z relative to the calibration sample's (µm, positive away from the gun)")
+        f.addRow("Name", name)
         f.addRow("X", x)
         f.addRow("Y", y)
         f.addRow("ΔZ", dz)
@@ -550,8 +550,8 @@ class HeightDialog(QtWidgets.QDialog):
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#9aa")
         self.mode = QtWidgets.QComboBox()
-        for k, t in (("none", "none: keep the focus"), ("constant", "constant: one WD2"),
-                     ("map", "map: a plane through WD2 at ≥ 3 points")):
+        for k, t in (("none", "None: keep the focus"), ("constant", "Constant: one WD2"),
+                     ("map", "Map: a plane through WD2 at ≥ 3 points")):
             self.mode.addItem(t, k)
         self.mode.setCurrentIndex(max(0, self.mode.findData(self.h.mode)))
         self.mode.currentIndexChanged.connect(self._mode)
@@ -561,7 +561,7 @@ class HeightDialog(QtWidgets.QDialog):
         self.wd_value = _spin(self.h.wd_mm or wd1 or nominal_wd or 15.0, 4, 60, 4, " mm", 0.01)
         self.wd_value.valueChanged.connect(self._typed)
         b_rec = QtWidgets.QPushButton("Record here")
-        b_rec.setToolTip("the WD in focus now (focus on a feature of the chip first, the stage Z at Z_cal)")
+        b_rec.setToolTip("The WD in focus now (focus on a feature of the chip first, the stage Z at Z_cal)")
         b_rec.clicked.connect(self.record_constant)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.wd_value, 1)
@@ -576,10 +576,10 @@ class HeightDialog(QtWidgets.QDialog):
         vm.addWidget(self.table)
         hb = QtWidgets.QHBoxLayout()
         b_add = QtWidgets.QPushButton("Record here")
-        b_add.setToolTip("a point at the stage now, the WD in focus (focus on the chip there first, Z at Z_cal)")
+        b_add.setToolTip("A point at the stage now, the WD in focus (focus on the chip there first, Z at Z_cal)")
         b_add.clicked.connect(self.record_point)
         b_go = QtWidgets.QPushButton("Go to")
-        b_go.setToolTip("move to the selected point (Z_cal), the focus to its WD")
+        b_go.setToolTip("Move to the selected point (Z_cal), the focus to its WD")
         b_go.clicked.connect(self._goto_point)
         b_go.setEnabled(goto is not None)
         b_del = QtWidgets.QPushButton("Delete")
@@ -598,7 +598,7 @@ class HeightDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(intro)
         f = QtWidgets.QFormLayout()
-        f.addRow("mode", self.mode)
+        f.addRow("Mode", self.mode)
         lay.addLayout(f)
         lay.addWidget(self.g_const)
         lay.addWidget(self.g_map)
@@ -648,7 +648,8 @@ class HeightDialog(QtWidgets.QDialog):
             w = wd_far_problem(self.h, self.wd1)
             if w:
                 warn.append(w)
-        self.info.setText(txt + ("".join(f"\n⚠ {w}" for w in warn)))
+        cap = lambda t: t[:1].upper() + t[1:]  # noqa: E731
+        self.info.setText(cap(txt) + ("".join(f"\n⚠ {cap(w)}" for w in warn)))
         self.info.setStyleSheet("color:#fb4" if warn else "")
 
     def _here(self):
@@ -657,14 +658,15 @@ class HeightDialog(QtWidgets.QDialog):
 
         pos, z, wd = self.stage_position(), self.stage_z(), self.wd()
         if pos is None or z is None:
-            self.msg.setText("the stage position is not known (microscope not connected?)")
+            self.msg.setText("The stage position is not known (microscope not connected?)")
             return None
         if wd is None:
-            self.msg.setText("the working distance is not known (microscope not connected?)")
+            self.msg.setText("The working distance is not known (microscope not connected?)")
             return None
         p = z_problem(z, self.z_cal, "the stage")
         if p:
-            self.msg.setText(p.replace("was recorded", "is") if self.z_cal is not None else p)
+            p = p.replace("was recorded", "is") if self.z_cal is not None else p
+            self.msg.setText(p[:1].upper() + p[1:])
             return None
         self.msg.clear()
         return float(pos[0]), float(pos[1]), float(z), float(wd)
@@ -692,7 +694,7 @@ class HeightDialog(QtWidgets.QDialog):
             for r in range(self.table.rowCount()):
                 out.append(tuple(float(self.table.item(r, c).text()) for c in range(3)))
         except (ValueError, AttributeError):
-            self.msg.setText("a point is X, Y in µm and the WD in mm")
+            self.msg.setText("A point is X, Y in µm and the WD in mm")
             return
         self.msg.clear()
         self.h.points = out

@@ -23,9 +23,9 @@ class StageAxesDialog(QtWidgets.QDialog):
             "Devices → Microscope (mirror X: moving the stage to +X moves the image of the sample to +x).")
         text.setWordWrap(True)
         self.tol = _spin(tolerance_um, 0.01, 1000, 2, " µm", 0.1)
-        self.tol.setToolTip("a schedule step fails when the stage reads back farther than this from its target")
+        self.tol.setToolTip("A schedule step fails when the stage reads back farther than this from its target")
         tf = QtWidgets.QFormLayout()
-        tf.addRow("position tolerance", self.tol)
+        tf.addRow("Position tolerance", self.tol)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -45,8 +45,9 @@ class StageAxesDialog(QtWidgets.QDialog):
 class MoveFieldsDialog(QtWidgets.QDialog):
     """Move a chip (its nominal CCS origin, with all its fields): a reference point → a target stage position.
 
-    *anchors*: {key: (label, (x, y) | None)} – e.g. the first field's centre, the centre of the
-    bbox of all fields, marker 1 of the first field with Global Align (None: not available).
+    *anchors*: {key: (label, (x, y) | None)} – e.g. the first field's centre, the pattern centre (of
+    the bounding box of all fields); the "marker" key holds a list ``[(label, (x, y))]`` instead – the
+    chip's Global and Local markers, chosen in a dropdown (empty: not available).
     *stage* / *click*: the current stage position and the clicked plot position (None: unknown).
 
     *Select on screen* (the Move group): the dialog closes with :attr:`PICK` – the window then picks a
@@ -61,8 +62,9 @@ class MoveFieldsDialog(QtWidgets.QDialog):
         self.picked = None if picked is None else (float(picked[0]), float(picked[1]))
         self.anchors = dict(anchors)
         self.anchors["screen"] = ("Select on screen", self.picked)
-        self.targets = {"stage": ("current stage position", stage), "click": ("the clicked position", click),
-                        "abs": ("stage coordinate", None)}
+        self.markers = list(self.anchors["marker"][1] or []) if "marker" in self.anchors else []
+        self.targets = {"stage": ("Current stage position", stage), "click": ("Clicked position", click),
+                        "abs": ("Stage coordinate", None)}
         self.from_group = QtWidgets.QButtonGroup(self)
         self.to_group = QtWidgets.QButtonGroup(self)
         gf = QtWidgets.QGroupBox("Move")
@@ -72,16 +74,32 @@ class MoveFieldsDialog(QtWidgets.QDialog):
             if k == "screen":
                 b = QtWidgets.QRadioButton(label + (f"  ({pt[0]:.2f}, {pt[1]:.2f})" if pt is not None else
                                                     "  (click a point on the stage plot)"))
-                b.setToolTip("pick the reference point on the stage plot: a click snaps to the nearest corner or "
+                b.setToolTip("Pick the reference point on the stage plot: a click snaps to the nearest corner or "
                              "centre of the chip's polygons; Shift-click: the point itself; Esc: back")
                 b.clicked.connect(lambda *_: self.done(self.PICK))  # also when chosen already: pick again
+            elif k == "marker":
+                b = QtWidgets.QRadioButton(label + ("" if self.markers else "  (none)"))
+                b.setEnabled(bool(self.markers))
+                self.marker = QtWidgets.QComboBox()
+                for j, (ml, mp) in enumerate(self.markers):
+                    self.marker.addItem(f"{ml}  ({mp[0]:.2f}, {mp[1]:.2f})", j)
+                self.marker.setEnabled(bool(self.markers))
+                self.marker.currentIndexChanged.connect(lambda *_: self._pick_marker())
+                self.marker.activated.connect(lambda *_: self._pick_marker())
+                self.from_group.addButton(b)
+                self.from_buttons[k] = b
+                hm = QtWidgets.QHBoxLayout()
+                hm.addWidget(b)
+                hm.addWidget(self.marker, 1)
+                lf.addLayout(hm)
+                continue
             else:
                 b = QtWidgets.QRadioButton(label + (f"  ({pt[0]:.2f}, {pt[1]:.2f})" if pt is not None else "  (none)"))
                 b.setEnabled(pt is not None)
             self.from_group.addButton(b)
             self.from_buttons[k] = b
             lf.addWidget(b)
-        gt = QtWidgets.QGroupBox("to")
+        gt = QtWidgets.QGroupBox("To")
         lt = QtWidgets.QVBoxLayout(gt)
         self.to_buttons = {}
         for k, (label, pt) in self.targets.items():
@@ -103,14 +121,18 @@ class MoveFieldsDialog(QtWidgets.QDialog):
             b.toggled.connect(self._update)
         self.ax.valueChanged.connect(self._update)
         self.ay.valueChanged.connect(self._update)
+        if state and 0 <= int(state.get("marker", -1)) < len(self.markers):
+            self.marker.blockSignals(True)
+            self.marker.setCurrentIndex(int(state["marker"]))
+            self.marker.blockSignals(False)
         first = "screen" if self.picked is not None else next(
             (k for k, b in self.from_buttons.items() if k != "screen" and b.isEnabled()), None)
         if (state and self.picked is None and state.get("from") in self.from_buttons
-                and self.anchors[state["from"]][1] is not None):
+                and self.from_buttons[state["from"]].isEnabled() and state["from"] != "screen"):
             first = state["from"]
         if first is not None:
             self.from_buttons[first].setChecked(True)
-            pt = self.anchors[first][1]
+            pt = self._anchor(first)
             self.ax.setValue(pt[0])
             self.ay.setValue(pt[1])
         to = state.get("to") if state else None
@@ -135,14 +157,29 @@ class MoveFieldsDialog(QtWidgets.QDialog):
     def state(self) -> dict:
         """The choices (for opening the dialog again after Select on screen)."""
         return {"from": self._key(self.from_buttons), "to": self._key(self.to_buttons),
-                "abs": (self.ax.value(), self.ay.value())}
+                "abs": (self.ax.value(), self.ay.value()),
+                "marker": self.marker.currentIndex() if self.markers else -1}
 
     def _key(self, buttons: dict) -> str | None:
         return next((k for k, b in buttons.items() if b.isChecked()), None)
 
+    def _anchor(self, k: str):
+        """The reference point of anchor *k* (the marker: the one chosen in the dropdown), or None."""
+        if k == "marker":
+            j = self.marker.currentIndex() if self.markers else -1
+            return self.markers[j][1] if 0 <= j < len(self.markers) else None
+        return self.anchors[k][1]
+
+    def _pick_marker(self) -> None:
+        """A marker chosen in the dropdown: *Selected marker* too."""
+        b = self.from_buttons.get("marker")
+        if b is not None and b.isEnabled() and not b.isChecked():
+            b.setChecked(True)
+        self._update()
+
     def source(self):
         k = self._key(self.from_buttons)
-        return None if k is None else self.anchors[k][1]
+        return None if k is None else self._anchor(k)
 
     def target(self):
         k = self._key(self.to_buttons)
@@ -163,7 +200,7 @@ class MoveFieldsDialog(QtWidgets.QDialog):
         self.ax.setEnabled(self.to_buttons["abs"].isChecked())
         self.ay.setEnabled(self.to_buttons["abs"].isChecked())
         v = self.value()
-        self.shift.setText("the chip origin moves by " + (f"({v[0]:+.3f}, {v[1]:+.3f}) µm" if v else "–"))
+        self.shift.setText("Chip origin moves by " + (f"({v[0]:+.3f}, {v[1]:+.3f}) µm" if v else "–"))
         if hasattr(self, "bb"):
             self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(v is not None)
 
@@ -182,9 +219,9 @@ class MoveStageDialog(QtWidgets.QDialog):
         self.markers = dict(markers or {})
         self.positions = list(positions)
         self.group = QtWidgets.QButtonGroup(self)
-        self.b_click = QtWidgets.QRadioButton("to the clicked position")
-        self.b_marker = QtWidgets.QRadioButton("to a marker of the chip")
-        self.b_position = QtWidgets.QRadioButton("to a stage position")
+        self.b_click = QtWidgets.QRadioButton("To the clicked position")
+        self.b_marker = QtWidgets.QRadioButton("To a marker of the chip")
+        self.b_position = QtWidgets.QRadioButton("To a stage position")
         for b in (self.b_click, self.b_marker, self.b_position):
             self.group.addButton(b)
         self.l_click = QtWidgets.QLabel(self._text(click) if click is not None else "(no click)")
@@ -276,9 +313,9 @@ class MoveStageDialog(QtWidgets.QDialog):
         v = self.value()
         self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(v is not None)
         if v is None:
-            self.info.setText("nothing to move to")
+            self.info.setText("Nothing to move to")
         else:
-            self.info.setText(f"stage → ({v[0]:.2f}, {v[1]:.2f}) µm; Z and the focus stay")
+            self.info.setText(f"Stage → ({v[0]:.2f}, {v[1]:.2f}) µm; Z and the focus stay")
 
 
 def _num(text: str) -> float:
@@ -383,8 +420,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
                 self.C_SX: f"{bc.sx:.7f}" if bc is not None else "NaN",
                 self.C_SY: f"{bc.sy:.7f}" if bc is not None else "NaN",
                 self.C_SHEAR: f"{bc.shear * 1e3:.4f}" if bc is not None else "NaN"}
-        tips = {self.C_ROT: "field calibration: " + (fc.describe(self.axes) if fc is not None else "none (NaN)"),
-                self.C_SX: "beam calibration: " + (bc.describe() if bc is not None else "none (NaN)")}
+        tips = {self.C_ROT: "Field calibration: " + (fc.describe(self.axes) if fc is not None else "none (NaN)"),
+                self.C_SX: "Beam calibration: " + (bc.describe() if bc is not None else "none (NaN)")}
         tips[self.C_SY] = tips[self.C_SHEAR] = tips[self.C_SX]
         for c, v in vals.items():
             it = self.table.item(r, c)
@@ -417,16 +454,16 @@ class FieldSizesDialog(QtWidgets.QDialog):
                 mag = int(float(self.table.item(r, 1).text()))
                 wd = float(self.table.item(r, 2).text())
             except (ValueError, AttributeError) as e:
-                raise ValueError(f"row {r + 1}: a name, a whole magnification and a WD in mm") from e
+                raise ValueError(f"Row {r + 1}: a name, a whole magnification and a WD in mm") from e
             if mag not in MAGNIFICATIONS:
-                raise ValueError(f"row {r + 1}: ×{mag} is not a magnification the SEM accepts")
+                raise ValueError(f"Row {r + 1}: ×{mag} is not a magnification the SEM accepts")
             try:
                 out.append(FieldSize(name, mag, wd))
             except ValueError as e:
-                raise ValueError(f"row {r + 1}: {e}") from e
+                raise ValueError(f"Row {r + 1}: {e}") from e
         names = [f.name for f in out]
         if len(set(names)) != len(names):
-            raise ValueError("two field sizes have the same name")
+            raise ValueError("Two field sizes have the same name")
         return out
 
     def _cell(self, r: int, c: int) -> tuple[bool, float]:
@@ -435,7 +472,7 @@ class FieldSizesDialog(QtWidgets.QDialog):
         try:
             v = _num(it.text())
         except ValueError as e:
-            raise ValueError(f"row {r + 1}: {self.COLS[c]} is a number or NaN") from e
+            raise ValueError(f"Row {r + 1}: {self.COLS[c]} is a number or NaN") from e
         return it.text().strip() != (it.data(self._BASE) or ""), v
 
     def calibrations(self) -> tuple[dict, list]:
@@ -489,9 +526,9 @@ class FieldSizesDialog(QtWidgets.QDialog):
                 bcs = [b for b in bcs if id(b) not in ids]
                 continue
             if any(math.isnan(v) for v in (sx, sy, sh)):
-                raise ValueError(f"row {r + 1}: type the beam sx, sy and shear together (or NaN in all three)")
+                raise ValueError(f"Row {r + 1}: type the beam sx, sy and shear together (or NaN in all three)")
             if not (sx > 0 and sy > 0):
-                raise ValueError(f"row {r + 1}: the beam sx and sy are above 0")
+                raise ValueError(f"Row {r + 1}: the beam sx and sy are above 0")
             base = same[-1] if same else BeamCalibration(condition=cond, field_um=field_um)
             new = replace(base, sx=sx, sy=sy, shear=sh * 1e-3, typed=True)
             bcs = [b for b in bcs if id(b) not in ids] + [new]
@@ -554,13 +591,13 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
         pos.currentIndexChanged.connect(lambda _: (setattr(self.cfg, "position", pos.currentData() or ""),
                                                    self._update()))
         self.position = pos
-        f.addRow("at", pos)
+        f.addRow("At", pos)
         pat = QtWidgets.QComboBox()
         pat.addItem("3 × 3 grid (9 images)", "grid")
-        pat.addItem("cross (5 images)", "cross")
+        pat.addItem("Cross (5 images)", "cross")
         pat.setCurrentIndex(max(0, pat.findData(self.cfg.pattern)))
         pat.currentIndexChanged.connect(lambda _: setattr(self.cfg, "pattern", pat.currentData()))
-        f.addRow("stage shifts", pat)
+        f.addRow("Stage shifts", pat)
 
         def spin(label, name, scale=1.0, **kw):
             w = _spin(getattr(self.cfg, name) * scale, **kw)
@@ -568,29 +605,29 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
             f.addRow(label, w)
             return w
 
-        spin("shift", "step_fraction", 100.0, lo=1, hi=45, decimals=1, suffix=" % of the field", step=5)
-        spin("image width", "image_fraction", 100.0, lo=10, hi=100, decimals=0, suffix=" % of the field", step=5)
+        spin("Shift", "step_fraction", 100.0, lo=1, hi=45, decimals=1, suffix=" % of the field", step=5)
+        spin("Image width", "image_fraction", 100.0, lo=10, hi=100, decimals=0, suffix=" % of the field", step=5)
         px = QtWidgets.QComboBox()
         for n in (128, 256, 512, 1024):
             px.addItem(f"{n} × {n}", n)
         px.setCurrentIndex(max(0, px.findData(self.cfg.image_px)))
         px.currentIndexChanged.connect(lambda _: setattr(self.cfg, "image_px", int(px.currentData())))
-        f.addRow("image", px)
+        f.addRow("Image", px)
         fr = QtWidgets.QSpinBox()
         fr.setRange(1, 64)
         fr.setValue(int(self.cfg.frames))
         fr.valueChanged.connect(lambda v: setattr(self.cfg, "frames", int(v)))
-        f.addRow("frames averaged", fr)
-        spin("settle after a move", "settle_s", lo=0, hi=60, decimals=2, suffix=" s", step=0.1)
-        spin("refuse a fit worse than", "max_residual_px", lo=0.1, hi=50, decimals=1, suffix=" px", step=0.5)
-        dn = spin("de-noise", "denoise_px", lo=0, hi=20, decimals=1, suffix=" px", step=0.5)
-        dn.setSpecialValueText("off")
+        f.addRow("Frames averaged", fr)
+        spin("Settle after a move", "settle_s", lo=0, hi=60, decimals=2, suffix=" s", step=0.1)
+        spin("Refuse a fit worse than", "max_residual_px", lo=0.1, hi=50, decimals=1, suffix=" px", step=0.5)
+        dn = spin("De-noise", "denoise_px", lo=0, hi=20, decimals=1, suffix=" px", step=0.5)
+        dn.setSpecialValueText("Off")
         dn.setToolTip("Gaussian low-pass (σ) before matching: about the size of the feature's detail; more for "
                       "noisier images")
-        bg = spin("flatten (background)", "background_fraction", 100.0, lo=0, hi=50, decimals=1,
+        bg = spin("Flatten (background)", "background_fraction", 100.0, lo=0, hi=50, decimals=1,
                   suffix=" % of the image", step=2.5)
-        bg.setSpecialValueText("off")
-        wh = spin("whitening", "whitening", lo=0, hi=1, decimals=2, suffix="", step=0.1)
+        bg.setSpecialValueText("Off")
+        wh = spin("Whitening", "whitening", lo=0, hi=1, decimals=2, suffix="", step=0.1)
         wh.setToolTip("1: pure phase correlation; lower is more robust on noisy, low-contrast images")
         self.bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         self.bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Measure")

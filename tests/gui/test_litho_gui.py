@@ -333,12 +333,20 @@ def test_move_chip(win, demo, qtbot, monkeypatch):
     a = win.anchors("Demo chip")
     assert a["origin"][1] == ORIGIN and a["first"][1] == ORIGIN
     assert a["bbox"][1] == pytest.approx((4900.0, 4900.0))  # 3 × 3 fields, first at the top left in CCS; X mirrored
-    assert a["marker"][1] == pytest.approx((5045.0, 4955.0))  # Global marker 1 = CCS (−45, −45)
+    assert a["bbox"][0] == "Pattern centre" and a["marker"][0] == "Selected marker"
+    marks = a["marker"][1]  # every Global and Local marker of the chip
+    assert marks[0][0].startswith("Step ") and " Global 1 " in marks[0][0]
+    assert marks[0][1] == pytest.approx((5045.0, 4955.0))  # Global marker 1 = CCS (−45, −45)
     win.hw.stage = win.hw.readback = np.array([7000.0, 6000.0])
     d = MoveFieldsDialog(a, win.hw.stage_position(), click=(100.0, 200.0))
     qtbot.addWidget(d)
     assert d.from_buttons["origin"].isChecked() and d.to_buttons["click"].isChecked()
     assert d.value() == (-4900.0, -4800.0)
+    assert d.marker.count() == len(marks) and d.from_buttons["marker"].isEnabled()
+    if len(marks) > 1:  # choosing in the dropdown selects "Selected marker"
+        d.marker.setCurrentIndex(1)
+        assert d.from_buttons["marker"].isChecked() and d.source() == pytest.approx(marks[1][1])
+        assert d.state()["marker"] == 1
 
     def fake_exec(dlg):
         dlg.from_buttons["bbox"].setChecked(True)
@@ -416,6 +424,25 @@ def test_move_dialog_select_on_screen_state(qtbot):
     d3 = MoveFieldsDialog(a, (100.0, 50.0), state=st)  # Esc before any pick: as it was
     qtbot.addWidget(d3)
     assert d3.from_buttons["origin"].isChecked() and d3.to_buttons["abs"].isChecked()
+
+
+def test_move_dialog_selected_marker_dropdown(qtbot):
+    from easyebl.litho.module.dialogs import MoveFieldsDialog
+
+    marks = [("Step 4 Global 1", (1.0, 1.0)), ("Step 4 Local 2", (5.0, 7.0))]
+    a = {"origin": ("Chip origin", (0.0, 0.0)), "marker": ("Selected marker", marks)}
+    d = MoveFieldsDialog(a, (10.0, 10.0))
+    qtbot.addWidget(d)
+    d.to_buttons["stage"].setChecked(True)
+    assert d.from_buttons["origin"].isChecked() and d.marker.count() == 2
+    d.marker.setCurrentIndex(1)
+    assert d.from_buttons["marker"].isChecked() and d.value() == (5.0, 3.0)
+    d2 = MoveFieldsDialog(a, (10.0, 10.0), state=d.state())  # reopened (Select on screen, Esc): as it was
+    qtbot.addWidget(d2)
+    assert d2.from_buttons["marker"].isChecked() and d2.marker.currentIndex() == 1
+    empty = MoveFieldsDialog({"origin": ("Chip origin", (0.0, 0.0)), "marker": ("Selected marker", [])}, (1.0, 1.0))
+    qtbot.addWidget(empty)
+    assert not empty.from_buttons["marker"].isEnabled() and "(none)" in empty.from_buttons["marker"].text()
 
 
 def _beam_schedule(win):
@@ -993,8 +1020,8 @@ def test_move_stage_dialog(win, demo, qtbot, monkeypatch):
     assert win.open_schedule(demo["schedule"])
     win.set_chip_height("Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC))
     click, markers, positions = win.stage_targets((4980.0, 5010.0))
-    assert click == ("the clicked position (chip Demo chip)", (4980.0, 5010.0))  # X / Y only
-    assert win.stage_targets((100.0, 100.0))[0] == ("the clicked position", (100.0, 100.0))  # off the chip
+    assert click == ("Clicked position (chip Demo chip)", (4980.0, 5010.0))  # X / Y only
+    assert win.stage_targets((100.0, 100.0))[0] == ("Clicked position", (100.0, 100.0))  # off the chip
     ms = markers["Demo chip"]
     assert len(ms) == 2 + 9 and ms[0][1] == pytest.approx((5045.0, 4955.0)) and len(ms[0]) == 2  # X mirrored
     assert [p[0] for p in positions] == [CAL_NAME, "Faraday cup"] and positions[1][1] == (4700.0, 5000.0)

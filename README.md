@@ -676,7 +676,8 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   eye: the plot, the field targets and the marker predictions follow at once (saved with the
   schedule); after a Global Align they show the measured map in green, and editing one (confirmed)
   replaces it, starting from the measured values –, the alignment, the height, a note; *Add chip* (at the stage), *Origin = stage*, *Move…* (a reference point – the origin,
-  the first field centre, the bounding-box centre, Global marker 1 or *Select on screen* – to the
+  the first field centre, the pattern centre, *Selected marker* (any Global or Local marker of the
+  chip, from a dropdown) or *Select on screen* – to the
   stage, a click or a typed position; *Select on screen* closes the dialog for a click on the stage
   plot that snaps to the nearest corner or centre of the chip's polygons, as marker picking does
   (Shift-click: the point itself; Esc: back), then opens it again with that point), *Reset alignment*, *Height…* (focus kept, one WD2 or a WD2x map: *Record

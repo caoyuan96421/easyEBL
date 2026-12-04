@@ -755,13 +755,33 @@ class LithoWindow(QtWidgets.QMainWindow):
             ys = [f[1][1] for f in flds]
             h = max(f[2] for f in flds)
             box = ((min(xs) - h + max(xs) + h) / 2.0, (min(ys) - h + max(ys) + h) / 2.0)
-        e = next((op for op in self.schedule.exposures if op.chip == name and op.global_align and op.global_markers),
-                 None)
-        mark = tuple(float(v) for v in g.to_scs(np.asarray(e.global_markers[0], float))) if e else None
-        return {"origin": ("the chip origin (CCS 0, 0)", o),
-                "first": ("the first field centre", first),
-                "bbox": ("the centre of the bounding box of the chip's fields", box),
-                "marker": ("Global Align marker 1", mark)}
+        return {"origin": ("Chip origin (CCS 0, 0)", o),
+                "first": ("First field centre", first),
+                "bbox": ("Pattern centre", box),
+                "marker": ("Selected marker", self._chip_markers(name))}
+
+    def _chip_markers(self, name: str) -> list:
+        """The Global and Local markers of the chip's Exposures (with alignment on), once each:
+        ``(label, (x, y))`` stage µm through the chip's present map."""
+        chip = self.schedule.chip(name)
+        if chip is None:
+            return []
+        g = self.chips.get(name) or chip.nominal(self.axes)
+        out, seen = [], set()
+        for i, op in enumerate(self.schedule.operations):
+            if not isinstance(op, Exposure) or op.chip != name:
+                continue
+            for kind, pts, on in (("Global", op.global_markers, op.global_align),
+                                  ("Local", op.local_markers, op.local_align)):
+                for j, m in enumerate(pts if on else []):
+                    key = (round(float(m[0]), 4), round(float(m[1]), 4))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    scs = g.to_scs(np.asarray(m, float))
+                    out.append((f"Step {i + 1} {kind} {j + 1} (CCS {m[0]:.1f}, {m[1]:.1f})",
+                                (float(scs[0]), float(scs[1]))))
+        return out
 
     def move_chip_dialog(self, name: str | None = None, click=None, picked=None, state: dict | None = None) -> bool:
         """Move pattern…: True when the chip moved.  *Select on screen* closes the dialog, picks the
@@ -826,31 +846,14 @@ class LithoWindow(QtWidgets.QMainWindow):
         click_t = None
         if click is not None:
             cx, cy = float(click[0]), float(click[1])
-            label = "the clicked position"
+            label = "Clicked position"
             for chip in self.schedule.chips:  # on a chip: in a field of its Exposures
                 fields = self._chip_fields_scs(chip.name)
                 if any(abs(cx - c[0]) <= half and abs(cy - c[1]) <= half for _, c, half in fields):
-                    label = f"the clicked position (chip {chip.name})"
+                    label = f"Clicked position (chip {chip.name})"
                     break
             click_t = (label, (cx, cy))
-        markers = {}
-        for chip in self.schedule.chips:
-            g = self.chips.get(chip.name) or chip.nominal(self.axes)
-            out, seen = [], set()
-            for i, op in enumerate(self.schedule.operations):
-                if not isinstance(op, Exposure) or op.chip != chip.name:
-                    continue
-                for kind, pts, on in (("Global", op.global_markers, op.global_align),
-                                      ("Local", op.local_markers, op.local_align)):
-                    for j, m in enumerate(pts if on else []):
-                        key = (round(float(m[0]), 4), round(float(m[1]), 4))
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        scs = g.to_scs(np.asarray(m, float))
-                        out.append((f"step {i + 1} {kind} {j + 1} (CCS {m[0]:.1f}, {m[1]:.1f})",
-                                    (float(scs[0]), float(scs[1]))))
-            markers[chip.name] = out
+        markers = {chip.name: self._chip_markers(chip.name) for chip in self.schedule.chips}
         positions = [(p.name, (p.x, p.y)) for p in self.settings.stage_positions]
         return click_t, markers, positions
 

@@ -58,7 +58,7 @@ class FieldCalWindow(QtWidgets.QDialog):
             it = pg.ImageItem(axisOrder="row-major")
             vb.addItem(it)
             self._img[name] = (vb, it)
-            self.images.addLabel(name, row=1, col=col)
+            self.images.addLabel(name.capitalize(), row=1, col=col)
         self.images.setMinimumHeight(160)
         self.images.setMaximumHeight(230)
 
@@ -90,15 +90,15 @@ class FieldCalWindow(QtWidgets.QDialog):
         self.plot.setBackground((18, 18, 22))
         self.plot.setAspectLocked(True)
         self.plot.showGrid(x=True, y=True, alpha=0.25)
-        self.plot.setLabel("bottom", "image shift x", "µm")
-        self.plot.setLabel("left", "image shift y", "µm")
+        self.plot.setLabel("bottom", "Image shift x", "µm")
+        self.plot.setLabel("left", "Image shift y", "µm")
         self.plot.addLegend(offset=(5, 5))
         self._pred = pg.ScatterPlotItem(symbol="o", size=11, pen=pg.mkPen((150, 150, 170), width=1.5), brush=None,
-                                        name="predicted (stage axes)")
+                                        name="Predicted (stage axes)")
         self._meas = pg.ScatterPlotItem(symbol="+", size=13, pen=pg.mkPen((90, 220, 120), width=2),
-                                        name="measured")
+                                        name="Measured")
         self._res = pg.PlotDataItem(pen=pg.mkPen((255, 120, 80), width=2), connect="pairs",
-                                    name="residual × 100")
+                                    name="Residual × 100")
         for it in (self._pred, self._meas, self._res):
             self.plot.addItem(it)
         self.plot.setMinimumSize(300, 260)
@@ -162,7 +162,7 @@ class FieldCalWindow(QtWidgets.QDialog):
         self.bar.setRange(0, n)
         self.bar.setValue(0)
         self.bar.show()
-        self.step.setText("moving to the calibration position…")
+        self.step.setText("Moving to the calibration position…")
         self.step.setStyleSheet("")
         for _, it in self._img.values():
             it.clear()
@@ -173,7 +173,7 @@ class FieldCalWindow(QtWidgets.QDialog):
     def add_image(self, k: int, n: int, shift, image, reference) -> None:
         self.bar.setRange(0, n)
         self.bar.setValue(k + 1)
-        self.step.setText(f"image {k + 1} / {n}: stage shift ({shift[0]:+.2f}, {shift[1]:+.2f}) µm")
+        self.step.setText(f"Image {k + 1} / {n}: stage shift ({shift[0]:+.2f}, {shift[1]:+.2f}) µm")
         self._img["reference"][1].setImage(np.asarray(reference, float), autoLevels=True)
         self._img["latest"][1].setImage(np.asarray(image, float), autoLevels=True)
         for vb, _ in self._img.values():
@@ -201,7 +201,7 @@ class FieldCalWindow(QtWidgets.QDialog):
                                                            if self.awaiting else ""))
             self.step.setStyleSheet("color:#f77")
         else:
-            self.step.setText("measured: Accept to use it, Discard to drop it" if self.awaiting else "measured")
+            self.step.setText("Measured: Accept to use it, Discard to drop it" if self.awaiting else "Measured")
             self.step.setStyleSheet("color:#5d5")
         self._fill(res, axes)
         self.results.show()
@@ -225,23 +225,23 @@ class FieldCalWindow(QtWidgets.QDialog):
 
         weak = d["weakest_match"]
         rows = [
-            row("rotation", f"{d['rotation_mrad']:+.3f} mrad", f"{d['rotation_deg']:+.4f}°"),
-            row("scale (mean)", f"{d['scale']:.5f}", f"{(d['scale'] - 1) * 100:+.3f} %"),
-            row("scale X", f"{d['scale_x']:.5f}", f"{(d['scale_x'] - 1) * 100:+.3f} %"),
-            row("scale Y", f"{d['scale_y']:.5f}", f"{(d['scale_y'] - 1) * 100:+.3f} %"),
-            row("stretch (Y/X − 1)", f"{d['stretch'] * 1e3:+.2f} ‰"),
-            row("shear", f"{d['shear_mrad']:+.3f} mrad"),
-            row("drift", f"({d['drift_um'][0] * 1e3:+.0f}, {d['drift_um'][1] * 1e3:+.0f}) nm",
+            row("Rotation", f"{d['rotation_mrad']:+.3f} mrad", f"{d['rotation_deg']:+.4f}°"),
+            row("Scale (mean)", f"{d['scale']:.5f}", f"{(d['scale'] - 1) * 100:+.3f} %"),
+            row("Scale X", f"{d['scale_x']:.5f}", f"{(d['scale_x'] - 1) * 100:+.3f} %"),
+            row("Scale Y", f"{d['scale_y']:.5f}", f"{(d['scale_y'] - 1) * 100:+.3f} %"),
+            row("Stretch (Y/X − 1)", f"{d['stretch'] * 1e3:+.2f} ‰"),
+            row("Shear", f"{d['shear_mrad']:+.3f} mrad"),
+            row("Drift", f"({d['drift_um'][0] * 1e3:+.0f}, {d['drift_um'][1] * 1e3:+.0f}) nm",
                 "common to all images"),
-            row("fit rms", f"{d['rms_um'] * 1e3:.1f} nm", f"{d['rms_px']:.2f} px"),
-            row("worst residual", f"{d['max_residual_um'] * 1e3:.1f} nm"),
-            row("weakest match", f"{weak:.1f}", "peak-to-sidelobe ratio" + (" – low" if weak < WEAK_MATCH_PSR else "")),
-            row("stage axes", "MISMATCH" if d["mirror_mismatch"] else "agree", _mirror_text(axes)),
+            row("Fit rms", f"{d['rms_um'] * 1e3:.1f} nm", f"{d['rms_px']:.2f} px"),
+            row("Worst residual", f"{d['max_residual_um'] * 1e3:.1f} nm"),
+            row("Weakest match", f"{weak:.1f}", "peak-to-sidelobe ratio" + (" – low" if weak < WEAK_MATCH_PSR else "")),
+            row("Stage axes", "MISMATCH" if d["mirror_mismatch"] else "agree", _mirror_text(axes)),
         ]
         if d["mirror_mismatch"]:
-            rows.insert(0, row("<i>numbers for</i>", _mirror_text(d["axes_used"]), "as measured"))
+            rows.insert(0, row("<i>Numbers for</i>", _mirror_text(d["axes_used"]), "as measured"))
         if d["rejected"]:
-            rows.append(row("left out", ", ".join(f"image {i + 1}" for i in d["rejected"]),
+            rows.append(row("Left out", ", ".join(f"image {i + 1}" for i in d["rejected"]),
                             "far off the others: a bad match"))
         rows += [
             row("B·M", f"[[{m[0, 0]:+.5f}, {m[0, 1]:+.5f}],", ""),
@@ -294,7 +294,7 @@ class FieldCalWindow(QtWidgets.QDialog):
             return
         self.awaiting = False
         over = ok and getattr(self.result, "problem", None) is not None
-        self.step.setText(("used anyway (override)" if over else "accepted: in use") if ok else "discarded")
+        self.step.setText(("Used anyway (override)" if over else "Accepted: in use") if ok else "Discarded")
         self.step.setStyleSheet("color:#5d5" if ok else "color:#fb4")
         self._buttons("done")
         self.decided.emit(bool(ok))
@@ -313,7 +313,7 @@ class FieldCalWindow(QtWidgets.QDialog):
         """The run was aborted while a result waited."""
         if self.awaiting:
             self.awaiting = False
-            self.step.setText("aborted")
+            self.step.setText("Aborted")
             self._buttons("done")
 
     def closeEvent(self, ev):  # noqa: N802
