@@ -924,7 +924,7 @@ def test_the_fixed_first_steps(tmp_path):
     assert Schedule.is_fixed(2) and not Schedule.is_fixed(3)
     off = Schedule([ColumnSetting(enabled=False), BeamCalibrationStep(enabled=False), BeamCurrentStep(enabled=False)])
     assert all(o.enabled for o in off)  # the fixed steps always run (Measure beam current: skippable)
-    assert s[2].current_pa == 0.0 and not s[2].skip  # no current by default: it is measured
+    assert s[2].current_pa == 100.0 and not s[2].skip  # measured by default; 100 pA the reference
     assert s[2].view_um is None and Schedule.from_dict(s.to_dict())[2].view_um is None  # the full field
     s.field_size = "250 µm"
     s[2].skip, s[2].view_um = True, 30.0

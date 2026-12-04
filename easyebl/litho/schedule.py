@@ -361,13 +361,15 @@ class BeamCalibrationStep(_CalibrationStep):
 class BeamCurrentStep(Operation):
     """Measure beam current: the stage to the Faraday cup's X / Y (Z is not moved: slightly out of
     focus is fine), one image to find the cup's centre, the beam parked there, the picoammeter read.
-    The following Exposures calculate their dwell from that current.  *skip*: not measured – the
-    typed *current_pa* is used.  A Column setting that changes the beam forgets the current in force."""
+    The following Exposures calculate their dwell from that current.  *current_pa* is always typed:
+    the reference current the following Exposures' dwell and exposure time are planned with until the
+    step has measured one (at run time the measured current is used); *skip*: not measured – the typed
+    current is used.  A Column setting that changes the beam forgets the current in force."""
 
     TYPE: ClassVar[str] = "beam_current"
     TITLE: ClassVar[str] = "Measure beam current"
     skip: bool = False
-    current_pa: float = 0.0  # the beam current when skipped (pA; 0: not set – an Exposure cannot run)
+    current_pa: float = 100.0  # the typed (reference) beam current, pA; 0: not set
     view_um: float | None = None  # width of the image the cup is found in (None: the full field)
     pixels: int = 256
     settle_s: float = 0.5  # beam parked in the cup before reading
@@ -388,8 +390,9 @@ class BeamCurrentStep(Operation):
         return self.enabled and not self.skip
 
     def summary(self) -> str:
-        return (f"skipped: {self.current_pa:g} pA" if self.current_pa else "skipped: no current set") \
-            if self.skip else "in the Faraday cup"
+        if self.skip:
+            return f"skipped: {self.current_pa:g} pA" if self.current_pa else "skipped: no current set"
+        return "in the Faraday cup" + (f" (reference {self.current_pa:g} pA)" if self.current_pa else "")
 
 
 @dataclass
@@ -512,14 +515,15 @@ def op_from_dict(d: dict, base_dir: str | None = None) -> Operation:
 
 def dose_readout(dose_uC_cm2: float, step_nm: float, current_pa: float | None, measured: bool = False) -> str:
     """The dwell per point of an area dose / step at the beam current (and the equivalent line / dot doses)."""
-    if measured:
+    if measured and not (current_pa and current_pa > 0):
         return "dwell from the measured beam current (Measure beam current, at run time)"
     if not current_pa or current_pa <= 0:
         return "beam current 0 pA (Column setting): no dwell – the Exposure cannot run"
     st, i = step_nm * 1e-3, current_pa * 1e-12
     dw = dosemod.area_dwell_s(dose_uC_cm2, st, i)
     return (f"dwell {dw * 1e6:.4g} µs/point at {current_pa:g} pA (≙ {dosemod.line_dose_pC_cm(dw, st, i):.4g} pC/cm, "
-            f"{dosemod.dot_dose_fC(dw, i):.4g} fC/dot)")
+            f"{dosemod.dot_dose_fC(dw, i):.4g} fC/dot)"
+            + ("; at run time from the measured beam current" if measured else ""))
 
 
 def _current_after(o, k: int, cur: float, measured: bool) -> tuple:
@@ -530,13 +534,13 @@ def _current_after(o, k: int, cur: float, measured: bool) -> tuple:
         if o.preset or k == 0:
             return 0.0, False
     elif isinstance(o, BeamCurrentStep):
-        return (0.0, True) if o.active else (float(o.current_pa), False)
+        return (float(o.current_pa), o.active)
     return cur, measured
 
 
 def beam_current_for(schedule, index: int) -> tuple:
     """(current_pa, measured) in force for step *index* – the last Measure beam current step's: its
-    typed current when skipped, *measured* when it measures (the value is known at run time only);
+    typed current (when it measures: the reference until the measured one is known, *measured*);
     0 pA after a Column setting that changes the beam."""
     cur, measured = 0.0, False
     for k, o in enumerate(schedule.operations[:index]):
@@ -1022,6 +1026,7 @@ class StepPlan:
     dwell_s: float | None = None  # an Exposure's base dwell (dose factor 1) at the current in force (None: not known)
     beam_time_s: float | None = None  # its beam time (every field's points × dose factor × dwell)
     beam_pa: float | None = None  # the beam current in force after the step (the measured one once known)
+    beam_measured: bool = False  # *beam_pa* is the measured current (else the typed / reference one)
     points: float = 0.0  # its fields' weighted exposure points
 
     @property
@@ -1179,14 +1184,15 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                     sp.warnings.append("ERROR: " + e)
                 _plan_exposure(sp, op, schedule, chips, axes, bmat, bc, field_um, library, i, z_cal,
                                cal_pos.wd_mm if cal_pos is not None else None)
-                i_pa = (measured_pa if measured else cur) or 0.0
+                i_pa = ((measured_pa if measured else None) or cur) or 0.0
                 if not op.alignment_only and i_pa > 0:
                     sp.dwell_s = dosemod.area_dwell_s(op.dose_uC_cm2, op.step_nm * 1e-3, i_pa * 1e-12)
                     sp.beam_time_s = sp.points * sp.dwell_s
         except Exception as e:  # noqa: BLE001 - reported per step
             sp.warnings.append(f"{type(e).__name__}: {e}")
         sp.field_um, sp.current_pa, sp.measured = field_um, cur, measured
-        sp.beam_pa = (measured_pa if measured else cur) or None
+        sp.beam_pa = ((measured_pa if measured else None) or cur) or None
+        sp.beam_measured = bool(measured and measured_pa)
     return out
 
 

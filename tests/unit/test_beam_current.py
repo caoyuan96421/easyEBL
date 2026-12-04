@@ -209,7 +209,7 @@ def test_which_current_applies():
     s = Schedule([ColumnSetting(), BeamCalibrationStep(), BeamCurrentStep(current_pa=50.0)])
     s.add(Exposure(chip="A"), ColumnSetting(preset="hi"), Exposure(chip="A"),
           ColumnSetting(), BeamCurrentStep(skip=True, current_pa=80.0), Exposure(chip="A"))
-    assert beam_current_for(s, 3) == (0.0, True)  # measured: the typed 50 pA is not used
+    assert beam_current_for(s, 3) == (50.0, True)  # measured: the typed 50 pA is the reference
     assert beam_current_for(s, 5) == (0.0, False)  # another beam preset: no current
     assert beam_current_for(s, 8) == (80.0, False)  # a skipped step: its typed current
     s[2].skip = True

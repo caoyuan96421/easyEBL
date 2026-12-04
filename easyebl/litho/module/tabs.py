@@ -988,22 +988,22 @@ class OpEditor(QtWidgets.QWidget):
         op = self.op
         info = QtWidgets.QLabel("The stage goes to the Faraday cup's X / Y (Stage positions; Z is not moved), one "
                                 "image finds the cup's centre, the beam is parked there and the picoammeter read. "
-                                "The following Exposures calculate their dwell from that current.")
+                                "The following Exposures calculate their dwell from that current; until it is "
+                                "measured, their dwell and exposure time are planned with the beam current below.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
         f.addRow(info)
-        sk = QtWidgets.QCheckBox("skip: use the beam current typed below")
+        sk = QtWidgets.QCheckBox("Skip: do not measure, use the beam current below")
         sk.setChecked(op.skip)
         f.addRow(sk)
         cs = _spin(op.current_pa, 0, 1e6, 2, " pA", 10)
         cs.setSpecialValueText("not set")
-        cs.setToolTip("when skipped: the beam current the following Exposures calculate their dwell from "
-                      "(dose · step² / I); not set: an Exposure cannot run")
+        cs.setToolTip("The beam current the following Exposures calculate their dwell from (dose · step² / I): "
+                      "when skipped, at run time too; else the reference until the step has measured one")
         cs.valueChanged.connect(lambda val: self._set("current_pa", float(val)))
-        cs.setEnabled(op.skip)
         self.current_field = cs
-        f.addRow("beam current", cs)
-        sk.toggled.connect(lambda on: (self._set("skip", bool(on)), cs.setEnabled(bool(on))))
+        f.addRow("Beam current", cs)
+        sk.toggled.connect(lambda on: self._set("skip", bool(on)))
         s = _spin(op.view_um or 0.0, 0, 5000, 1, " µm", 5)
         s.setSpecialValueText("full field")
         s.setToolTip("width of the image the cup is found in (the cup must be fully inside); lowest: the full "
@@ -1606,8 +1606,10 @@ class ScheduleTab(QtWidgets.QWidget):
             if p is None:
                 return "", "", None
             if op.active:
-                return ((f"{p.beam_pa:.4g} pA", "the beam current measured", None) if p.beam_pa
-                        else ("– pA", "measured when the step runs", None))
+                if p.beam_measured and p.beam_pa:
+                    return f"{p.beam_pa:.4g} pA", "the beam current measured", None
+                return ((f"{op.current_pa:g} pA (ref.)", "the reference current until the step measures one", None)
+                        if op.current_pa else ("– pA", "measured when the step runs", None))
             return (f"{op.current_pa:g} pA", "typed (not measured)", None) if op.current_pa \
                 else ("– pA", "skipped, no current typed", "#f88")
         if not isinstance(op, Exposure) or op.alignment_only:

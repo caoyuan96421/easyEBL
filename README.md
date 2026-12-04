@@ -629,9 +629,11 @@ the beam current in force (a Measure beam current step after it gives the new on
 * **Measure beam current**: the image the Faraday cup is found in covers the **full field** of
   the field size by default (*image width* at its lowest: "full field"); a width can be typed –
   useful when a small cup covers less than 0.2 % of the full field and is not found.  The beam
-  current is set here: *skip* uses the **beam current** typed in the step (greyed out while the
-  step measures); not skipped, the measured one.  The current of an Exposure is the last Measure
-  beam current step's before it.
+  current is set here: the **beam current** typed in the step (100 pA by default) can always be
+  edited.  *Skip* uses it at run time; not skipped, the step measures one at run time and the typed
+  current is the reference the following Exposures' dwell and exposure time are shown with until
+  then ("(ref.)" in the list).  The current of an Exposure is the last Measure beam current step's
+  before it.
 * **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a
   schedule, at the field size selected now, at a chosen stage position with a structured feature
   (Z_cal + ΔZ, the focus at WD1): a reference image, then one at each of a 3 × 3 grid (or 5-point

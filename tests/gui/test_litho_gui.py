@@ -1362,8 +1362,9 @@ def test_the_selected_exposure_is_thicker_in_its_own_colour(win, tmp_path):
 
 
 def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot):
-    """The fixed Measure beam current step (skippable, and one can be added): its typed current is
-    used only when skipped (greyed out otherwise); the Column setting has no current; the Exposure's
+    """The fixed Measure beam current step (skippable, and one can be added): its typed current
+    (100 pA by default) is used when skipped, else it is the reference the plan uses until the step
+    has measured one; the Column setting has no current; the Exposure's
     dose in µC/cm², its dwell from the current; no current with the step skipped: an error on the
     Exposure."""
     from easyebl.litho.schedule import BeamCurrentStep
@@ -1377,11 +1378,13 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     tab.select(0)
     assert not [sp for sp in tab.editor.findChildren(QtWidgets.QDoubleSpinBox) if "pA" in sp.suffix()]
     tab.select(2)
-    assert not tab.editor.current_field.isEnabled()  # measured: the typed current is not used
+    cs = tab.editor.current_field
+    assert cs.isEnabled() and cs.value() == 100.0  # measured: the typed current is the reference
     tab.select(3)
-    assert "measured beam current" in tab.editor.readout.text()
+    text = tab.editor.readout.text()
+    assert "dwell 12 µs/point at 100 pA" in text and "measured beam current" in text
     win.replan()
-    assert tab.row_text(3, 1) == "300 µC/cm² · – µs" and tab.row_text(2, 1) == "– pA"  # not measured yet
+    assert tab.row_text(3, 1) == "300 µC/cm² · 12 µs" and tab.row_text(2, 1) == "100 pA (ref.)"  # not measured yet
     # measured (the run's event): the list and the editor show the dwell and beam time at that current
     win.sig.event.emit("beam_current", {"current_pa": 200.0, "index": 2, "centre_um": (0.0, 0.0)})
     qtbot.waitUntil(lambda: tab.row_text(3, 1) == "300 µC/cm² · 6 µs")  # 300 µC/cm² · (20 nm)² / 200 pA
@@ -1403,8 +1406,10 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     assert win.schedule[2].view_um == 40.0
     cw.setValue(0.0)
     assert win.schedule[2].view_um is None
-    boxes["skip: use the beam current typed below"].setChecked(True)
+    boxes["Skip: do not measure, use the beam current below"].setChecked(True)
     assert win.schedule[2].skip and "skipped" in tab.row_text(2)
+    assert not any("no beam current" in w for i, w in win.validate() if i == 3)  # the typed 100 pA
+    tab.editor.current_field.setValue(0.0)
     assert any("no beam current" in w for i, w in win.validate() if i == 3)
     tab.select(3)
     assert "0 pA" in tab.editor.readout.text()
