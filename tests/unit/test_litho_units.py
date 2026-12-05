@@ -279,6 +279,38 @@ class TestBuildRuns:
         dots = [r for r in runs if r.kind == "dot"]
         assert len(dots) == 1 and dots[0].dwell_s[0] == pytest.approx(300e-6)  # zero-dose dot skipped
 
+    def test_whole_samples_scale_the_step(self):
+        """With a sample rate every dwell is a whole number of samples and the step is scaled so the
+        dose stays exact: area step ∝ √dwell, line step ∝ dwell; a dot's dwell (dose) is rounded."""
+        p = ExposureParameters(beam_current_a=100e-12, area_dose_uC_cm2=300, area_step_um=0.02,
+                               line_dose_pC_cm=1000, line_step_um=0.01, dot_dose_fC=10, sample_rate=1e6)
+        for f in (1.0, 1.3, 0.37):
+            st, dw, n = p.area_point(f)
+            assert dw == pytest.approx(n / 1e6) and n == round(p.area_dwell(f) * 1e6)
+            assert dw * p.beam_current_a / (st * 1e-4) ** 2 * 1e6 == pytest.approx(300 * f)  # dose exact, µC/cm²
+            lst, ldw, ln = p.line_point(f)
+            assert ldw == pytest.approx(ln / 1e6)
+            assert ldw * p.beam_current_a / (lst * 1e-4) * 1e12 == pytest.approx(1000 * f)  # pC/cm exact
+        p.sample_rate = 0.3e6  # 12 µs · 0.3 MS/s = 3.6 samples → 4
+        st, dw, n = p.area_point()
+        assert n == 4 and st == pytest.approx(0.02 * np.sqrt(4 / 3.6))
+        runs = build_runs(Pattern([rectangle(0, 0, 1, 1, dose_factor=1.3), Dot(0, 0, 1.0)]), p)
+        area = np.concatenate([r.dwell_s for r in runs if r.kind == "area"])
+        assert np.allclose(area * 0.3e6, 5)  # 12 µs × 1.3 × 0.3 MS/s = 4.68  # one constant whole-sample dwell
+        assert [r for r in runs if r.kind == "dot"][0].dwell_s[0] == pytest.approx(30 / 0.3e6)  # 100 µs: 30 samples
+        p.sample_rate, p.min_samples = 1e6, 1
+        p.beam_current_a = 100e-9  # 0.012 samples: 1 sample, the step 9× the nominal
+        assert p.area_point()[2] == 1 and p.step_ratios([1.0])[0] > 2
+
+    def test_step_problem(self):
+        from easyebl.litho.schedule import step_problem, written_point
+
+        st, dw, n = written_point(300, 20, 100, 1e6)
+        assert n == 12 and st == pytest.approx(0.02)
+        assert step_problem(300, 20, 100, 1e6, factors={1.0, 2.0}) is None
+        w = step_problem(300, 20, 100e3, 1e6)  # 100 nA: 0.012 samples → 1, the step 183 nm
+        assert w and "more than 2× off the nominal 20 nm" in w and "dose factor 1" in w
+
     def test_transform_applied_after_fill(self):
         p = ExposureParameters(area_step_um=0.1)
         t = AffineTransform.translation(0.033, 0)

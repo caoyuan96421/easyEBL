@@ -504,9 +504,13 @@ image*).  It shows:
   viridis colour map from the lowest to the highest factor, its **colour bar** with labelled ticks on
   the plot's right edge; dose 0 gray), the **writing order** (the
   fields numbered in turn, ▲ the first, and dotted lines through the shapes of each field in the
-  order they are written) and the **exposure points** themselves (*Show dots*: once the plot is zoomed in
-  to 50 × 50 µm or less, only the points in the region shown – computed again as it moves; above
-  400 000 points every n-th is drawn);
+  order they are written) and the **shots** themselves (*Show dots*: filled circles 10 nm across,
+  shown by themselves while the plot is zoomed in to 10 × 10 µm or less and hidden above; the points
+  of the compiled job – the schedule's vector-scan settings, the dwell at the reference beam current
+  in force for the Exposure, 100 pA if none – that get beam time, so zero-dose points are left out;
+  the first time Show dots goes on, every field is compiled once with a progress dialog (Cancel turns
+  Show dots off) and the shots are kept in memory – panning and zooming only pick the shots in view,
+  nothing is compiled again until the fields change; above 400 000 in view every n-th is drawn);
 - the **sample stage**: the mount as a thin grey circle, centred where it is under the beam – stage
   (60 mm, 25 mm).  A click on *Show Stage* (toolbar; pressed while a stage is shown) opens its menu:
   *No stage*, the configured stages, *Sample stages…*; *Stage → Sample stages…* also configures the
@@ -704,7 +708,8 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
     Each top-level cell (the references placed by the top cell, array elements included) is one
     field; its centre is the cell's bounding-box centre, or (checkbox) the cell's origin.
-    Dwell per point and point step (GDS dose factors multiply the dwell).  **The dose factor comes
+    Dose and **nominal** point step (GDS dose factors multiply the dwell; the step written is scaled from
+    the nominal one, see *Output rate* below).  **The dose factor comes
     from the datatype, decided layer by layer** (no setting; the editor shows it per layer): a layer
     whose shapes all have datatype 0 is written at the plain dose (factor 1); a layer with other
     datatypes carries the dose in them – factor = datatype / 1000 (2/500 → 0.500, 2/1000 → 1.000,
@@ -762,18 +767,24 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 * **The schedule table** has two columns: the step (with an Exposure's estimated **beam time**:
   every field's exposure points – area / step² of a polygon, length / step of a line, 1 of a dot –
   × their dose factor × the dwell; exposure only: no stage moves, alignment, settling or flyback)
-  and **Dose · dwell**: an Exposure's actual dose and dwell per point (dose × step² / beam current;
-  an array: the range over its copies, e.g. `300–450 µC/cm² · 12–18 µs`).  Until the beam current
-  is known the dose is the nominal one and the dwell `–`.  A dwell shorter than one DAC sample
-  (0.5 µs at 2 MS/s) is written one sample long: the higher dose is shown, in orange.
+  and **Dose · dwell · step**: an Exposure's dose, dwell per point and point step as written (an
+  array: the range over its copies, e.g. `300–450 µC/cm² · 12–18 µs · 20 nm`).  Until the beam
+  current is known the dose is the nominal one and the dwell `–`.  A step more than 2× off the
+  nominal one is shown in orange, with a warning in the plan and the run log.
 * **Output rate**: an Exposure streams at the DAQ's top rate for the X / Y outputs (2 MS/s on the
-  USB-6363; the simulator 500 kS/s), logged per Exposure.  Each point's dwell is a whole number of
-  samples, the rounding carried along each scan line so an area's dose stays right.  A `"rate"` in
+  USB-6363; the simulator 500 kS/s), logged per Exposure.  **Every point's dwell is one constant
+  whole number of samples per dose factor** – the dwell of the nominal step (dose · step² / I) rounded
+  to the nearest sample (at least one) – and **the point step is scaled so the dose stays exact**:
+  areas step × √(rounded / exact dwell), lines step × (rounded / exact dwell); the DAC digitises the
+  scaled grid.  No pattern of longer and shorter dwells that could alias with the rows (stripes).  A
+  dot's dwell is rounded too (its dose within half a sample).  The nominal step is only a target: a
+  step written more than 2× off it is warned about (lower / raise the beam current, the dose or the
+  nominal step).  A `"rate"` in
   the schedule file's `vector_settings` overrides it (S/s); a rate above the DAQ's limit is refused
   before anything is written.  A Measure
   beam current step shows its current there (measured, or typed when skipped).  The measurement
   updates every following Exposure at once (also for *Run from selected* later); the step
-  editor's readout shows the dwell and beam time too.
+  editor's readout shows the dwell and beam time too, and the samples and step written.
 * **Written pattern**: while an Exposure writes, its polygons are filled solid in the stage view
   (in the outline's colour: plain, by field or by dose) – a written field at once, the field being
   written shape by shape with the write progress (in the writing order); a skipped field stays an

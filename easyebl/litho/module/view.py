@@ -13,7 +13,7 @@
   deflection field; red: the SEM imaging scan when it is reduced or shifted);
 * drawing modes (:meth:`StageView.set_modes`): the patterns coloured by field or by dose factor
   (from the GDS, see the Exposure's dose source), the writing order (fields in turn, and the
-  shapes in a field) and the exposure points themselves (dots).
+  shapes in a field) and the shots themselves (Show dots: 10 nm circles, zoomed in to 10 µm).
 """
 from __future__ import annotations
 
@@ -27,21 +27,34 @@ from ..coords import StageAxes
 from ..geometry import Dot, Polygon
 from ...core.transforms import AffineTransform
 from ..schedule import FIELD0_NAME, Exposure, PatternSpec, exposure_fields, exposure_points, field_pattern
+from ..compiler import VectorScanCompiler, scan_settings
+from ..schedule import beam_current_for
 from ..writer import build_runs, order_elements
 
 
-def _exposure_params(op, schedule):
-    """Parameters for the preview's exposure points (the point layout only: any beam current)."""
+def _exposure_params(op, schedule, current_pa: float = 100.0, rate: float | None = None):
+    """Parameters for the preview (the writing order, the shots) at *current_pa* (0: 100 pA); *rate*:
+    the DAQ's output rate (the dwell in whole samples, the step scaled as the run does; None: the
+    schedule's vector-scan default)."""
     from ..runner import params_for_dose
 
-    return params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, 100e-12, getattr(schedule, "settings", None))
+    try:
+        vs = scan_settings(getattr(schedule, "vector_settings", None), rate)
+        r, n = vs.rate, vs.min_samples_per_point
+    except Exception:  # noqa: BLE001
+        r, n = None, 1
+    return params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, (current_pa or 100.0) * 1e-12,
+                           getattr(schedule, "settings", None), r, n)
 
-__all__ = ["StageView", "outline_arrays", "nice_step", "snap_targets", "SNAP_PX", "MAX_DOTS", "FIELD_COLORS"]
+__all__ = ["StageView", "outline_arrays", "nice_step", "snap_targets", "SNAP_PX", "MAX_DOTS", "FIELD_COLORS",
+           "DOTS_ZOOM_UM", "SHOT_DIAMETER_UM"]
 
 #: at most this many exposure points drawn (Show dots); more: every n-th
 MAX_DOTS = 400_000
-#: Show dots draws the exposure points only while the plot shows at most this much (µm, both axes)
-DOTS_ZOOM_UM = 50.0
+#: Show dots draws the shots only while the plot shows at most this much (µm, both axes)
+DOTS_ZOOM_UM = 10.0
+#: Show dots: each shot a filled circle this wide (µm, scales with the zoom)
+SHOT_DIAMETER_UM = 0.01
 #: Color by Field: the fields in turn
 FIELD_COLORS = ((90, 190, 255), (255, 150, 60), (120, 220, 110), (230, 110, 220), (250, 230, 90),
                 (80, 220, 220), (255, 110, 110), (170, 140, 255), (200, 200, 120), (120, 170, 255))
@@ -258,6 +271,7 @@ class StageView(pg.PlotWidget):
     contextRequested = QtCore.Signal(float, float, object)
     markerPicked = QtCore.Signal(float, float)
     pickCancelled = QtCore.Signal()
+    dotsCancelled = QtCore.Signal()  # the shots' compilation was cancelled: Show dots off
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -306,6 +320,7 @@ class StageView(pg.PlotWidget):
         self.color_mode = "plain"  # "plain" | "field" | "dose"
         self.show_order = False
         self.show_dots = False
+        self.output_rate = lambda: None  # () -> the DAQ's output rate (the window sets it)
         self._colored: list = []  # PlotDataItems of the coloured patterns (one per colour)
         self._colored_sel: list = []  # … those of the selected Exposure (thicker)
         self._order = item((255, 255, 255, 170), 1.2)  # field centres in writing order
@@ -314,16 +329,18 @@ class StageView(pg.PlotWidget):
         self.addItem(self._order_start)
         self._order_labels: list = []
         self._field0_labels: list = []  # "Field 0 (Global Align)" at its field
-        self._dots = pg.PlotDataItem(pen=None, symbol="o", symbolSize=2, symbolPen=None,
-                                     symbolBrush=pg.mkBrush(90, 190, 255, 200), pxMode=True)
+        self._dots = pg.PlotDataItem(pen=None, symbol="o", symbolSize=SHOT_DIAMETER_UM, symbolPen=None,
+                                     symbolBrush=pg.mkBrush(90, 190, 255, 200), pxMode=False)  # 10 nm shots
         self._dots.setZValue(-1)
         self.addItem(self._dots)
         self._sample_stage = pg.PlotDataItem(pen=pg.mkPen((160, 160, 160, 170), width=1))  # the mount
         self._sample_stage.setZValue(-10)  # under everything
         self.addItem(self._sample_stage)
         self.dots_note = ""
-        self._dots_live = False  # the dots drawn now (Show dots on and zoomed in to DOTS_ZOOM_UM)
-        self._dot_fields: list = []  # (stage box, pattern, params, chip map, CCS centre) of every written field
+        self._dots_live = False  # the shots drawn now (Show dots on and zoomed in to DOTS_ZOOM_UM)
+        self._dot_fields: list = []  # (stage box, pattern, params, chip map, CCS centre, vector settings) per field
+        self._shots_key = None  # what the shots in memory were compiled for
+        self._shots = np.zeros((0, 2))  # every field's shots (SCS µm), sorted by X
         self._legend_text = ""
         self._dots_timer = QtCore.QTimer(self)
         self._dots_timer.setSingleShot(True)
@@ -393,7 +410,7 @@ class StageView(pg.PlotWidget):
         return list(zip(self._colored, self._colored_sel))
 
     def dots_zoomed_in(self) -> bool:
-        """The plot shows at most DOTS_ZOOM_UM × DOTS_ZOOM_UM µm (Show dots draws the points)."""
+        """The plot shows at most DOTS_ZOOM_UM × DOTS_ZOOM_UM µm (Show dots draws the shots)."""
         (x0, x1), (y0, y1) = self.getPlotItem().getViewBox().viewRange()
         return abs(x1 - x0) <= DOTS_ZOOM_UM + 1e-9 and abs(y1 - y0) <= DOTS_ZOOM_UM + 1e-9
 
@@ -450,7 +467,7 @@ class StageView(pg.PlotWidget):
                     continue
                 order_pts.append(tgt)
                 try:
-                    pat = field_pattern(defs[fp.index], op, library, fp.map, p.field_um)
+                    pat = self._field_pattern(defs[fp.index], op, library, fp.map, p.field_um)
                 except Exception:  # noqa: BLE001
                     pat = []
                 c = np.asarray(fp.centre_ccs, float)
@@ -469,13 +486,14 @@ class StageView(pg.PlotWidget):
                                                                  fp.warnings, is_sel)
                 n_field += 1
                 if self.show_order or self.show_dots:
-                    params = _exposure_params(op, schedule)
+                    params = _exposure_params(op, schedule, beam_current_for(schedule, i)[0], self.output_rate())
                 if self.show_order and len(pat) > 1:
                     els = order_elements(list(pat), params.order)
                     order_in.append(g.to_scs(np.array([_element_centre(e) for e in els]) + c))
                 if self.show_dots:
                     h = half * 1.5  # (a field rotated on the stage: its corners further out)
-                    dot_fields.append(((tgt[0] - h, tgt[1] - h, tgt[0] + h, tgt[1] + h), pat, params, g, c))
+                    dot_fields.append(((tgt[0] - h, tgt[1] - h, tgt[0] + h, tgt[1] + h), pat, params, g, c,
+                                       getattr(schedule, "vector_settings", None)))
             if op.path:  # the whole GDS, every layer, also what is in no field (e.g. in the top cell itself)
                 other.extend(g.to_scs(s_) for s_ in _shapes(_whole_gds(op, library)))
         self._other.setData(*outline_arrays(other))
@@ -507,6 +525,26 @@ class StageView(pg.PlotWidget):
         if not self._fitted and boxes:
             self._fitted = True
             self.zoom_all()
+
+    def _field_pattern(self, fdef, op, library, fmap, field_um):
+        """:func:`field_pattern`, the same object again while its spec, the field map and the field
+        size stay (the library hands out a new pattern each call: its shots would be compiled again
+        at every redraw)."""
+        memo = self.__dict__.setdefault("_pattern_memo", {})
+        spec = fdef.spec(op)
+        m = None
+        if fdef.clip and field_um and fmap is not None:
+            m = (tuple(np.asarray(fmap.linear, float).ravel()), tuple(np.asarray(fmap.shift, float).ravel()),
+                 id(fmap.beamcal), float(field_um))
+        key = (id(library), getattr(library, "generation", 0), repr(spec), bool(fdef.clip and field_um), m)
+        hit = memo.get(key)
+        if hit is not None and hit[0] is library:
+            return hit[1]
+        pat = field_pattern(fdef, op, library, fmap, field_um)
+        if len(memo) > 4096:
+            memo.clear()
+        memo[key] = (library, pat)
+        return pat
 
     # ---------------------------------------------------------------- written fill
     def _fill_data(self, op, schedule, pat, shapes, n_field, warned, is_sel):
@@ -613,21 +651,23 @@ class StageView(pg.PlotWidget):
             n += sum(p is not None for p in polys[:k])
         return n
 
-    def _field_dots(self, pat, params) -> np.ndarray:
-        """The exposure points of one field's pattern (field µm), kept per pattern and fill."""
+    def _field_dots(self, pat, params, vector=None) -> np.ndarray:
+        """The shots of one field's pattern (field µm): the points of the compiled job (the run's
+        vector-scan settings *vector*, at the dwell of *params*) that get beam time – zero-dose
+        points are not written.  Kept per pattern, fill and dwell."""
         cache = self.__dict__.setdefault("_dots_cache", {})
-        key = (id(pat), params.area_step_um, params.line_step_um, params.fill_direction, params.serpentine,
-               params.order)
+        key = self._shot_key(pat, params, vector)
         hit = cache.get(key)
         if hit is not None and hit[0] is pat:  # the library hands out the same pattern while it is cached
             return hit[1]
         try:
             runs = build_runs(pat, params)
-            pts = np.vstack([np.asarray(r.points_um, float) for r in runs]) if runs else np.zeros((0, 2))
+            vs = scan_settings(vector, params.sample_rate)
+            job = VectorScanCompiler(None, vs).compile(runs, start_um=(0.0, 0.0), check=False)
+            pts = [np.asarray(r.points_um, float)[ns > 0] for r, ns in zip(job.runs, job.samples) if len(r)]
+            pts = np.vstack(pts) if pts else np.zeros((0, 2))
         except Exception:  # noqa: BLE001
             pts = np.zeros((0, 2))
-        if len(cache) > 64:
-            cache.clear()
         cache[key] = (pat, pts)
         return pts
 
@@ -691,40 +731,100 @@ class StageView(pg.PlotWidget):
         else:
             self.colorbar.hide()
 
+    @staticmethod
+    def _shot_key(pat, params, vector) -> tuple:
+        return (id(pat), params.area_step_um, params.line_step_um, params.fill_direction, params.serpentine,
+                params.order, params.area_dwell(), params.sample_rate, params.min_samples,
+                repr(sorted((vector or {}).items())))
+
+    def _ensure_shots(self) -> bool:
+        """Every field's shots in memory (SCS µm, sorted by X): compiled once – with a progress dialog
+        – and again only when the fields change.  False: cancelled (Show dots goes off)."""
+        key = tuple((self._shot_key(pat, params, vector), id(pat), tuple(np.round(g.to_scs(
+            np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]) + c).ravel(), 9)))
+            for _, pat, params, g, c, vector in self._dot_fields)
+        if key == self._shots_key or getattr(self, "_compiling", False):
+            return True
+        self._compiling = True
+        try:
+            return self._compile_shots(key)
+        finally:
+            self._compiling = False
+
+    def _compile_shots(self, key) -> bool:
+        cache = self.__dict__.setdefault("_dots_cache", {})
+        todo = [f for f in self._dot_fields if (lambda h: h is None or h[0] is not f[1])(
+            cache.get(self._shot_key(f[1], f[2], f[5])))]
+        dlg = None
+        if todo:
+            dlg = QtWidgets.QProgressDialog("Compiling the shots…", "Cancel", 0, len(todo), self)
+            dlg.setWindowTitle("Show dots")
+            dlg.setWindowModality(QtCore.Qt.WindowModal)
+            dlg.setMinimumDuration(0)
+            dlg.setValue(0)
+            QtWidgets.QApplication.processEvents()
+        try:
+            for n, (_, pat, params, g, c, vector) in enumerate(todo):
+                if dlg is not None:
+                    dlg.setLabelText(f"Compiling the shots: field {n + 1} of {len(todo)}")
+                    QtWidgets.QApplication.processEvents()
+                    if dlg.wasCanceled():
+                        self.show_dots = False
+                        self._shots_key, self._shots = None, np.zeros((0, 2))
+                        self.dotsCancelled.emit()
+                        return False
+                self._field_dots(pat, params, vector)
+                if dlg is not None:
+                    dlg.setValue(n + 1)
+        finally:
+            if dlg is not None:
+                dlg.close()
+                dlg.deleteLater()
+        parts = []
+        used = {}
+        for _, pat, params, g, c, vector in self._dot_fields:
+            k = self._shot_key(pat, params, vector)
+            pts = self._field_dots(pat, params, vector)
+            used[k] = cache[k]
+            if len(pts):
+                parts.append(g.to_scs(pts + c))
+        self.__dict__["_dots_cache"] = used  # only the patterns shown now are kept
+        a = np.vstack(parts) if parts else np.zeros((0, 2))
+        self._shots = a[np.argsort(a[:, 0], kind="stable")] if len(a) else a
+        self._shots_key = key
+        return True
+
     def _update_dots(self) -> None:
-        """Show dots: the exposure points of the region shown – only zoomed in to DOTS_ZOOM_UM, only the
-        fields the view touches, only the points inside it (every n-th above MAX_DOTS)."""
+        """Show dots: the shots of the region shown (filled circles SHOT_DIAMETER_UM wide) – only
+        zoomed in to DOTS_ZOOM_UM; taken from every field's shots in memory (:meth:`_ensure_shots`),
+        nothing compiled while panning / zooming (every n-th above MAX_DOTS)."""
         self.dots_note = ""
+        if self.show_dots and not self._ensure_shots():
+            self._dots_live = False
+            self._dots.setData([], [])
+            return
         self._dots_live = self.show_dots and self.dots_zoomed_in()
         if self.show_dots and not self._dots_live:
-            self.dots_note = f"Show dots: zoom in to {DOTS_ZOOM_UM:g} × {DOTS_ZOOM_UM:g} µm or less to see the exposure points"
+            self.dots_note = f"Show dots: zoom in to {DOTS_ZOOM_UM:g} × {DOTS_ZOOM_UM:g} µm or less to see the shots"
         if not self._dots_live:
             self._dots.setData([], [])
             return
         (x0, x1), (y0, y1) = self.getPlotItem().getViewBox().viewRange()
         x0, x1, y0, y1 = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
-        parts = []
-        for (bx0, by0, bx1, by1), pat, params, g, c in self._dot_fields:
-            if bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1:
-                continue
-            pts = self._field_dots(pat, params)
-            if not len(pts):
-                continue
-            q = g.to_scs(pts + c)
-            q = q[(q[:, 0] >= x0) & (q[:, 0] <= x1) & (q[:, 1] >= y0) & (q[:, 1] <= y1)]
-            if len(q):
-                parts.append(q)
-        if not parts:
-            self.dots_note = "no exposure points in the region shown"
+        s = self._shots  # in memory, sorted by X: the X band by bisection, then Y
+        i0, i1 = np.searchsorted(s[:, 0], x0, "left"), np.searchsorted(s[:, 0], x1, "right")
+        a = s[i0:i1]
+        a = a[(a[:, 1] >= y0) & (a[:, 1] <= y1)]
+        if not len(a):
+            self.dots_note = "no shots in the region shown"
             self._dots.setData([], [])
             return
-        a = np.vstack(parts)
         if len(a) > MAX_DOTS:
             k = int(np.ceil(len(a) / MAX_DOTS))
-            self.dots_note = f"{len(a):,} exposure points shown: every {k}th drawn"
+            self.dots_note = f"{len(a):,} shots shown: every {k}th drawn"
             a = a[::k]
         else:
-            self.dots_note = f"{len(a):,} exposure points shown"
+            self.dots_note = f"{len(a):,} shots shown"
         self._dots.setData(a[:, 0], a[:, 1])
 
     def _show_notes(self) -> None:

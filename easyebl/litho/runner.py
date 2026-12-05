@@ -69,8 +69,8 @@ from .fieldcal import (Condition, FieldCalConfig, FieldCalError, FieldCalResult,
 from .height import Z_MATCH_UM
 from .schedule import (FIXED_STEPS, field_pattern, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary,
                        Schedule,
-                       ScheduleError, assign_markers, calibration_problem, exposure_fields, field_size_of, find_beamcal,
-                       position_problem)
+                       ScheduleError, assign_markers, calibration_problem, exposure_dose_factors, exposure_fields,
+                       field_size_of, find_beamcal, position_problem, step_problem)
 from .writer import ExposureParameters
 
 #: the WD a run keeps: within this of the field size's nominal WD (mm; else set to the nominal)
@@ -105,24 +105,30 @@ class MarkRequest:
     prompt: str = ""
 
 
-def params_for_dwell(dwell_s: float, step_um: float, settings=None) -> ExposureParameters:
-    """Exposure parameters giving *dwell_s* per point (areas and lines at *step_um*, dots) × dose factor."""
+def params_for_dwell(dwell_s: float, step_um: float, settings=None, rate: float | None = None,
+                     min_samples: int = 1) -> ExposureParameters:
+    """Exposure parameters giving *dwell_s* per point (areas and lines at *step_um*, dots) × dose factor.
+    *rate*: the DAC's sample rate – the dwell rounded to whole samples, the step scaled to keep the dose
+    (*step_um* only nominal; see :class:`~easyebl.litho.writer.ExposureParameters`)."""
     i = _REF_CURRENT_A
     p = ExposureParameters(beam_current_a=i, area_dose_uC_cm2=dosemod.area_dose_uC_cm2(dwell_s, step_um, i),
                            line_dose_pC_cm=dosemod.line_dose_pC_cm(dwell_s, step_um, i),
-                           dot_dose_fC=dosemod.dot_dose_fC(dwell_s, i), area_step_um=step_um, line_step_um=step_um)
+                           dot_dose_fC=dosemod.dot_dose_fC(dwell_s, i), area_step_um=step_um, line_step_um=step_um,
+                           sample_rate=rate, min_samples=int(min_samples))
     if settings is not None:
         p.fill_direction, p.serpentine, p.order = settings.fill_direction, settings.serpentine, settings.order
     return p
 
 
-def params_for_dose(dose_uC_cm2: float, step_um: float, current_a: float, settings=None) -> ExposureParameters:
-    """Exposure parameters of an area dose at *step_um* and beam current *current_a*: every point
-    (areas, lines, dots) gets the area dwell ``dose · step² / I`` × the dose factor."""
+def params_for_dose(dose_uC_cm2: float, step_um: float, current_a: float, settings=None, rate: float | None = None,
+                    min_samples: int = 1) -> ExposureParameters:
+    """Exposure parameters of an area dose at the nominal *step_um* and beam current *current_a*: every
+    point (areas, lines, dots) gets the area dwell ``dose · step² / I`` × the dose factor – with *rate*
+    rounded to whole samples and the step scaled to keep the dose."""
     if not current_a or current_a <= 0:
         raise ScheduleError("the beam current is 0: no dwell")
     return params_for_dwell(dosemod.area_dwell_s(float(dose_uC_cm2), float(step_um), float(current_a)),
-                            step_um, settings)
+                            step_um, settings, rate, min_samples)
 
 
 class LithoHardware:
@@ -1191,6 +1197,10 @@ class ScheduleRunner:
         if bc is None:
             raise ScheduleError(f"no beam calibration for {cond.describe()}: add a Beam calibration step or type it "
                                 "(Field sizes…)")
+        try:
+            settings = scan_settings(self.schedule.vector_settings, self.hw.output_rate(), self.hw.max_output_rate())
+        except ValueError as e:
+            raise ScheduleError(str(e)) from e
         if op.alignment_only:
             params = None  # nothing is written
         else:
@@ -1198,14 +1208,15 @@ class ScheduleRunner:
                 raise ScheduleError("no beam current: measure it (Measure beam current) or type it in a skipped "
                                     "Measure beam current step")
             params = params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, self.current_pa * 1e-12,
-                                     self.schedule.settings)
+                                     self.schedule.settings, settings.rate, settings.min_samples_per_point)
+            step, dw, ns = params.area_point()
             self.log(f"step {i + 1}: {op.dose_uC_cm2:g} µC/cm² at {self.current_pa:.4g} pA: dwell "
-                     f"{params.area_dwell() * 1e6:.4g} µs/point")
-        try:
-            settings = scan_settings(self.schedule.vector_settings, self.hw.output_rate(), self.hw.max_output_rate())
-        except ValueError as e:
-            raise ScheduleError(str(e)) from e
-        if params is not None:
+                     f"{dw * 1e6:.4g} µs/point ({ns} samples at {settings.rate / 1e6:.4g} MS/s), point step "
+                     f"{step * 1e3:.4g} nm (nominal {op.step_nm:g} nm)")
+            w = step_problem(op.dose_uC_cm2, op.step_nm, self.current_pa, settings.rate,
+                             settings.min_samples_per_point, exposure_dose_factors(op, self.library, flds))
+            if w:
+                self.log(f"step {i + 1}: WARNING " + w)
             self.log(f"step {i + 1}: streaming at {settings.rate / 1e6:.4g} MS/s ({1e6 / settings.rate:.3g} µs / sample)")
         n, written, skipped = len(asg.order), 0, 0
         for k_i, k in enumerate(asg.order):

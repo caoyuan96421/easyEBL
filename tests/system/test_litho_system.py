@@ -81,20 +81,24 @@ def test_dose_factors_scale_dose(make_manager, calibration):
 
 @pytest.mark.parametrize("mode", ["diffuse", "round"])
 def test_coarse_dwell_quantisation(make_manager, calibration, mode):
-    """1 nA / 50 nm / 300 µC/cm² is 3.75 samples per point: rounding overdoses, diffusion does not."""
+    """1 nA / 50 nm / 300 µC/cm² is 3.75 samples per point: the dwell is rounded to 4 samples and the
+    point step scaled (50 → 51.6 nm) so the dose stays exact – every point the same dwell (no pattern
+    of 3s and 4s that could alias with the rows), in either quantization mode."""
     m, w = setup(make_manager, calibration, beam_current_a=1e-9)
     w.settings = VectorScanSettings(rate=500e3, quantization=mode)
     sq = rectangle(-5, -5, 5, 5)
-    rep = w.write_polygon(sq, ExposureParameters(beam_current_a=1e-9, area_dose_uC_cm2=300, area_step_um=0.05))
+    params = ExposureParameters(beam_current_a=1e-9, area_dose_uC_cm2=300, area_step_um=0.05)
+    rep = w.write_polygon(sq, params)
+    job = w.compile(Pattern([sq]), params)
+    assert all(np.all(ns == 4) for ns in job.samples)  # one constant dwell
+    assert rep.stats.dose_error_max == pytest.approx(0.0, abs=1e-9)
+    step = np.diff(np.unique(np.round(np.vstack([r.points_um for r in job.runs])[:, 0], 6)))
+    assert step.mean() == pytest.approx(0.05 * np.sqrt(4 / 3.75), rel=1e-6)
     total = m.backend.dose.total_charge() / (sq.area * 1e-14)  # mean dose, µC/cm²
-    if mode == "diffuse":
-        assert total == pytest.approx(300, rel=1e-3) and abs(rep.stats.dose_error_total) < 1e-3
-        assert rep.stats.dose_error_max == pytest.approx(0.75 / 3.75, rel=1e-6)  # 3 or 4 samples per point
-    else:
-        assert total == pytest.approx(320, rel=1e-3) and rep.stats.dose_error_total == pytest.approx(1 / 15)
+    assert total == pytest.approx(300, rel=0.01)  # (the edges: a whole number of rows / columns)
     core, _ = masks(m.backend, sq)
-    # local ripple: each 0.1 µm dose pixel holds 4 points, i.e. 15 ± 1 samples (±6.7 %)
-    assert np.std(m.backend.dose.dose_uC_cm2()[core]) / total < 0.08
+    # (the simulator's 0.1 µm dose pixels hold 3 or 4 points of a 51.6 nm grid: compare their mean)
+    assert np.mean(m.backend.dose.dose_uC_cm2()[core]) == pytest.approx(300, rel=0.02)
 
 
 def test_lines_and_dots_charge(make_manager, calibration):

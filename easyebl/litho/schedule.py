@@ -57,7 +57,8 @@ from .height import ChipHeight
 __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
            "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
-           "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration", "field_pattern",
+           "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration",
+           "exposure_dose_factors", "written_point", "step_problem", "field_pattern",
            "clip_to_field", "MAGNIFICATIONS", "nearest_magnification", "op_from_dict", "find_beamcal",
            "FIXED_STEPS", "field_size_of", "calibration_problem", "beam_current_for",
            "faraday_problem"]
@@ -132,6 +133,7 @@ class PatternLibrary:
         self._encoded: dict = {}
         self._cells: dict = {}
         self._fields: dict = {}
+        self.generation = 0  # counts forget / clear: patterns kept elsewhere from before are stale
 
     def library(self, path: str):
         key = os.path.normcase(os.path.abspath(path))
@@ -204,11 +206,13 @@ class PatternLibrary:
         key = os.path.normcase(os.path.abspath(path))
         self._libs.pop(key, None)
         self._encoded.pop(key, None)
+        self.generation += 1
         for d in (self._cells, self._fields):
             for k in [k for k in d if k[0] == key]:
                 del d[k]
 
     def clear(self) -> None:
+        self.generation += 1
         self._libs.clear()
         self._encoded.clear()
         self._cells.clear()
@@ -995,6 +999,53 @@ def exposure_points(pattern, step_um: float) -> float:
     return n
 
 
+def exposure_dose_factors(op, library, flds=None) -> set:
+    """The dose factors (> 0) of the areas and lines *op* writes (every field; *flds*: its fields)."""
+    out = set()
+    for f in (flds if flds is not None else exposure_fields(op, library)):
+        if not f.path:
+            continue
+        for e in field_pattern(f, op, library):
+            if e.kind in ("area", "line") and e.dose_factor > 0:
+                out.add(float(e.dose_factor))
+    return out
+
+
+def written_point(dose_uC_cm2: float, step_nm: float, current_pa: float, rate: float, min_samples: int = 1,
+                  factor: float = 1.0) -> tuple:
+    """(point step µm, dwell s, samples) written for an area: the nominal *step_nm*'s dwell rounded to
+    whole samples at *rate*, the step scaled to keep the dose."""
+    from .runner import params_for_dose
+
+    return params_for_dose(dose_uC_cm2, step_nm * 1e-3, current_pa * 1e-12, None, rate,
+                           min_samples).area_point(factor)
+
+
+def step_problem(dose_uC_cm2: float, step_nm: float, current_pa: float, rate: float, min_samples: int = 1,
+                 factors=(1.0,)) -> str | None:
+    """Why the point step written is more than STEP_WARN_RATIO × off the nominal one (None: it is not)."""
+    from .runner import params_for_dose
+    from .writer import STEP_WARN_RATIO
+
+    if not current_pa or current_pa <= 0 or not rate:
+        return None
+    pr = params_for_dose(dose_uC_cm2, step_nm * 1e-3, current_pa * 1e-12, None, rate, min_samples)
+    bad = []
+    for f in sorted(set(factors) or {1.0}):
+        if f <= 0:
+            continue
+        st, dw, n = pr.area_point(f)
+        r = st / pr.area_step_um
+        if r > STEP_WARN_RATIO or r < 1.0 / STEP_WARN_RATIO:
+            bad.append(f"{st * 1e3:.3g} nm at dose factor {f:g} ({n} sample{'s' if n != 1 else ''}, {r:.2g}×)")
+    if not bad:
+        return None
+    return (f"the point step written is more than {STEP_WARN_RATIO:g}× off the nominal {step_nm:g} nm (the dwell "
+            f"rounded to whole samples at {rate / 1e6:.4g} MS/s): " + ", ".join(bad[:4])
+            + (f" and {len(bad) - 4} more" if len(bad) > 4 else "")
+            + " – change the beam current, the dose or the nominal step")
+
+
 def format_duration(t_s: float) -> str:
     """1.2 ms, 3.4 s, 5 min 20 s, 2 h 05 min."""
     t = float(t_s)
@@ -1028,6 +1079,10 @@ class StepPlan:
     beam_pa: float | None = None  # the beam current in force after the step (the measured one once known)
     beam_measured: bool = False  # *beam_pa* is the measured current (else the typed / reference one)
     points: float = 0.0  # its fields' weighted exposure points
+    dose_factors: set = field(default_factory=set)  # an Exposure's area / line dose factors (> 0)
+    step_um: float | None = None  # the point step written at dose factor 1 (the nominal one scaled: whole samples)
+    samples: int | None = None  # the dwell at dose factor 1 in samples
+    rate: float | None = None  # the DAC's sample rate planned with
 
     @property
     def target(self) -> tuple | None:  # the first field's stage target
@@ -1062,14 +1117,16 @@ def _calibration_of(positions: dict):
 def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = None, presets=None,
          library: PatternLibrary | None = None, chips: dict | None = None, calibration=None,
          preset: str | None = None, positions: dict | None = None, beamcals=None, start: int = 0,
-         field_sizes=None, measured_pa: float | None = None) -> list:
+         field_sizes=None, measured_pa: float | None = None, rate: float | None = None) -> list:
     """Walk *schedule* without hardware.  *chips*: {chip name: measured ChipTransform} (else the
     nominal map from the chip origin; a Global Align is assumed to measure what is known);
     *calibration*: the field calibration of the schedule's field size (None: none),
     *beamcals*: the stored beam calibrations; *field_at_1x_um*: the global field calibration
     (field = K / mag); *preset*: the beam preset in force before the schedule (None: not known);
     *positions*: {name: StagePosition} (with the calibration sample); *field_sizes*: [FieldSize]
-    (None: the defaults); *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
+    (None: the defaults); *rate*: the DAC's output rate the exposure streams at (None: the
+    schedule's vector-scan settings' default) – each dwell is rounded to whole samples and the point step
+    scaled; *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
     force must apply); *measured_pa*: the beam current a Measure beam current step measured (its
     Exposures' dwell and beam time; None: not measured yet).  One :class:`StepPlan` per operation."""
     from .fieldcal import Condition
@@ -1161,8 +1218,23 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                 _plan_exposure(sp, op, schedule, chips, axes, bmat, bc, field_um, library, i)
                 i_pa = ((measured_pa if measured else None) or cur) or 0.0
                 if not op.alignment_only and i_pa > 0:
-                    sp.dwell_s = dosemod.area_dwell_s(op.dose_uC_cm2, op.step_nm * 1e-3, i_pa * 1e-12)
-                    sp.beam_time_s = sp.points * sp.dwell_s
+                    from .compiler import scan_settings
+
+                    try:
+                        vs = scan_settings(schedule.vector_settings, rate)
+                        sp.rate, n_min = vs.rate, vs.min_samples_per_point
+                    except Exception:  # noqa: BLE001
+                        sp.rate, n_min = None, 1
+                    t0 = dosemod.area_dwell_s(op.dose_uC_cm2, op.step_nm * 1e-3, i_pa * 1e-12)
+                    sp.beam_time_s = sp.points * t0  # the dose exact: the beam time of the nominal points
+                    sp.dwell_s, sp.step_um = t0, op.step_nm * 1e-3
+                    if sp.rate:
+                        sp.step_um, sp.dwell_s, sp.samples = written_point(op.dose_uC_cm2, op.step_nm, i_pa, sp.rate,
+                                                                           n_min)
+                        w = step_problem(op.dose_uC_cm2, op.step_nm, i_pa, sp.rate, n_min,
+                                         sp.dose_factors or {1.0})
+                        if w:
+                            sp.warnings.append(w)
         except Exception as e:  # noqa: BLE001 - reported per step
             sp.warnings.append(f"{type(e).__name__}: {e}")
         sp.field_um, sp.current_pa, sp.measured = field_um, cur, measured
@@ -1218,6 +1290,8 @@ def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, 
             fp.fov_check = fc
             fp.points = exposure_points(pat, op.step_nm * 1e-3)
             sp.points += fp.points
+            sp.dose_factors.update(float(e.dose_factor) for e in pat
+                                   if e.kind in ("area", "line") and e.dose_factor > 0)
             if not fc.ok:
                 fp.warnings.append("pattern outside the field of view: " + fc.message())
         sp.fields.append(fp)

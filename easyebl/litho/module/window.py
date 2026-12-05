@@ -85,6 +85,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.view.contextRequested.connect(self._context_menu)
         self.view.markerPicked.connect(self._marker_picked)
         self.view.pickCancelled.connect(self._pick_cancelled)
+        self.view.dotsCancelled.connect(lambda: self.a_dots.setChecked(False))  # the shots not compiled
         self._picking = None  # marker picking on the plot: {op, kind, k, n}
         self.setCentralWidget(self.view)
 
@@ -107,6 +108,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.tab_chips.heightRequested.connect(lambda name: self.height_dialog(name))
         self.tab_schedule = ScheduleTab()
         self.tab_schedule.output_rate = lambda: self.hw.output_rate()
+        self.view.output_rate = self._output_rate
         self.tab_schedule.new_exposure = self._new_exposure
         ed = self.tab_schedule.editor
         ed.presets = self.hw.preset_names
@@ -289,8 +291,9 @@ class LithoWindow(QtWidgets.QMainWindow):
                                 "GDS: the Exposure's dose source)", lambda on: self._color_mode("dose", on), True)
         self.a_order = act("order", "Writing order", "the fields in the order they are written (numbers), and "
                            "the shapes in each field", lambda on: self.view.set_modes(order=on), True)
-        self.a_dots = act("dots", "Show dots", "the exposure points themselves, once the plot is zoomed in to "
-                          "50 × 50 µm or less (every n-th when there are very many)",
+        self.a_dots = act("dots", "Show dots", "the shots (10 nm filled circles, from the compiled job at the reference beam current), "
+                          "compiled once (progress dialog) and kept in memory; shown while the plot is zoomed in to "
+                          "10 × 10 µm or less and hidden above",
                           lambda on: self.view.set_modes(dots=on), True)
         self.field_actions = list(self.field_actions) + [self.a_move_pattern]
 
@@ -557,6 +560,13 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._update_status()
         return self.plans
 
+    def _output_rate(self):
+        """The DAQ's output rate the exposure streams at (None: not known: the compiler's default)."""
+        try:
+            return self.hw.output_rate()
+        except Exception:  # noqa: BLE001
+            return None
+
     def _plan(self, start: int = 0) -> list:
         try:
             presets = self.hw.preset_names()
@@ -566,7 +576,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                     calibration=self.settings.fieldcal(self.schedule.field_size),
                     preset=getattr(self.hw, "last_preset", None), positions=self.settings.positions(),
                     beamcals=self.settings.beamcals, start=start, field_sizes=self.settings.field_sizes,
-                    measured_pa=self.measured_pa)
+                    measured_pa=self.measured_pa, rate=self._output_rate())
 
     def warnings(self) -> list:
         return [(p.index, w) for p in (self.plans or self.replan()) for w in p.warnings]

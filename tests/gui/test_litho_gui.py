@@ -164,17 +164,26 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert none < v.filled_count() < full
     # the table: the beam time in the step's row, the dose and dwell at 100 pA in the second column
     assert " – ≈ " in tab.row_text(3) and tab.table.columnCount() == 2
-    assert tab.row_text(3, 1) == "300 µC/cm² · 12 µs"  # 300 µC/cm² · (20 nm)² / 100 pA
+    assert tab.row_text(3, 1) == "300 µC/cm² · 12 µs · 20 nm"  # 300 µC/cm² · (20 nm)² / 100 pA: 6 samples
     assert tab.row_text(2, 1) == "100 pA"  # skipped: the typed current
-    # 1 nA: a 1.2 µs dwell – below one sample at the default 500 kS/s (written as 2 µs), fine at 2 MS/s
+    # 1 nA: a 1.2 µs dwell – 0.6 samples at the default 500 kS/s: 1 sample (2 µs), the step scaled to keep
+    # the dose (20 nm · √(2 / 1.2)); at 2 MS/s 2.4 samples: 2 (1 µs), the step 18.3 nm
     win.schedule[2].current_pa = 1000.0
     win.replan()
-    assert tab.row_text(3, 1) == "500 µC/cm² · 2 µs" and "below one DAC sample (2 µs at 0.5 MS/s)" in         tab.table.item(3, 1).toolTip()
+    assert tab.row_text(3, 1) == "300 µC/cm² · 2 µs · 25.8 nm" and "whole samples at 0.5 MS/s" in         tab.table.item(3, 1).toolTip()
+    assert win.plans[3].samples == 1 and win.plans[3].step_um == pytest.approx(0.02 * math.sqrt(2 / 1.2))
+    assert not any("more than 2×" in w for w in win.plans[3].warnings)
     win.hw.output_rate = lambda: 2e6
     win.replan()
-    assert tab.row_text(3, 1) == "300 µC/cm² · 1.2 µs" and "below" not in tab.table.item(3, 1).toolTip()
-    win.schedule[2].current_pa = 100.0
+    assert tab.row_text(3, 1) == "300 µC/cm² · 1 µs · 18.3 nm"
+    # 10 nA: 0.12 µs – 1 sample at 0.5 MS/s, the step 81.6 nm: more than 2× the nominal 20 nm, a warning
     del win.hw.output_rate
+    win.schedule[2].current_pa = 10000.0
+    win.replan()
+    assert tab.row_text(3, 1) == "300 µC/cm² · 2 µs · 81.6 nm" and "more than 2×" in tab.table.item(3, 1).toolTip()
+    assert any("more than 2× off the nominal 20 nm" in w for w in win.plans[3].warnings)
+    win.schedule[2].current_pa = 100.0
+    win.replan()
     win.replan()
     calls = win.hw.calls
     assert calls[:2] == [("prepare",), ("move", 2000.0, 2000.0, ZC)] and ("wd", 11.3) in calls  # ×500, Z_cal, WD
@@ -758,23 +767,56 @@ def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     # the writing order: the field centres in turn, numbered
     win.a_order.setChecked(True)
     assert len(v._order.xData) == 2 and len(v._order_labels) == 2
-    # the exposure points (3 squares of 10 µm at 0.5 µm per field): only zoomed in to 50 × 50 µm or less
-    v.getPlotItem().getViewBox().setRange(xRange=(4800, 5200), yRange=(4800, 5200), padding=0)
-    win.a_dots.setChecked(True)
+    # the shots (3 squares of 10 µm at 0.5 µm per field): only zoomed in to 10 × 10 µm or less
+    vb = v.getPlotItem().getViewBox()
+    vb.setRange(xRange=(4800, 5200), yRange=(4800, 5200), padding=0)
+    import easyebl.litho.module.view as viewmod
+    compiled, dialogs = [], []
+    real_runs, real_dlg = viewmod.build_runs, QtWidgets.QProgressDialog
+
+    def counting_runs(*a, **k):
+        compiled.append(1)
+        return real_runs(*a, **k)
+
+    class Dlg(real_dlg):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            dialogs.append(self)
+
+    viewmod.build_runs, QtWidgets.QProgressDialog = counting_runs, Dlg
+    win.a_dots.setChecked(True)  # every field's shots compiled once, with a progress dialog
+    assert len(dialogs) == 1 and dialogs[0].maximum() == len(v._dot_fields) and len(compiled) == len(v._dot_fields)
+    assert len(v._shots) == len(v._dot_fields) * 3 * 20 * 20
     assert not v.dots_zoomed_in() and (v._dots.xData is None or not len(v._dots.xData))
-    assert "zoom in to 50 × 50 µm" in v.dots_note and v.legend.isVisibleTo(v)
-    box, pat, params, g, c = v._dot_fields[0]
-    p0 = g.to_scs(v._field_dots(pat, params)[0] + c)  # an exposure point: the view around it, 30 µm
-    v.getPlotItem().getViewBox().setRange(xRange=(p0[0] - 15, p0[0] + 15), yRange=(p0[1] - 15, p0[1] + 15),
-                                          padding=0)
-    assert v.dots_zoomed_in()  # (the aspect is kept: Y a bit taller, still under 50 µm)
-    qtbot.waitUntil(lambda: v._dots.xData is not None and len(v._dots.xData) > 0, timeout=3000)
-    (x0, x1), (y0, y1) = v.getPlotItem().getViewBox().viewRange()
+    assert "zoom in to 10 × 10 µm" in v.dots_note and v.legend.isVisibleTo(v)
+    box, pat, params, g, c, vector = v._dot_fields[0]
+    shots = v._field_dots(pat, params, vector)
+    assert len(shots) == 3 * 20 * 20  # the compiled job's shots: every point of the 3 squares gets beam time
+    p0 = g.to_scs(shots[len(shots) // 2] + c)  # a shot: the view around it, 0.4 µm
+    vb.setRange(xRange=(p0[0] - 0.2, p0[0] + 0.2), yRange=(p0[1] - 0.2, p0[1] + 0.2), padding=0)
+    assert v.dots_zoomed_in()  # (the aspect is kept: Y a bit taller, still under 10 µm)
+    qtbot.waitUntil(lambda: v._dots.xData is not None and len(v._dots.xData) > 0, timeout=3000)  # shown by itself
+    (x0, x1), (y0, y1) = vb.viewRange()
     xs, ys = v._dots.xData, v._dots.yData
     assert np.all((xs >= min(x0, x1)) & (xs <= max(x0, x1)) & (ys >= min(y0, y1)) & (ys <= max(y0, y1)))
-    assert 0 < len(xs) < 2 * 3 * 20 * 20 and v.dots_note.endswith("exposure points shown")  # only those in view
-    v.getPlotItem().getViewBox().setRange(xRange=(4900, 5100), yRange=(4980, 5020), padding=0)  # 200 µm wide
+    assert 0 < len(xs) <= 9 and v.dots_note.endswith("shots shown")  # only those in view
+    assert v._dots.opts["symbolSize"] == pytest.approx(0.01) and not v._dots.opts["pxMode"]  # 10 nm circles
+    vb.setRange(xRange=(p0[0] - 15, p0[0] + 15), yRange=(p0[1] - 15, p0[1] + 15), padding=0)  # 30 µm: hidden
     qtbot.waitUntil(lambda: v._dots.xData is None or not len(v._dots.xData), timeout=3000)
+    assert "zoom in to 10 × 10 µm" in v.dots_note
+    vb.setRange(xRange=(p0[0] - 0.2, p0[0] + 0.2), yRange=(p0[1] - 0.2, p0[1] + 0.2), padding=0)  # in again
+    qtbot.waitUntil(lambda: v._dots.xData is not None and len(v._dots.xData) > 0, timeout=3000)
+    win.a_order.setChecked(False)
+    win.a_order.setChecked(True)  # a redraw: the same fields, nothing compiled again
+    assert len(compiled) == len(v._dot_fields) and len(dialogs) == 1  # panning / zooming: from memory only
+    win.a_dots.setChecked(False)
+    # cancelled: Show dots goes off by itself
+    v._shots_key = None
+    v.__dict__["_dots_cache"] = {}
+    Dlg.wasCanceled = lambda self: True
+    win.a_dots.setChecked(True)
+    assert not win.a_dots.isChecked() and not v.show_dots and len(dialogs) == 2
+    viewmod.build_runs, QtWidgets.QProgressDialog = real_runs, real_dlg
     win.a_dots.setChecked(False)
     win.a_order.setChecked(False)
     assert v._dots.xData is None or len(v._dots.xData) == 0
@@ -1392,10 +1434,10 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     text = tab.editor.readout.text()
     assert "dwell 12 µs/point at 100 pA" in text and "measured beam current" in text
     win.replan()
-    assert tab.row_text(3, 1) == "300 µC/cm² · 12 µs" and tab.row_text(2, 1) == "100 pA (ref.)"  # not measured yet
+    assert tab.row_text(3, 1) == "300 µC/cm² · 12 µs · 20 nm" and tab.row_text(2, 1) == "100 pA (ref.)"  # not measured yet
     # measured (the run's event): the list and the editor show the dwell and beam time at that current
     win.sig.event.emit("beam_current", {"current_pa": 200.0, "index": 2, "centre_um": (0.0, 0.0)})
-    qtbot.waitUntil(lambda: tab.row_text(3, 1) == "300 µC/cm² · 6 µs")  # 300 µC/cm² · (20 nm)² / 200 pA
+    qtbot.waitUntil(lambda: tab.row_text(3, 1) == "300 µC/cm² · 6 µs · 20 nm")  # 300 µC/cm² · (20 nm)² / 200 pA
     assert tab.row_text(2, 1) == "200 pA" and " – ≈ " in tab.row_text(3)
     p = win.plans[3]
     assert p.dwell_s == pytest.approx(6e-6) and p.beam_time_s == pytest.approx(p.points * 6e-6) and p.points > 0
@@ -1462,7 +1504,7 @@ def test_the_exposure_array(win, tmp_path, qtbot):
     tab.select(3)
     win.replan()
     ed = tab.editor
-    assert not ed.array_group.isChecked() and tab.row_text(3, 1) == "300 µC/cm² · 12 µs"
+    assert not ed.array_group.isChecked() and tab.row_text(3, 1) == "300 µC/cm² · 12 µs · 20 nm"
     ed.array_group.setChecked(True)
     qtbot.waitUntil(lambda: getattr(ed, "array_info", None) is not None and ed.op.array)
     ed.array_ny.setValue(1)
@@ -1472,7 +1514,7 @@ def test_the_exposure_array(win, tmp_path, qtbot):
     assert op.array_n == (3, 1) and op.array_dose_step == 0.5 and "1.000 … 2.000" in ed.array_info.text()
     assert op.array_same_field and not op.array_centered
     win.replan()
-    assert tab.row_text(3, 1) == "300–600 µC/cm² · 12–24 µs" and "array 3×1" in tab.row_text(3)
+    assert tab.row_text(3, 1) == "300–600 µC/cm² · 12–24 µs · 20 nm" and "array 3×1" in tab.row_text(3)
     # 3 copies 50 µm apart in the 200 µm field: the third (x 80 … 120) cut at the field's edge
     op.array_pitch = (50.0, 0.0)
     win.replan()

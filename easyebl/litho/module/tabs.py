@@ -6,7 +6,7 @@ import os
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..schedule import (KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure,
-                        Operation, dose_readout, format_duration)
+                        Operation, dose_readout, format_duration, written_point)
 
 __all__ = ["StagePositionsTab", "PositionsHub", "ChipsTab", "HeightDialog", "ScheduleTab", "OpEditor"]
 
@@ -1322,6 +1322,10 @@ class OpEditor(QtWidgets.QWidget):
             cur, measured = self.current_for(op)
             text = dose_readout(op.dose_uC_cm2, op.step_nm, cur, measured)
             p = self.plan_of(op)
+            if p is not None and p.step_um is not None and p.samples:
+                text += (f"; written: {p.samples} sample{'s' if p.samples != 1 else ''} = {p.dwell_s * 1e6:.4g} µs at "
+                         f"{p.rate / 1e6:.4g} MS/s, point step {p.step_um * 1e3:.4g} nm (scaled from the nominal "
+                         f"{op.step_nm:g} nm so the dose stays exact)")
             if p is not None and p.beam_time_s is not None:
                 text += f"; beam time ≈ {format_duration(p.beam_time_s)} (exposure only: no stage, alignment "                         "or settling)"
             self.readout.setText(text)
@@ -1614,35 +1618,37 @@ class ScheduleTab(QtWidgets.QWidget):
                 else ("– pA", "skipped, no current typed", "#f88")
         if not isinstance(op, Exposure) or op.alignment_only:
             return "", "", None
-        from ..compiler import scan_settings
+        from ..writer import STEP_WARN_RATIO
 
         lo, hi = op.array_dose_factors()
-        dwell = p.dwell_s if p is not None else None
-        try:
-            vs = scan_settings(self.schedule.vector_settings, self.output_rate())
-            t_min = vs.min_samples_per_point / vs.rate
-        except Exception:  # noqa: BLE001
-            t_min = 0.0
         d0 = op.dose_uC_cm2
 
         def rng(a, b, fmt, unit):
             return f"{fmt(a)} {unit}" if abs(b - a) <= 1e-12 * max(1.0, abs(a)) else f"{fmt(a)}–{fmt(b)} {unit}"
 
         g = lambda v: f"{v:.4g}"  # noqa: E731
-        if dwell is None:
+        if p is None or p.dwell_s is None:
             return (f"{rng(d0 * lo, d0 * hi, g, 'µC/cm²')} · – µs", "nominal dose; the dwell once the beam current "
                     "is known", None)
-        # the writer gives every point at least one sample: a shorter dwell writes a higher dose
-        dw = [max(dwell * f, t_min) if f > 0 else 0.0 for f in (lo, hi)]
-        dose = [d0 * x / dwell for x in dw]
-        clamped = any(f > 0 and dwell * f < t_min for f in (lo, hi))
-        text = f"{rng(dose[0], dose[1], g, 'µC/cm²')} · {rng(dw[0] * 1e6, dw[1] * 1e6, g, 'µs')}"
-        tip = "actual dose (× the GDS datatype's factor) and dwell per point"
-        if clamped:
-            tip += (f"; the dwell is below one DAC sample ({t_min * 1e6:.3g} µs at {vs.rate / 1e6:.4g} MS/s): the "
-                    "points are written longer – "
-                    "a higher dose than set (lower the beam current or raise the dose / step)")
-        return text, tip, "#fb4" if clamped else None
+        if not p.rate or not p.beam_pa:
+            return (f"{rng(d0 * lo, d0 * hi, g, 'µC/cm²')} · {g(p.dwell_s * lo * 1e6)} µs", "dose and dwell per point",
+                    None)
+        # every dwell a whole number of samples, the point step scaled so the dose stays exact
+        factors = sorted(f for f in {lo, hi} if f > 0)  # (× the GDS's factors: the plan warns about those)
+        pts = [written_point(d0, op.step_nm, p.beam_pa, p.rate, 1, f) for f in factors] if factors else []
+        if not pts:
+            return f"{rng(d0 * lo, d0 * hi, g, 'µC/cm²')} · 0 µs", "dose 0: nothing written", None
+        dws = [x[1] * 1e6 for x in pts]
+        steps = [x[0] * 1e3 for x in pts]
+        ratios = [x / op.step_nm for x in steps]
+        bad = max(ratios) > STEP_WARN_RATIO or min(ratios) < 1 / STEP_WARN_RATIO
+        text = (f"{rng(d0 * lo, d0 * hi, g, 'µC/cm²')} · {rng(min(dws), max(dws), g, 'µs')} · "
+                f"{rng(min(steps), max(steps), lambda v: f'{v:.3g}', 'nm')}")
+        tip = (f"dose (× the GDS datatype's factor), dwell per point – whole samples at {p.rate / 1e6:.4g} MS/s – "
+               f"and the point step written (nominal {op.step_nm:g} nm, scaled so the dose stays exact)")
+        if bad:
+            tip += f"; the step is more than {STEP_WARN_RATIO:g}× off the nominal one: change the current, dose or step"
+        return text, tip, "#fb4" if bad else None
 
     def _update_item(self, i: int, message: str = "") -> None:
         it = self.table.item(i, 0)
