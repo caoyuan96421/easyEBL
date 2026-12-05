@@ -16,10 +16,10 @@ T 3528 /°).
   SEM settings sent during a move wait in the queue and go out after it, the
   background reads pause (:attr:`MicroscopeLink.exclusive`), and a second move is
   refused (:class:`StageBusy`).  Only STOP gets through.
-* **Polling** – each controller (``R3`` reads both motors of X/Y and of Z/T; R
-  alone) is a task of the link's :class:`~easyebl.microscope.poll.Poller`, next to
-  the SEM readbacks: X/Y and Z/T at level 3, R at level 4 (:data:`POLL_LEVELS`;
-  at least every 15 s).  Lowest priority, so SEM settings always go first.
+* **Polling** – the X/Y controller (``R3`` reads both motors) is read every round of
+  the link's :class:`~easyebl.microscope.poll.Poller`, after the SEM readbacks; every
+  :data:`ZT_PERIOD_S` (10 s) Z/T is read in its place.  R is not polled (read on demand:
+  :meth:`StageControl.refresh`).  Lowest priority, so SEM settings always go first.
 * **Moves** – absolute or relative targets for any axes.  ``C0`` starts both
   motors of a controller, so the partner axis is re-targeted at its own
   position (``hold_partners``).  A move returns a Future that resolves with the
@@ -55,13 +55,21 @@ from .s3000 import Axis, MotionError, MotionState, StageRejectedBySem, axis_unit
 from .s3000.errors import CommandFailed
 from .s3000.stage import AxisEvent
 
-__all__ = ["StageControl", "StageBusy", "AXES", "POLL_LEVELS"]
+__all__ = ["StageControl", "StageBusy", "AXES", "ZT_PERIOD_S"]
 
-#: background-read priority levels per controller (easyebl.microscope.poll); T comes with Z
-POLL_LEVELS = {"stage X/Y": 3, "stage Z/T": 3, "stage R": 4}
+#: Z/T (one controller) is read in place of X/Y this often in the background (s); R is not polled
+ZT_PERIOD_S = 10.0
 #: X / Y always end a move travelling in + by at least this much (backlash clearing)
 DEFAULT_BACKLASH_UM = 50.0
 APPROACH_AXES = ("X", "Y")
+def _offset(axis: str, read: float, setpoint: float) -> float:
+    """How far *read* is from *setpoint*; R turns all the way round, so 360° is 0° (−180…180)."""
+    d = float(read) - float(setpoint)
+    if axis == "R":
+        d = (d + 180.0) % 360.0 - 180.0
+    return d
+
+
 #: a move ends when each commanded axis reads within this of its setpoint (µm / deg)
 DEFAULT_SETTLE_TOL = {"X": 0.5, "Y": 0.5, "Z": 0.5, "R": 0.01, "T": 0.01}
 #: axes that keep correcting on their encoders after reporting STOPPED
@@ -135,10 +143,12 @@ class StageControl:
         self._halt_lock = threading.Lock()
         self._polling = bool(polling)
         link.session.stage.add_listener(self._on_stage_message)
-        for u, name in ((0, "stage X/Y"), (2, "stage Z/T"), (1, "stage R")):
-            link.poller.add(name, lambda s, u=u: self._read_controller(s, u), level=POLL_LEVELS[name], owner=self,
-                            key=("stage-read", u), what=f"stage read (controller {u})",
-                            enabled=lambda: self._polling and not self._busy, cost_s=1.1)
+        ok = lambda: self._polling and not self._busy  # noqa: E731
+        link.poller.add("stage X/Y", lambda s: self._read_controller(s, 0), order=10, owner=self,
+                        key=("stage-read", 0), what="stage read (controller 0)", enabled=ok, cost_s=1.1)
+        link.poller.add("stage Z/T", lambda s: self._read_controller(s, 2), replaces="stage X/Y",
+                        period_s=ZT_PERIOD_S, owner=self, key=("stage-read", 2), what="stage read (controller 2)",
+                        enabled=ok, cost_s=1.1)
 
     # ------------------------------------------------------------------ state
     @staticmethod
@@ -388,7 +398,7 @@ class StageControl:
                 pos = {a: self.positions[a] for a in setpoints}
             if any(v is None for v in pos.values()):
                 raise MotionError("settling: the position could not be read")
-            off = {a: pos[a] - v for a, v in setpoints.items()}
+            off = {a: _offset(a, pos[a], v) for a, v in setpoints.items()}
             bad = {a: d for a, d in off.items() if abs(d) > self.settle_tol.get(a, 0.0)}
             if not bad:
                 return

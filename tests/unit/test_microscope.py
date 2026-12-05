@@ -149,43 +149,67 @@ def test_repeated_settings_coalesce(mic):
     assert sem.magnification() == MAGNIFICATIONS[MAGNIFICATIONS.index(1000) + 6]
 
 
-def test_poller_reads_each_level_half_as_often_and_none_beyond_the_floor():
-    """Order: the largest age / 2 ** (level - 1) first, whatever the read time; overdue before all."""
-    from easyebl.microscope.poll import PollTask
-
-    l1, l3 = PollTask("l1", None, level=1, cost=5.0), PollTask("l3", None, level=3, cost=0.01)
-    l1.last = l3.last = 100.0
-    assert l1.score(101.0) == pytest.approx(1.0) and l3.score(101.0) == pytest.approx(0.25)
-    assert l1.score(101.0) > l3.score(101.0)  # same age: the important one, although it is slow
-    assert l3.score(104.1) > l1.score(101.0)  # level 3 goes when 4x older
-    assert PollTask("new", None).score(0.0) == float("inf")
-    late = PollTask("late", None, level=9)
-    late.last = 84.0
-    assert late.score(100.0, 2.0, 15.0) > l1.score(100.0 + 1e3, 2.0, 15.0 * 1e9)  # overdue beats any
+def test_poller_reads_a_fixed_round_with_every_nth_and_replacing_tasks():
+    """MAG → FOCUS C → FOCUS F → [HV every 2nd round] → X/Y, and Z/T in place of X/Y once its period passed."""
+    link = MicroscopeLink.simulated(command_delay_s=0.0)
+    seen = []
+    try:
+        poller = link.poller
+        with poller.held():
+            for name, kw in (("mag", dict(order=0)), ("fc", dict(order=1)), ("ff", dict(order=2)),
+                             ("hv", dict(order=3, every=2)), ("xy", dict(order=10)),
+                             ("zt", dict(replaces="xy", period_s=0.25))):
+                poller.add(name, lambda s, n=name: (seen.append(n), time.sleep(0.01)), **kw)
+            assert [t.name for t in poller.round_tasks(0)] == ["mag", "fc", "ff", "hv", "xy"]
+            assert [t.name for t in poller.round_tasks(1)] == ["mag", "fc", "ff", "xy"]
+        t0 = time.monotonic()
+        while seen.count("zt") < 3 and time.monotonic() - t0 < 10:
+            time.sleep(0.02)
+    finally:
+        link.close()
+    # rounds: the place of the stage read alternates X/Y and Z/T as their period allows
+    rounds, cur = [], []
+    for n in seen:
+        if n == "mag" and cur:
+            rounds.append(cur)
+            cur = []
+        cur.append(n)
+    rounds = rounds[1:]  # the round the loop was in when the tasks were added
+    assert all(r[:3] == ["mag", "fc", "ff"] and r[-1] in ("xy", "zt") for r in rounds)
+    with_hv = [("hv" in r) for r in rounds]
+    assert all(a != b for a, b in zip(with_hv, with_hv[1:]))  # HV every second round
+    assert seen.count("xy") > seen.count("zt") >= 3  # Z/T: once per period, in place of X/Y
+    assert not any(r.count("xy") + r.count("zt") > 1 for r in rounds)
 
 
 def test_poller_schedule_on_the_simulator(monkeypatch):
-    """Every SEM item and stage controller is a task; costs are measured; nothing waits past the floor."""
+    """Only MAG, the focus, HV and the stage X/Y (Z/T in its place every ZT_PERIOD_S) are read in the background."""
+    import easyebl.microscope.stage as stage_mod
+
+    monkeypatch.setattr(stage_mod, "ZT_PERIOD_S", 0.5)
     link = MicroscopeLink.simulated(command_delay_s=0.01)
     try:
         sem = SEMControl(link, refresh_on_start=False)
         stage = StageControl(link)
         poller = link.poller
-        names = {t.name for t in poller.tasks()}
-        assert {f"SEM {i}" for i in ("MAG", "HV", "FOCUS C", "STG X")} <= names and "SEM WD" not in names
-        assert {"stage X/Y", "stage Z/T", "stage R"} <= names
-        lv = {x.name: x.level for x in poller.tasks()}
-        assert lv["SEM MAG"] == lv["SEM HV"] == 1 and lv["SEM FOCUS F"] == lv["SEM STG X"] == lv["SEM BEAM C"] == 2
-        assert lv["stage X/Y"] == lv["stage Z/T"] == 3 and lv["stage R"] == lv["SEM CONT"] == 4
+        assert {t.name for t in poller.tasks()} == {"SEM MAG", "SEM FOCUS C", "SEM FOCUS F", "SEM HV",
+                                                    "stage X/Y", "stage Z/T"}  # R and the rest: on demand
+        assert poller.task("SEM HV").every == 2 and poller.task("stage Z/T").replaces == "stage X/Y"
         t0 = time.monotonic()
         while (any(t.reads < 2 for t in poller.tasks()) and time.monotonic() - t0 < 60):
             time.sleep(0.1)
         assert all(t.reads >= 2 for t in poller.tasks())
         assert all(t.cost > 0 and t.period for t in poller.tasks())  # measured, not the guesses
+        assert poller.task("SEM MAG").reads > poller.task("SEM HV").reads
         reads = [(p, w) for p, w in link.executed if w.startswith(("SEM read", "stage read"))]
         assert reads and all(p == POLL for p, _ in reads)
+        assert not any("controller 1" in w for _, w in reads)  # R is never polled
         assert sem.magnification() is not None and stage.positions["X"] == pytest.approx(0x17077D / 25.6)
-        assert stage.poll_period_s() is not None
+        assert stage.positions["R"] is None and stage.poll_period_s() is not None
+        # Read All: everything but the focus (polled anyway)
+        from easyebl.microscope.sem import ON_DEMAND_ITEMS
+
+        assert "FOCUS C" not in ON_DEMAND_ITEMS and {"HV", "STG X", "CONT", "SCAN"} <= set(ON_DEMAND_ITEMS)
         # a setting waits for one read at most
         last = link.executed[-1]  # the log keeps the last 200: find the place by identity
         sem.set_magnification(2000).result(10)
@@ -204,23 +228,6 @@ def test_poller_schedule_on_the_simulator(monkeypatch):
         while poller.reads < n + 2 and time.monotonic() - t0 < 10:
             time.sleep(0.05)
         assert poller.reads >= n + 2 and all(w.startswith("stage read") for _, w in link.executed[-2:])
-    finally:
-        link.close()
-
-
-def test_poller_never_lets_a_low_level_wait_past_the_floor(monkeypatch):
-    """A task of a very low level is still read every MAX_PERIOD_S."""
-    from easyebl.microscope.poll import Poller
-
-    monkeypatch.setattr(Poller, "MAX_PERIOD_S", 1.0)
-    link = MicroscopeLink.simulated(command_delay_s=0.0)
-    try:
-        poller = link.poller
-        poller.add("top", lambda s: time.sleep(0.01), level=1)
-        slow = poller.add("low", lambda s: time.sleep(0.05), level=30)  # by level alone: ~never
-        time.sleep(4.0)
-        assert slow.reads >= 3 and slow.period == pytest.approx(1.0, abs=0.3)
-        assert poller.task("top").reads > 20 * slow.reads
     finally:
         link.close()
 
@@ -673,3 +680,14 @@ def test_holding_the_poller_stops_background_reads():
         assert link.poller.reads > n and not link.poller.is_held
     finally:
         link.close()
+
+
+def test_r_reads_360_as_0_when_a_move_settles():
+    """R turns all the way round: a move to 0° that reads 360° (or 359.999°) has arrived."""
+    from easyebl.microscope.stage import _offset
+
+    assert _offset("R", 360.0, 0.0) == pytest.approx(0.0)
+    assert _offset("R", 359.999, 0.0) == pytest.approx(-0.001)
+    assert _offset("R", 0.002, 359.999) == pytest.approx(0.003)
+    assert _offset("R", 190.0, 0.0) == pytest.approx(-170.0)
+    assert _offset("T", 360.0, 0.0) == 360.0 and _offset("X", 10.0, 4.0) == 6.0

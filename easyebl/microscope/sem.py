@@ -4,11 +4,10 @@
 on top of a :class:`~easyebl.microscope.link.MicroscopeLink`:
 
 * **readbacks** are cached (``state``) and returned at once; they are refreshed
-  when the module starts, after every setting, and continuously in the
-  background: every item is a task of the link's
-  :class:`~easyebl.microscope.poll.Poller` at a priority level (:data:`POLL_LEVELS`:
-  MAG / HV most often, none less often than every 15 s), so changes made on the
-  SEM's own panel are picked up;
+  when the module starts, after every setting and on demand (:meth:`SEMControl.refresh`,
+  *Read All*).  Only what is changed on the SEM's own panel during work is read in the
+  background (:data:`POLLED`, the link's :class:`~easyebl.microscope.poll.Poller`): MAG and
+  the coarse / fine focus (the WD) every round, HV every second round;
 * **settings** are queued at the highest priority (``SEM_SET``) and return a
   Future.  Repeated settings of the same quantity *coalesce*: ten mouse-wheel
   steps while one ``MAG`` transaction is on the wire become one more
@@ -30,21 +29,20 @@ from .link import READ, SEM_SET, MicroscopeLink
 from .s3000 import commands as C
 from .s3000.focus_wd import COARSE_MIN, WD_RANGE_MM, focus_for_wd, wd_from_focus
 
-__all__ = ["SEMControl", "STATUS_ITEMS", "ALL_ITEMS", "POLL_LEVELS", "MAGNIFICATIONS", "SCAN_MODES", "PRESET_KEYS"]
+__all__ = ["SEMControl", "STATUS_ITEMS", "ALL_ITEMS", "POLLED", "ON_DEMAND_ITEMS", "MAGNIFICATIONS", "SCAN_MODES",
+           "PRESET_KEYS"]
 
 #: read on start and by "Refresh"
 ALL_ITEMS = ("HV", "MAG", "EMI", "BEAM C", "BEAM F", "FOCUS C", "FOCUS F", "STG X", "STG Y",
              "CONT", "BRT", "RUN", "INPUTS AF", "SCAN")
 #: the readbacks that matter most to imaging / EDS
 STATUS_ITEMS = ("MAG", "HV", "FOCUS C", "FOCUS F")
-#: background-read priority levels (easyebl.microscope.poll; each level is read half as often as the
-#: one above): 1 what imaging / EDS depend on, 2 the column settings, 4 (default) the rest
-POLL_LEVELS = {"MAG": 1, "HV": 1,
-               "FOCUS C": 2, "FOCUS F": 2, "STG X": 2, "STG Y": 2, "BEAM C": 2, "BEAM F": 2}
-POLL_LEVEL_DEFAULT = 4
-#: not polled (none): the working distance is never read from the SEM – it is computed from the
-#: coarse and fine focus (s3000.focus_wd), with µm resolution
-NOT_POLLED: tuple = ()
+#: the background reads (easyebl.microscope.poll): item -> (place in the round, every n rounds).
+#: The working distance is never read from the SEM – it is computed from the coarse and fine focus
+#: (s3000.focus_wd), with µm resolution
+POLLED = {"MAG": (0, 1), "FOCUS C": (1, 1), "FOCUS F": (2, 1), "HV": (3, 2)}
+#: what Read All reads: everything but the focus (polled all the time)
+ON_DEMAND_ITEMS = tuple(i for i in ALL_ITEMS if i not in ("FOCUS C", "FOCUS F"))
 
 MAGNIFICATIONS: tuple[int, ...] = C.ALLOWED_MAGNIFICATIONS
 SCAN_MODES = C.SCAN_MODES  # {"F": "TV scan 1", …}
@@ -102,10 +100,10 @@ class SEMControl(MicroscopeControl):
         self._jobs: dict = {}
         self._listeners: list[Callable[[dict], None]] = []
         self._polling = bool(polling)
-        for item in (i for i in ALL_ITEMS if i not in NOT_POLLED):
+        for item, (order, every) in POLLED.items():
             link.poller.add(f"SEM {item}", lambda s, i=item: self._read_items(s, (i,)), owner=self,
                             key=("sem-read", (item,)), what=f"SEM read {item}", enabled=lambda: self._polling,
-                            level=POLL_LEVELS.get(item, POLL_LEVEL_DEFAULT), cost_s=0.3)
+                            order=order, every=every, cost_s=0.3)
         if refresh_on_start:
             self.refresh()
 

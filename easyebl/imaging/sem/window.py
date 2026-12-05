@@ -14,7 +14,7 @@ from ..export import auto_levels, save_frame
 from .advanced import AdvancedDialog, SaveSettings
 from .display import ContrastBrightness, format_length
 from ...microscope.control import MicroscopeControl, StubMicroscope
-from .panels import CapturePanel, ColumnPanel, FieldOfViewPanel, ImagePanel, ScanPanel
+from .panels import CapturePanel, FieldOfViewPanel, ImagePanel, ScanPanel
 from ...gui.icons import icon, tool_bar
 from .view import SEMImageView, render_annotated
 
@@ -70,6 +70,8 @@ class SEMWindow(QtWidgets.QMainWindow):
 
     #: an automatic function of the SEM ended (on any thread): (kind, message, ok)
     autoFinished = QtCore.Signal(str, str, bool)
+    #: our auto focus / stigmation's events (AutoTuner listener, any thread), handed to the GUI thread
+    tuneEvent = QtCore.Signal(object)
 
     REFRESH_MS = 16  # display poll (≈60 Hz); frames are shown as soon as they are published
     #: how long a routine of the SEM's own (ABC, AGA) waits for the stopped scan to hand the
@@ -133,7 +135,6 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.capture = CapturePanel()
         self.image = ImagePanel(engine, self.cb, self.notify)
         self.fov = FieldOfViewPanel(engine, self.notify)
-        self.column = ColumnPanel(self.mic, self.notify)
         # auto focus / stigmation: the backend's (shared with lithography), else one of our own
         self.autotune = getattr(microscope_bundle, "autotune", None)
         self._own_autotune = False
@@ -142,11 +143,12 @@ class SEMWindow(QtWidgets.QMainWindow):
 
             self.autotune = AutoTuner(engine, self.mic)
             self._own_autotune = True
-        self.column.set_autotune(self.autotune)
+        if self.autotune is not None:
+            self.autotune.add_listener(self.tuneEvent.emit)
         side = QtWidgets.QWidget()
         sl = QtWidgets.QVBoxLayout(side)
         sl.setContentsMargins(4, 4, 4, 4)
-        for w in (self.scan, self.capture, self.image, self.fov, self.column):
+        for w in (self.scan, self.capture, self.image, self.fov):
             sl.addWidget(w)
         self.b_adv = QtWidgets.QPushButton("Advanced…")
         self.b_adv.clicked.connect(self.open_advanced)
@@ -189,9 +191,7 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.view.pointerMoved.connect(self._pointer)
         self.view.measureChanged.connect(self._measure_changed)
         self.autoFinished.connect(self._auto_finished)
-        self.column.tune_handler = lambda what: (self.auto_stigmate() if what == "stig" else
-                                                 self.focus_and_stigmate() if what == "both" else self.auto_focus(what))
-        self.column.tuneEvent.connect(self._tune_busy)
+        self.tuneEvent.connect(self._tune_busy)
 
         self.timer = QtCore.QTimer(self)
         self.timer.setTimerType(QtCore.Qt.PreciseTimer)
@@ -341,11 +341,9 @@ class SEMWindow(QtWidgets.QMainWindow):
                 self._acb_pending = True  # Auto levels (the Image group) on the next image
 
     def set_run_lock(self, mode: str) -> None:
-        """A lithography schedule runs (*mode* "run" / "focus", see the Column panel): auto focus,
-        auto stigmation and AGA locked here and in the Column panel; ABC, brightness / contrast and
-        the scan zoom stay free."""
+        """A lithography schedule runs (*mode* "run" / "focus"): auto focus, auto stigmation and AGA
+        locked; ABC, brightness / contrast and the scan zoom stay free."""
         self.run_lock = mode or ""
-        self.column.set_run_lock(self.run_lock)
         try:
             self._sync_tools(self.engine.state)
         except Exception:  # noqa: BLE001
@@ -354,6 +352,8 @@ class SEMWindow(QtWidgets.QMainWindow):
 
     def _tune_busy(self, ev: dict) -> None:
         """Our auto focus / stigmation: progress in the modal window; it closes at the end."""
+        if ev.get("type") == "done" and ev.get("text"):
+            self.notify(ev["text"])
         b = self.busy
         if b is None or getattr(b, "kind", "") != "tune":
             return
@@ -718,7 +718,6 @@ class SEMWindow(QtWidgets.QMainWindow):
                               f"({c.samples_per_pixel} samples) · pre-line {c.preline_s * 1e6:g} µs · "
                               f"flyback {c.flyback_s * 1e6:g} µs · frame settle {c.frame_settle_s * 1e6:g} µs · "
                               f"pixel settle {c.settle_samples}")
-        self.column.sync()
         self.fov.sync()
         self._sync_microscope_info()
         self._sync_view_info()
@@ -1172,12 +1171,32 @@ class SEMWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ close
     # ------------------------------------------------------------- auto focus / stigmation
+    def start_tune(self, what: str):
+        """*what*: "auto" / "fine" / "coarse" focus, "stig", or "both".  Returns the future (or None)."""
+        t = self.autotune
+        if t is None:
+            self.notify("auto focus / stigmation needs the microscope (remote control) and the imaging engine")
+            return None
+        try:
+            if what == "stig":
+                return t.auto_stigmate()
+            if what == "both":
+                return t.focus_and_stigmate()
+            return t.auto_focus(what)
+        except Exception as e:  # noqa: BLE001
+            self.notify(f"auto focus / stigmation: {e}")
+            return None
+
+    def cancel_tune(self) -> None:
+        if self.autotune is not None:
+            self.autotune.cancel()
+
     def _tune(self, what: str, title: str):
-        fut = self.column.start_tune(what)
+        fut = self.start_tune(what)
         if fut is not None:
             b = self._busy(title, f"{title}: test images of this scan field – easyEBL waits until it has "
                                   f"finished.  Cancel (Esc) sets the start values again.",
-                           cancel=self.column.cancel_tune)
+                           cancel=self.cancel_tune)
             b.kind = "tune"
             if fut.done():  # (ended before the window was there)
                 self._end_busy(fut.exception() is None and bool(getattr(fut.result(), "ok", True)))
@@ -1200,7 +1219,8 @@ class SEMWindow(QtWidgets.QMainWindow):
         if self.recording:  # offer to save what was recorded
             self.stop_record()
         tuner = self.autotune
-        self.column.set_autotune(None)
+        if tuner is not None:
+            tuner.remove_listener(self.tuneEvent.emit)
         if tuner is not None and self._own_autotune:
             tuner.close()
         if self._own_scale:

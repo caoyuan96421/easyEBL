@@ -3,7 +3,7 @@
 The serial port can be opened by one program at a time, so the easyEBL
 backend opens it once (:func:`open_bundle`) and hands the same
 :class:`MicroscopeBundle` to every window that needs it: the SEM window
-(column panel, data bar, image metadata), the EDS window (beam voltage) and
+(data bar, image metadata), the EDS window (beam voltage) and
 the microscope window.
 """
 from __future__ import annotations

@@ -34,10 +34,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .backend import COMPONENTS
 
-__all__ = ["MainWindow", "ModuleHost", "MessageLog", "UI_POINT_SIZE"]
-
-#: the one font size of the program (points) – small enough for everything to fit a 1080p screen
-UI_POINT_SIZE = 8.0
+__all__ = ["MainWindow", "ModuleHost", "MessageLog"]
 
 TABS = (("sem", "SEM"), ("eds", "EDS"), ("litho", "Lithography"))
 #: margins inside the panels' group boxes: the top one clears the title (the theme draws it in the
@@ -258,7 +255,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.left_dock = self._dock("Microscope", "main_left", QtCore.Qt.LeftDockWidgetArea)
         self.right_dock = self._dock("Settings", "main_right", QtCore.Qt.RightDockWidgetArea)
         self.bottom_dock = self._dock("Data", "main_bottom", QtCore.Qt.BottomDockWidgetArea)
-        # left: the microscope's tools, Column / Stage (with the stage positions), the beam monitor
+        # left: the microscope's tools, Column / Stage (with the stage positions), Release Beam Blanker,
+        # the beam monitor
         self.left = QtWidgets.QWidget()
         lv = QtWidgets.QVBoxLayout(self.left)
         lv.setContentsMargins(2, 2, 2, 2)
@@ -277,7 +275,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._beam_timer.setInterval(200)
         self._beam_timer.timeout.connect(self.update_beam_current)
         self._beam_timer.start()
+        # the Release Beam Blanker button: the side bar's full width, between the tabs and the beam monitor
+        from .hwdebug import BlankerReleaseButton
+
+        self.b_release = BlankerReleaseButton(notify=self.notify)
+        self.b_release.prepare = self._stop_sem_scan
+        self.b_release.setFixedHeight(100)
+        self.b_release.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         lv.addWidget(self.left_tabs, 1)
+        lv.addWidget(self.b_release)
         lv.addWidget(self.monitor_box, 0, QtCore.Qt.AlignHCenter)
         self.left_dock.setWidget(self.left)
         # right: the active subsystem's settings
@@ -345,32 +351,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.m_panels.addAction("Reset the layout", self.reset_layout)
         self.m_help = mb.addMenu("&Help")
         self.m_help.addAction("About easyEBL", self.about)
-        # the Release Beam Blanker button, centred in the menu bar (clear of the menus)
-        from .hwdebug import BlankerReleaseButton
-
-        self.b_release = BlankerReleaseButton(mb, notify=self.notify)
         self.hw_debug = None
-        mb.installEventFilter(self)
-        QtCore.QTimer.singleShot(0, self._place_release)
 
-    def _place_release(self) -> None:
-        mb, b = self.menuBar(), getattr(self, "b_release", None)
-        if b is None:
-            return
-        menus_end = max((mb.actionGeometry(a).right() for a in mb.actions() if a.isVisible()), default=0)
-        h = max(16, mb.height() - 4)
-        w = max(b.minimumWidth(), b.sizeHint().width())
-        x = max((mb.width() - w) // 2, menus_end + 12)
-        b.setGeometry(x, (mb.height() - h) // 2, w, h)
-        b.raise_()
-        b.show()
-
-    def eventFilter(self, obj, ev):  # noqa: N802
-        if obj is self.menuBar() and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show,
-                                                   QtCore.QEvent.ActionChanged, QtCore.QEvent.ActionAdded,
-                                                   QtCore.QEvent.ActionRemoved, QtCore.QEvent.LayoutRequest):
-            QtCore.QTimer.singleShot(0, self._place_release)
-        return super().eventFilter(obj, ev)
+    def _stop_sem_scan(self) -> bool:
+        """Release Beam Blanker: a running SEM scan (or our auto function) is stopped first; True if
+        one was.  EDS and a lithography schedule are not stopped (the release then says why)."""
+        stopped = False
+        for name, stop in self.beam_users():
+            if name in ("SEM imaging", "SEM auto function"):
+                stop()
+                stopped = True
+        if stopped:
+            self.notify("Release Beam Blanker: SEM scan stopped")
+        return stopped
 
     def beam_users(self) -> list:
         """What uses the scan DAQ now and can be stopped: [(name, stop function)]."""
@@ -885,9 +878,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ fonts / layout
     def _uniform_font(self) -> None:
-        """One font size everywhere: explicit sizes of moved widgets go back to the program's."""
+        """One font size everywhere (the system's application font): explicit sizes of moved widgets go
+        back to it – except widgets marked ``keep_font`` (the stage readouts, the big buttons)."""
         pt = QtWidgets.QApplication.instance().font().pointSizeF()
         for w in self.findChildren(QtWidgets.QWidget):
+            if w.property("keep_font"):
+                continue
             if w.testAttribute(QtCore.Qt.WA_SetFont):
                 f = QtGui.QFont(w.font())
                 if f.pointSizeF() != pt:

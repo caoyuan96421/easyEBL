@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import threading
+import time
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
@@ -58,22 +59,43 @@ def _level(v: bool | None) -> str:
 
 
 class BlankerReleaseButton(QtWidgets.QPushButton):
-    """The wide orange button in the middle of the menu bar."""
+    """The big orange button of the side bar (between the Column / Stage tabs and the beam monitor)."""
 
     blankerChanged = QtCore.Signal(bool)  # released (from the HAL's listener thread, queued)
-    STYLE = ("QPushButton{background:#ff7a00;color:black;font-weight:bold;border:1px solid #803d00;"
-             "border-radius:3px;padding:1px 24px}"
+    STYLE = ("QPushButton{background:#ff7a00;border:1px solid #803d00;border-radius:4px;padding:2px 12px}"
              "QPushButton:hover{background:#ff9933}"
-             "QPushButton:disabled{background:#8a8a8a;color:#e0e0e0;border-color:#666}")
+             "QPushButton:disabled{background:#8a8a8a;border-color:#666}"
+             "QLabel{color:black;background:transparent}"
+             "QLabel:disabled{color:#e0e0e0}"
+             "QLabel#blanker_main{font-weight:bold;font-size:20pt}")
+    HINT = "(Click this if you want to use SEM computer)"
 
     def __init__(self, parent=None, notify=None):
-        super().__init__("Release Beam Blanker", parent)
+        super().__init__(parent)
         self.setObjectName("release_blanker")
         self.setStyleSheet(self.STYLE)
-        self.setMinimumWidth(240)
+        self.setProperty("keep_font", True)
+        # two lines: the action (big) and, while it can be clicked, what it is for
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(2)
+        self.l_main = QtWidgets.QLabel()
+        self.l_main.setObjectName("blanker_main")
+        self.l_hint = QtWidgets.QLabel(self.HINT)
+        for lab in (self.l_main, self.l_hint):
+            lab.setAlignment(QtCore.Qt.AlignCenter)
+            lab.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+            lab.setProperty("keep_font", True)
+        lay.addStretch(1)
+        lay.addWidget(self.l_main)
+        lay.addWidget(self.l_hint)
+        lay.addStretch(1)
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self.manager = None
         self.notify = notify or (lambda msg: None)
+        #: called before the release: stops a running SEM scan; returns True if it stopped one
+        self.prepare = None
+        self._deadline = 0.0
         self.clicked.connect(self.release)
         self.blankerChanged.connect(self._show)
         self._show(False)
@@ -104,7 +126,8 @@ class BlankerReleaseButton(QtWidgets.QPushButton):
     def _show(self, released: bool) -> None:
         ok = self.manager is not None
         self.setEnabled(ok and not released)
-        self.setText("Beam Blanker Released" if released else "Release Beam Blanker")
+        self.l_main.setText("Beam Blanker Released" if released else "Release Beam Blanker")
+        self.l_hint.setVisible(not released)
         self.setToolTip(
             "No scan DAQ" if not ok else
             "The beam is on and the SEM scans by itself: image from the SEM's own computer.\n"
@@ -112,13 +135,44 @@ class BlankerReleaseButton(QtWidgets.QPushButton):
             if released else
             "Unblank the beam and hand the scan to the SEM, so it can image from its own computer.")
 
+    def text(self) -> str:  # noqa: D102 - the big line (the button's own text is empty)
+        return self.l_main.text()
+
+    #: how long a stopped scan may take to hand the DAQ back before the release counts as failed (s)
+    HANDOVER_S = 10.0
+
     def release(self) -> bool:
+        """Release the blanker; a running SEM scan is stopped first (:attr:`prepare`) and the release
+        retried until the scan has handed the DAQ back.  True: released now; False: failed, or still
+        waiting for the hand-over (it goes on by itself)."""
         if self.manager is None:
             return False
+        stopped = False
+        if self.prepare is not None:
+            try:
+                stopped = bool(self.prepare())
+            except Exception as e:  # noqa: BLE001
+                self.notify(f"Release Beam Blanker: {e}")
+                return False
+        self._deadline = time.monotonic() + (self.HANDOVER_S if stopped else 0.0)
+        return self._try_release()
+
+    def _try_release(self) -> bool:
+        from ..hal.backend import DeviceBusyError, ResourceConflictError
+
         try:
             self.manager.release_blanker()
-        except Exception as e:  # noqa: BLE001 - e.g. a scan is running
+        except (DeviceBusyError, ResourceConflictError) as e:  # the stopped scan still holds the DAQ
+            if time.monotonic() < self._deadline:
+                self.setEnabled(False)
+                QtCore.QTimer.singleShot(50, self._try_release)
+                return False
             self.notify(f"Release Beam Blanker: {e}")
+            self._show(self.released)
+            return False
+        except Exception as e:  # noqa: BLE001 - e.g. an EDS acquisition or an exposure is running
+            self.notify(f"Release Beam Blanker: {e}")
+            self._show(self.released)
             return False
         self.notify("Beam blanker released: the SEM scans by itself (any beam use in easyEBL blanks again).")
         return True

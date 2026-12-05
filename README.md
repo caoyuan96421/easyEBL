@@ -56,7 +56,7 @@ the DAQ, the EDS, the microscope and the picoammeter as they are opened (with th
 configuration, e.g. "Connecting to the microscope (COM4)…"; a device that fails is reported and the
 start goes on), then the windows being built.  It closes when the main window shows.
 
-It opens the **main window** (laid out for a 1920 × 1080 screen, one font size throughout) – the one
+It opens the **main window** (laid out for a 1920 × 1080 screen, in the system's application font) – the one
 window of the program, which runs in the foreground:
 
 * **Centre – tabs SEM, EDS, Lithography**: the SEM image, the EDS electron image and spectrum,
@@ -74,7 +74,7 @@ window of the program, which runs in the foreground:
   and Freeze), *Stage* (STOP ALL AXES, one readout per axis, and the **stage positions**:
   Calibration Position, Faraday Cup and your own, each *(x, y)* with Set and Goto) and the **beam
   monitor** (its settings on the left, the screen on the right; the scan monitor described below).
-* **Right – the active tab's settings**: SEM scan / capture / image / field of view / column; EDS acquire /
+* **Right – the active tab's settings**: SEM scan / capture / image / field of view; EDS acquire /
   map / composition with the **Data Manager** under them; lithography chips and exposure schedule.
 * **Bottom – side by side**: **Messages** of every subsystem in one list (the source in its
   colour, warnings orange, errors red) and the **EDS live spectrum**.  A marker pick asked by the
@@ -132,7 +132,7 @@ window of the program, which runs in the foreground:
 
   It goes through the HAL like every module, so claims and leases apply: while a scan runs the
   inputs read *busy* and the deflection columns show the live beam position.
-* **Release Beam Blanker** (the wide orange button in the middle of the menu bar) unblanks the beam
+* **Release Beam Blanker** (the big orange button of the side bar, between the Column / Stage tabs and the beam monitor) unblanks the beam
   and hands the scan back to the SEM, so you can image from the SEM's own computer while easyEBL is idle.
   It is grey while the blanker is released.  Anything in easyEBL that uses the beam engages the blanker
   again and the button lights up for the next release: a live scan or capture, an exposure, an EDS
@@ -252,10 +252,10 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
 * **Data bar** with the scale bar, the image magnification (the column's magnification is that of the
   full field of view; zooming in multiplies it by full field / scan width) and date. There is also a
   scan-line marker during slow scans.
-* **Magnification, focus/WD, stigmation, gun alignment** go to the SEM over RS-232 (the Column group); the
+* **Magnification, focus/WD, stigmation, gun alignment** go to the SEM over RS-232 (the side bar's Column tab); the
   field follows the column magnification (see *Field calibration* below).  The data bar shows the SEM's kV and WD, and captures
-  store the column and stage readbacks in their metadata.  **Microscope…** opens the stage window.
-* **Auto focus / Auto stigma / Focus + stig** (Column group) are easyEBL's own searches
+  store the column and stage readbacks in their metadata.
+* **A. F.** (auto focus; fine / coarse / with stigmation in its menu) and **A. Stig** (SEM toolbar) are easyEBL's own searches
   (`easyebl/imaging/autotune.py`; the SEM's AFC / ASF are not used).  They use small test images
   of the scan field as it is (by default Slow 1 at 256², ≈ 0.35 s; speed and size for each search
   in *Advanced… → Auto focus / stigma*) and a gradient-based sharpness measure.  It is Tenengrad

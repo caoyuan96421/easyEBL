@@ -9,7 +9,7 @@ window shows readbacks as they arrive (it never waits for the port).
 
 Hosted by the easyEBL main window: its two panels are the side bar's Column and
 Stage tabs, its toolbar sits above them, its messages go to the message list.  The
-serial port is opened once and shared with SEM imaging (column panel, metadata) and
+serial port is opened once and shared with SEM imaging (data bar, metadata) and
 EDS (beam voltage).
 """
 from __future__ import annotations
@@ -22,12 +22,14 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .control import NotAvailable
 from .link import MicroscopeLink
 from .s3000 import commands as C
-from .sem import MAGNIFICATIONS, PRESET_KEYS, SCAN_MODES, SEMControl
+from .sem import MAGNIFICATIONS, ON_DEMAND_ITEMS, PRESET_KEYS, SCAN_MODES, SEMControl
 from .settings import MicroscopeSettings
 from .stage import AXES, StageControl
 
 _DRO_STYLE = "background:#111;color:%s;border:1px solid #333;padding:0px 4px"
 #: a stage axis's motion state -> its DRO's colour (normal: green)
+#: the readouts (R: a box with Read / Set – it is not polled)
+DRO_AXES = ("X", "Y", "Z", "T")
 _STATE_COLOR = {"moving": "#fb4", "halted": "#f90", "limit": "#f55", "fault": "#f55", "uncertain": "#f55"}
 
 __all__ = ["MicroscopeWindow", "BeamPresetDialog", "StagePositionsPanel"]
@@ -74,6 +76,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.confirm = (not link.simulated) if confirm is None else bool(confirm)
         self._sub = link.events.subscribe(maxlen=2000)
         self._syncing = False
+        self.move_dialog = None  # the Stage moving window of the move in progress
         self.setWindowTitle(f"easyEBL Microscope – {sem.name}")
 
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -93,8 +96,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(self.TICK_MS)
-        self.notify(f"{sem.name}: SEM settings go first; readbacks are polled in the background by "
-                    f"priority, MAG / HV most often (none less often than every {link.poller.MAX_PERIOD_S:g} s)")
+        self.notify(f"{sem.name}: SEM settings go first; read in the background: MAG, focus (WD) and stage X/Y "
+                    "all the time, HV every second round, Z/T every 10 s; the rest on demand (Read All)")
         self._sync_all()
 
     @staticmethod
@@ -115,7 +118,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
         self.a_resync = tb.addAction("Resync…", self.resync)
         self.a_resync.setToolTip("after a timeout the link refuses commands until you have checked the SEM")
-        tb.addAction("Read SEM", self.refresh_sem)
+        tb.addAction("Read SEM", self.refresh_sem).setToolTip("Read All: every SEM setting")
         tb.addAction(self.sem_poll)
         tb.addAction("Read stage", self.refresh_stage)
         tb.addSeparator()
@@ -294,12 +297,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                            "focus (FOCUS C and F from the focus table)")
         self.wd.valueChanged.connect(lambda v: self._user(sem.set_working_distance, float(v)))
         row("Focus (WD)", self.wd)
-        self.stig_x = _spin(0, 4095, 2048, sem.stig_step)
-        self.stig_x.valueChanged.connect(lambda v: self._user(sem.set_stigmator, "X", v))
-        row("Stigmation X", self.stig_x)
-        self.stig_y = _spin(0, 4095, 2048, sem.stig_step)
-        self.stig_y.valueChanged.connect(lambda v: self._user(sem.set_stigmator, "Y", v))
-        row("Stigmation Y", self.stig_y)
 
         # --- beam presets and the gun alignment
         b = QtWidgets.QPushButton("Beam Preset…")
@@ -319,22 +316,45 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         h.addWidget(self.b_aga, 1)
         f.addLayout(h, next(rows), 0, 1, 3)
 
-        # --- Advanced (rollout)
+        # --- Advanced: its own group, the header rolls it out / in (remembered)
+        self.g_adv = QtWidgets.QGroupBox()
+        gv = QtWidgets.QVBoxLayout(self.g_adv)
+        gv.setContentsMargins(6, 2, 6, 6)
+        gv.setSpacing(4)
         self.b_adv = QtWidgets.QToolButton()
         self.b_adv.setText("Advanced")
         self.b_adv.setCheckable(True)
         self.b_adv.setAutoRaise(True)
         self.b_adv.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-        lay.addWidget(self.b_adv)
+        gv.addWidget(self.b_adv)
         self.adv = QtWidgets.QWidget()
-        g = QtWidgets.QGridLayout(self.adv)
-        g.setContentsMargins(0, 0, 0, 0)
+        av = QtWidgets.QVBoxLayout(self.adv)
+        av.setContentsMargins(0, 0, 0, 0)
+        av.setSpacing(6)
+        self.b_read_all = QtWidgets.QPushButton("Read All")
+        self.b_read_all.setMinimumHeight(34)
+        fb = QtGui.QFont(self.b_read_all.font())
+        fb.setBold(True)
+        self.b_read_all.setFont(fb)
+        self.b_read_all.setProperty("keep_font", True)
+        self.b_read_all.setToolTip("read every SEM setting now (HV, emission, beam, stigmation, contrast / "
+                                   "brightness, scan, detector, freeze …); MAG and the focus are read all "
+                                   "the time, HV every few seconds")
+        self.b_read_all.clicked.connect(self.read_all)
+        av.addWidget(self.b_read_all)
+        g = QtWidgets.QGridLayout()
         g.setHorizontalSpacing(6)
         g.setVerticalSpacing(4)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
-        lay.addWidget(self.adv)
+        av.addLayout(g)
+        gv.addWidget(self.adv)
+        lay.addWidget(self.g_adv)
 
+        self.stig_x = _spin(0, 4095, 2048, sem.stig_step)
+        self.stig_x.valueChanged.connect(lambda v: self._user(sem.set_stigmator, "X", v))
+        self.stig_y = _spin(0, 4095, 2048, sem.stig_step)
+        self.stig_y.valueChanged.connect(lambda v: self._user(sem.set_stigmator, "Y", v))
         self.focus_c = _spin(0, 16383, 8192, sem.coarse_focus_step)
         self.focus_c.valueChanged.connect(lambda v: self._user(sem.set_focus, "C", v))
         self.focus_f = _spin(0, 4095, 2048, sem.focus_step)
@@ -361,7 +381,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.beam_f.valueChanged.connect(lambda v: self._user(sem.set_beam, "F", v))
         for box in (self.beam_c, self.beam_f):
             box.setToolTip(tip)
-        for r, (a, wa, b2, wb) in enumerate((("Focus coarse", self.focus_c, "Focus fine", self.focus_f),
+        for r, (a, wa, b2, wb) in enumerate((("Stigmation X", self.stig_x, "Stigmation Y", self.stig_y),
+                                             ("Focus coarse", self.focus_c, "Focus fine", self.focus_f),
                                              ("Contrast", self.cont, "Brightness", self.brt),
                                              ("Scan", self.scan_combo, "Detector", self.det_combo),
                                              ("Beam coarse", self.beam_c, "Beam fine", self.beam_f))):
@@ -373,7 +394,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.b_run.setCheckable(True)
         self.b_run.setToolTip("RUN OFF / RUN ON – freezes the SEM's own display (does not blank the beam)")
         self.b_run.toggled.connect(lambda on: self._user(sem.set_running, not on))
-        g.addWidget(self.b_run, 4, 0, 1, 2)
+        g.addWidget(self.b_run, 5, 0, 1, 2)
 
         def show_advanced(on: bool) -> None:
             self.adv.setVisible(on)
@@ -395,8 +416,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.sem_poll = QtGui.QAction("Read SEM in background", self)
         self.sem_poll.setCheckable(True)
         self.sem_poll.setChecked(sem.polling)
-        self.sem_poll.setToolTip("Reads the SEM settings one after another without pause (MAG / HV most "
-                                 "often), so changes on the SEM panel reach imaging and EDS")
+        self.sem_poll.setToolTip("Reads MAG and the focus (WD) all the time and HV every few seconds, so "
+                                 "changes on the SEM panel reach imaging and EDS; the rest: Read All")
         self.sem_poll.toggled.connect(self._sem_poll_changed)
         lay.addStretch(1)
         return w
@@ -422,12 +443,13 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
         self.dro, self.dro_state = {}, {}  # dro_state: the axis's motion state (the value's colour)
-        for i, a in enumerate(AXES):
+        for i, a in enumerate(DRO_AXES):
             name = QtWidgets.QLabel(a)
             fn = QtGui.QFont(name.font())
             fn.setPointSizeF(fn.pointSizeF() * 1.5)
             fn.setBold(True)
             name.setFont(fn)
+            name.setProperty("keep_font", True)
             name.setStyleSheet("color:#9cf")
             val = DROLabel("—")
             val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
@@ -436,6 +458,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             fv.setBold(True)
             fv.setPointSizeF(fv.pointSizeF() * 1.5)
             val.setFont(fv)
+            val.setProperty("keep_font", True)
             val.setStyleSheet(_DRO_STYLE % "#7f7")
             val.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
             val.setToolTip(f"double-click: move {a}")
@@ -448,6 +471,25 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             self.dro[a], self.dro_state[a] = val, "—"
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
+        # R: not polled – read and set by hand
+        r = QtWidgets.QHBoxLayout()
+        lab = QtWidgets.QLabel("R")
+        lab.setStyleSheet("font-weight:bold;color:#9cf")
+        lab.setMinimumWidth(18)
+        r.addWidget(lab)
+        self.r_set = _dspin(-360.0, 360.0, 3, 0.0, 1.0, " °")
+        self.r_set.setToolTip("rotation (not read in the background: Read); Set moves R to this angle")
+        r.addWidget(self.r_set, 1)
+        self.b_r_read = QtWidgets.QPushButton("Read")
+        self.b_r_read.setToolTip("read R now")
+        self.b_r_read.clicked.connect(self.read_r)
+        r.addWidget(self.b_r_read)
+        self.b_r_set = QtWidgets.QPushButton("Set")
+        self.b_r_set.setToolTip("rotate the stage to this angle (asks first)")
+        self.b_r_set.clicked.connect(self.set_r)
+        r.addWidget(self.b_r_set)
+        lay.addLayout(r)
+        self._r_shown = None  # the time of the R read shown in the box
         r = QtWidgets.QHBoxLayout()
         b = QtWidgets.QPushButton("Read now")
         b.clicked.connect(self.refresh_stage)
@@ -488,6 +530,12 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
     def _stage_xy(self):
         x, y = self.stage.positions.get("X"), self.stage.positions.get("Y")
         return None if x is None or y is None else (float(x), float(y))
+
+    def read_r(self):
+        return self._call(self.stage.refresh, ("R",), what="stage read R")
+
+    def set_r(self):
+        return self.move({"R": float(self.r_set.value())}, relative=False)
 
     def goto_position(self, x: float, y: float):
         """Move X, Y to (x, y); Z and the focus stay."""
@@ -566,7 +614,10 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.settings.sem_polling = bool(v)
 
     def refresh_sem(self):
-        self._call(self.sem.refresh, what="SEM read")
+        """Read All: every SEM setting but the focus (read all the time)."""
+        return self._call(self.sem.refresh, ON_DEMAND_ITEMS, what="SEM read all")
+
+    read_all = refresh_sem
 
     def open_presets(self):
         """The beam preset dialog (one instance, non-modal)."""
@@ -603,7 +654,9 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         return not self.stage.busy
 
     def _show_move_state(self):
-        self.positions.set_motion_enabled(not self.stage.busy)
+        free = not self.stage.busy
+        self.positions.set_motion_enabled(free)
+        self.b_r_set.setEnabled(free)
 
     def open_move_dialog(self, axis: str):
         """Direct move of one axis (double-click on its readout)."""
@@ -628,7 +681,21 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         fut = self._call(self.stage.move, targets, relative, what=f"move {desc}")
         if fut is not None:
             self.notify(f"move: {desc}")
+            self._move_dialog(fut, desc)
         return fut
+
+    def _move_dialog(self, fut, desc: str) -> None:
+        """Every move: the modal Stage moving window (live positions, STOP) until it has ended."""
+        from .movewait import StageMoveDialog
+
+        if fut.done():
+            return
+        d = StageMoveDialog(self.stage, fut, desc, self.b_stop.window())  # the window showing the Stage panel
+        d.setWindowModality(QtCore.Qt.ApplicationModal)
+        d.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.move_dialog = d
+        d.finished.connect(lambda _=0: setattr(self, "move_dialog", None))
+        d.show()  # application-modal (open() would make it window-modal only)
 
     # ================================================================ updates
     def _tick(self):
@@ -681,7 +748,11 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         finally:
             self._syncing = False
         st = self.stage
-        for a in AXES:
+        tr = st.t_read.get("R")
+        if tr != self._r_shown and st.positions.get("R") is not None and not self.r_set.hasFocus():
+            self._r_shown = tr  # a new reading of R: into the box
+            self.r_set.setValue(float(st.positions["R"]))
+        for a in DRO_AXES:
             p = st.positions.get(a)
             self.dro[a].setText("—" if p is None else (f"{p:,.1f}" if st.unit(a) == "µm" else f"{p:.3f}"))
             state = st.motion_state(a)
@@ -707,11 +778,11 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             return "stage moving – background reads paused"
         p = st.poll_period_s() if st.polling else None
         tasks = self.link.poller.tasks()
-        self.l_poll.setToolTip("background reads – level: measured read time / period:\n" + "\n".join(
-            f"{t.name}  {t.level}: {t.cost:.2f} s / " + (f"{t.period:.1f} s" if t.period else "–")
-            for t in sorted(tasks, key=lambda t: t.level)))
+        self.l_poll.setToolTip("background reads – measured read time / period:\n" + "\n".join(
+            f"{t.name}: {t.cost:.2f} s / " + (f"{t.period:.1f} s" if t.period else "–")
+            for t in sorted(tasks, key=lambda t: (t.replaces is not None, t.order))))
         return ("stage auto-read off" if not st.polling else
-                f"stage X/Y read every {p:.0f} s" if p else "stage auto-read on")
+                f"stage X/Y read every {p:.1f} s" if p else "stage auto-read on")
 
     # ================================================================ lifecycle
     def closeEvent(self, ev):  # noqa: N802

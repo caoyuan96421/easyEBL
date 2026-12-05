@@ -86,6 +86,7 @@ def test_microscope_window(qtbot, bundle):
     d.accept()
     qtbot.waitUntil(lambda: abs(bundle.stage.positions["Y"] - 30000.0) <= 0.5, timeout=15000)
     qtbot.waitUntil(lambda: w.dro["Y"].text() == f"{bundle.stage.positions['Y']:,.1f}", timeout=2000)
+    qtbot.waitUntil(lambda: not bundle.stage.busy and w.move_dialog is None, timeout=5000)
     # STOP ALL during a long (relative) move
     d = w.open_move_dialog("X")
     d.rb_rel.setChecked(True)
@@ -139,10 +140,10 @@ def test_sem_window_with_microscope(qtbot, bundle, tmp_path):
     qtbot.addWidget(w)
     w.show()
     try:
-        # data bar and column panel show the microscope readbacks
+        # the data bar shows the microscope readbacks
         qtbot.waitUntil(lambda: w.view.info.get("kv") == "20 kV" and w.view.info.get("wd") == "WD 15.00 mm",
                         timeout=3000)
-        assert "×1k" in w.column.l_mag.text() or "×1000" in w.column.l_mag.text()
+        assert not hasattr(w, "column")
         # the mouse wheel zooms the swept range only: the column magnification stays
         from easyebl.imaging.sem.display import image_magnification
         w._update_status()
@@ -155,12 +156,12 @@ def test_sem_window_with_microscope(qtbot, bundle, tmp_path):
         m1 = image_magnification(w.view.info["column_mag"], w.view.info["field_um"], eng.config.width_um)
         assert m1 == pytest.approx(2 * m0)
         eng.full_field()
-        # the column's own magnification (the column panel); the field follows
-        w.column._call(lambda: bundle.sem.step_magnification(1))
+        # the column's own magnification; the field follows
+        bundle.sem.step_magnification(1)
         qtbot.waitUntil(lambda: bundle.sem.magnification() == 1200, timeout=5000)
         qtbot.waitUntil(lambda: abs(eng.calibration.field_size_um - 100.0 / 1.2) < 1e-6, timeout=3000)
         assert be.params.field_size_um == pytest.approx(100.0 / 1.2)  # the simulated SEM zooms too
-        w.column._call(lambda: bundle.sem.focus(+1))
+        bundle.sem.focus(+1)
         qtbot.waitUntil(lambda: bundle.sem.state["focus_fine"] == 2048 + bundle.sem.focus_step, timeout=3000)
         # a capture saves the microscope state with the image
         w.scan.b_run.click()
@@ -339,3 +340,41 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
     pp.delete("Grid")
     assert list(pp.rows) == ["Calibration sample", "Faraday cup"]
     assert [p.name for p in LithoSettings.load(shared.path).stage_positions] == ["Calibration sample", "Faraday cup"]
+
+
+def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
+    """Read All reads every SEM setting but the focus; Stigmation is under Advanced; R is a box with
+    Read / Set (not polled, not a readout); every move from the window shows the modal Stage moving window."""
+    from easyebl.microscope.gui import DRO_AXES, MicroscopeWindow
+
+    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False, confirm=False)
+    qtbot.addWidget(w)
+    w.show()
+    assert w.stig_x.parent() is not None and w.adv.isAncestorOf(w.stig_x) and w.adv.isAncestorOf(w.b_read_all)
+    assert "R" not in w.dro and DRO_AXES == ("X", "Y", "Z", "T")
+    sim = bundle.link.session.simulator
+    n = len(sim.received)
+    w.b_read_all.click()
+    qtbot.waitUntil(lambda: any(t == "R SCAN" for t in sim.received[n:]), timeout=5000)
+    sent = sim.received[n:]
+    assert "R HV" in sent and "R STG X" in sent and not any(t.startswith("R FOCUS") for t in sent)
+    # R: Read fills the box; Set moves it, behind the Stage moving window
+    w.b_r_read.click()
+    qtbot.waitUntil(lambda: bundle.stage.positions["R"] is not None, timeout=5000)
+    qtbot.waitUntil(lambda: w.r_set.value() == pytest.approx(bundle.stage.positions["R"], abs=1e-3), timeout=2000)
+    target = round(bundle.stage.positions["R"] + 5.0, 3) % 360
+    w.r_set.setValue(target)
+    w.b_r_set.click()
+    qtbot.waitUntil(lambda: w.move_dialog is not None, timeout=2000)
+    assert w.move_dialog.isModal() and w.move_dialog.windowModality() == QtCore.Qt.ApplicationModal
+    qtbot.waitUntil(lambda: w.move_dialog is None and not bundle.stage.busy, timeout=20000)
+    assert bundle.stage.positions["R"] == pytest.approx(target, abs=0.02)
+    # Goto a stage position: the same window
+    x, y = bundle.stage.positions["X"], bundle.stage.positions["Y"]
+    w.positions.settings.set_position("Faraday cup", x + 2000.0, y)
+    w.positions.refresh()
+    qtbot.waitUntil(lambda: w.positions.rows["Faraday cup"]["goto"].isEnabled(), timeout=2000)
+    w.positions.rows["Faraday cup"]["goto"].click()
+    qtbot.waitUntil(lambda: w.move_dialog is not None, timeout=2000)
+    qtbot.waitUntil(lambda: w.move_dialog is None and not bundle.stage.busy, timeout=30000)
+    w.close()

@@ -110,9 +110,7 @@ def test_sem_window_live_controls_capture(qtbot, sem, tmp_path):
     assert any(f.endswith(".json") for f in files)
     qtbot.waitUntil(lambda: eng.state == EngineState.FROZEN, timeout=5000)
     assert w.scan.b_run.text() == "Run"
-    # stubs answer politely
-    w.column._call(lambda: w.mic.step_magnification(1))
-    assert "not available" in w.log.toPlainText()
+    assert not hasattr(w, "column")  # the column is the main window's side bar
 
 
 def test_sem_window_run_freeze_cycle(qtbot, sem):

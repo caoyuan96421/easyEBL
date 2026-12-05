@@ -34,14 +34,15 @@ def _table(t, col):
     return [t.item(r, col).text() if t.item(r, col) else "" for r in range(t.rowCount())]
 
 
-def test_release_button_sits_in_the_middle_of_the_menu_bar(qtbot, ui):
+def test_release_button_sits_between_the_side_tabs_and_the_beam_monitor(qtbot, ui):
     mw = ui.main
-    b, mb = mw.b_release, mw.menuBar()
-    qtbot.waitUntil(lambda: b.isVisible() and b.width() >= 240)
-    assert b.parent() is mb and b.isEnabled() and b.text() == "Release Beam Blanker"
-    menus_end = max(mb.actionGeometry(a).right() for a in mb.actions() if a.isVisible())
-    assert b.geometry().left() > menus_end
-    assert abs(b.geometry().center().x() - mb.width() // 2) <= 2 or b.geometry().left() == menus_end + 12
+    b, lv = mw.b_release, mw.left.layout()
+    qtbot.waitUntil(lambda: b.isVisible())
+    assert b.parent() is mw.left and b.isEnabled() and b.text() == "Release Beam Blanker"
+    order = [lv.itemAt(i).widget() for i in range(lv.count())]
+    assert order.index(mw.left_tabs) + 1 == order.index(b) == order.index(mw.monitor_box) - 1
+    assert b.height() == 100 and b.width() >= mw.left.width() - 10  # the side bar's full width
+    assert b.font().pointSizeF() >= 18 or "font-size:20pt" in b.styleSheet()
 
 
 def test_release_then_a_live_scan_engages_the_blanker_again(qtbot, ui):
@@ -56,9 +57,13 @@ def test_release_then_a_live_scan_engages_the_blanker_again(qtbot, ui):
     qtbot.waitUntil(lambda: eng.state == EngineState.LIVE, timeout=10000)
     qtbot.waitUntil(lambda: b.isEnabled())
     assert not mgr.blanker_released and b.text() == "Release Beam Blanker"
-    b.click()  # refused while scanning: stays enabled, says why
-    assert b.isEnabled() and not mgr.blanker_released
-    assert "Release Beam Blanker" in mw.log.toPlainText()
+    b.click()  # while scanning: the scan is stopped first, then the blanker released
+    qtbot.waitUntil(lambda: mgr.blanker_released, timeout=15000)
+    assert eng.state in (EngineState.IDLE, EngineState.FROZEN) and not mgr.beam_state.blank
+    assert "SEM scan stopped" in mw.log.toPlainText() and b.text() == "Beam Blanker Released"
+    assert not b.isEnabled() and b.l_hint.isHidden()
+    mw.sem.scan.b_run.click()  # easyEBL takes the beam again
+    qtbot.waitUntil(lambda: eng.state == EngineState.LIVE, timeout=10000)
     eng.stop()
     qtbot.waitUntil(lambda: eng.state in (EngineState.IDLE, EngineState.FROZEN), timeout=10000)
     assert mgr.beam_state.blank

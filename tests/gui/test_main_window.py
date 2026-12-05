@@ -49,7 +49,8 @@ def test_the_main_window_holds_every_subsystem(ui):
     # left: the microscope toolbar, Column / Stage (with the stage positions), the beam monitor;
     # not in the Lithography's tabs
     lv = mw.left.layout()
-    assert [lv.itemAt(i).widget() for i in range(lv.count())] == [mw._mic_toolbar, mw.left_tabs, mw.monitor_box]
+    assert [lv.itemAt(i).widget() for i in range(lv.count())] == [mw._mic_toolbar, mw.left_tabs, mw.b_release,
+                                                                  mw.monitor_box]
     # the beam monitor has a fixed size: the screen is 256 px (1:1 at the default resolution)
     box = mw.monitor_box
     assert box.minimumSize() == box.maximumSize() == box.size()
@@ -273,9 +274,13 @@ def test_hv_box_starts_at_30_kv_when_hv_is_off(qtbot):
 
 
 def test_one_font_size_everywhere(ui):
+    """The system's application font everywhere, except the widgets marked keep_font (the stage readouts,
+    Read All, Release Beam Blanker)."""
     mw = ui.main
     pt = QtWidgets.QApplication.instance().font().pointSizeF()
     for w in mw.findChildren(QtWidgets.QWidget):
+        if w.property("keep_font"):
+            continue
         assert "font-size" not in w.styleSheet(), w
         if w.testAttribute(QtCore.Qt.WA_SetFont):
             assert w.font().pointSizeF() == pt, (w, w.font().pointSizeF())
@@ -465,11 +470,11 @@ def test_a_running_schedule_locks_the_column(ui, qtbot):
 
     mw = ui.main
     lw, mic, sem = mw.litho, mw.mic, mw.sem
-    col = sem.column
     qtbot.waitUntil(lambda: sem.autotune is not None and sem.autotune.available, timeout=10000)
     sem._sync_tools(sem.engine.state)
-    locked = mic.column_controls() + col.mag_buttons + [col.b_align, col.b_af, col.b_as, col.b_fs]
-    focus = mic.focus_controls() + col.focus_buttons
+    assert not hasattr(sem, "column")  # the column is the side bar's Column tab only
+    locked = mic.column_controls()
+    focus = mic.focus_controls()
     free = [mic.cont, mic.bri] if hasattr(mic, "bri") else [mic.cont]
     assert all(w.isEnabled() for w in locked + focus + free) and sem.a_af.isEnabled() and sem.a_aga.isEnabled()
     lw._set_running_ui(True)

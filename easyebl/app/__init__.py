@@ -124,11 +124,7 @@ def main(argv=None) -> int:
     from .gui import EasyEBLApp
 
     apply_dark_theme(app)
-    from .mainwindow import UI_POINT_SIZE
-
-    font = app.font()  # one font size everywhere (small enough for a 1080p screen)
-    font.setPointSizeF(UI_POINT_SIZE)
-    app.setFont(font)
+    # the font: the system's application font, its size included
     from ..gui.splash import Splash
 
     splash = Splash()  # the logo and each step of the start, until the main window shows
