@@ -82,8 +82,7 @@ def _typed_fieldcal(st, axes, mag=500.0, fs="250 µm", rotation_mrad=0.0):
 
 def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     tab = win.tab_schedule
-    assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == ["Stage Positions", "Chips",
-                                                                      "Exposure Schedule"]
+    assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == ["Chips", "Exposure Schedule"]
     assert win.axes == S3000_AXES and win.view.flipped == (True, False)
     assert isinstance(win.schedule[0], ColumnSetting) and tab.table.rowCount() == 3 and not tab.b_del.isEnabled()
     assert tab.table.item(0, 0).font().bold()
@@ -539,7 +538,7 @@ def test_the_field_calibration_dialog(win, qtbot, monkeypatch):
     _stored_beamcal(win)
     win.field_calibration_dialog()
     cw = _calibration_waits(win, qtbot)
-    assert ("move", 4700.0, 5000.0, ZC + 20.0) in win.hw.calls  # Z_cal + ΔZ
+    assert ("move", 4700.0, 5000.0, ZC) in win.hw.calls  # X, Y at Z_cal
     assert cw.banner.isHidden()
     cw.b_accept.click()
     assert win.wait(30) and win.calibration is not None
