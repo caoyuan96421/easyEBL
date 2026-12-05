@@ -421,8 +421,8 @@ def _num(text: str) -> float:
 
 
 class FieldSizesDialog(QtWidgets.QDialog):
-    """The exposure field sizes: name, magnification and nominal WD (the Microscope window selects one;
-    a schedule has one), with the calibrations of each: the field calibration's rotation and the
+    """The exposure field sizes: name, magnification and nominal WD (a schedule has one; its run sets
+    it), with the calibrations of each: the field calibration's rotation and the
     beam calibration's sx, sy and shear – shown, and typed here (NaN: not set; an Exposure needs
     both).  :meth:`value` is the edited list of :class:`~easyebl.litho.settings.FieldSize`,
     :meth:`calibrations` the field and beam calibrations to store (ValueError for a bad row)."""
@@ -442,8 +442,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
         self.beamcals = list(beamcals or [])
         self.axes = axes or StageAxes()
         info = QtWidgets.QLabel(
-            "Each field size sets the magnification; selecting it in the Microscope window also sets the focus and "
-            "the stage Z to its nominal WD (no calibration needed).  The calibrations are kept per field size: the "
+            "Each field size is a magnification and a stage Z (1000 × the nominal WD); a schedule's run sets them, and "
+            "the WD only when more than 2 mm from the nominal.  The calibrations are kept per field size: the "
             "field calibration's rotation (stage ↔ beam) and the beam calibration (sx, sy, shear).  NaN: not set – "
             "an Exposure needs both: measure them, or type them here.")
         info.setWordWrap(True)
@@ -658,7 +658,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
 
 class FieldCalSetupDialog(QtWidgets.QDialog):
     """The field calibration (outside a schedule): the stage position with a feature with structure
-    and how to measure, at the field size selected now (*field_size*).  :meth:`value` is the edited
+    and how to measure, at the schedule's field size (*field_size*; the measurement sets its
+    magnification and stage Z).  :meth:`value` is the edited
     :class:`~easyebl.litho.fieldcal.FieldCalConfig`; OK (*Measure*) starts it."""
 
     def __init__(self, config, positions: dict, field_size: str = "", current=None, parent=None):
@@ -668,10 +669,10 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
         self.setWindowTitle("Field calibration")
         self.cfg = FieldCalConfig.from_dict(config.to_dict())
         info = QtWidgets.QLabel(
-            f"Field size {field_size or '(none selected in the Microscope window)'}: images at known stage shifts of a "
+            f"Field size {field_size or '(the schedule has none)'}: images at known stage shifts of a "
             "feature with structure give the stage ↔ beam rotation (through the beam calibration of the field size).  "
             "One is kept per field size, across sessions; the schedules use it automatically.  The stage goes to the "
-            "position (Z_cal + ΔZ), the focus to WD1."
+            "position (Z_cal + ΔZ) after the magnification and Z of the field size are set; the focus stays."
             + (f"\n\nIn force now: {current}" if current else "\n\nNone in force for this field size."))
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")

@@ -4,15 +4,13 @@ The stage Z is not accurate enough to bring samples into focus, and the WD (from
 nominal.  So the stage Z stays at the calibration sample's ``Z_cal`` on every chip and the focus
 does the rest:
 
-* on the calibration sample the user focuses at ``Z_cal``: that focus is **WD1** (the stage
-  position *Calibration sample*, :mod:`easyebl.litho.settings`);
+* ``Z_cal`` is the schedule's field size's Z (1000 × its nominal WD, µm);
 * on a chip the user focuses with the stage still at ``Z_cal``: that focus is **WD2** (one value
   for the chip) or **WD2x** (≥ 3 points, chip coordinates, a least-squares plane gives the WD of
   each field from its centre).
 
-A chip height is only good at the Z it was recorded at (:attr:`ChipHeight.z_um`): when that is
-not the calibration sample's Z the schedule does not run; a WD2 more than 1 mm from WD1 is warned
-about.  Modes:
+A chip height is only good at the Z it was recorded at (:attr:`ChipHeight.z_um`): recording it
+with the stage elsewhere than the field size's Z is warned about (the Height dialog).  Modes:
 
 * **constant** – one WD2 for the whole chip;
 * **map** – WD2x at ≥ 3 points;
@@ -25,23 +23,21 @@ import math
 
 import numpy as np
 
-__all__ = ["fit_plane", "ChipHeight", "HEIGHT_MODES", "Z_MATCH_UM", "WD_WARN_MM", "z_problem"]
+__all__ = ["fit_plane", "ChipHeight", "HEIGHT_MODES", "Z_MATCH_UM", "z_problem"]
 
 HEIGHT_MODES = ("none", "constant", "map")
-#: a chip height recorded farther than this from the calibration sample's Z is not usable (µm)
+#: a chip height recorded farther than this from the field size's Z is warned about (µm)
 Z_MATCH_UM = 1.0
-#: a chip's WD2 farther than this from WD1 is warned about (mm)
-WD_WARN_MM = 1.0
 
 
 def z_problem(z_um: float | None, z_cal: float | None, what: str = "the height") -> str | None:
     """Why something recorded at stage Z *z_um* does not go with the calibration Z *z_cal* (None: it does)."""
     if z_cal is None:
-        return "no field size selected (the Microscope window): Z_cal is 1000 × its nominal WD"
+        return "the schedule has no field size (its first Column setting): Z_cal is 1000 × its nominal WD"
     if z_um is None:
         return f"{what} has no stage Z"
     if abs(float(z_um) - float(z_cal)) > Z_MATCH_UM:
-        return (f"{what} was recorded at Z {float(z_um):.1f} µm, not at the calibration sample's Z "
+        return (f"{what} was recorded at Z {float(z_um):.1f} µm, not at the field size's Z "
                 f"{float(z_cal):.1f} µm: record it again with the stage at Z_cal")
     return None
 

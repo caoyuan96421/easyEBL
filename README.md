@@ -244,7 +244,7 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   - **wheel** – digital zoom of the image itself about the cursor, down to single pixels (a 5000 ×
     5000 capture can be inspected pixel by pixel); **middle drag** pans the zoomed image.
   - **right click** – *Center with beam* (beam shift to the clicked point), *Center with stage* (the
-    stage moves the clicked point to the image centre – with a field size selected through its beam
+    stage moves the clicked point to the image centre – with the Lithography schedule's field size through its beam
     calibration and stage ↔ beam rotation (as the lithography), else through the stage mirror of
     Hardware → Configure… – behind the modal stage dialog), *Clear measurement*, *Reset to Full FoV* (the full
     beam field and no digital zoom).
@@ -521,38 +521,33 @@ Right click on the plot (or *Stage → Move stage…*): **Move stage…** to the
 Global / Local marker of a chosen chip, or to a stage position – in X / Y only: Z and the focus
 stay.
 
-The status bar shows the selected chip's alignment, the field size selected in the Microscope
-window (against the schedule's), the WD now and WD1, the beam and field calibrations of the field
-size, and the last field's map.
+The status bar shows the selected chip's alignment, the schedule's field size (its magnification
+and Z), the WD now, the beam and field calibrations of the field size, and the last field's map.
 
-### Field sizes and focus (WD1, WD2, ΔZ)
+### Field sizes and focus (WD2, ΔZ)
 
 The stage Z is not accurate enough, and there is no height sensor, to focus with Z, and the WD
-(from the focus) is nominal.  So the stage Z stays at the calibration sample's **Z_cal** on every
-chip and the **focus** does the rest:
+(from the focus) is nominal.  So the stage Z stays at the field size's **Z_cal** on every chip and
+the **focus** does the rest:
 
 1. **Field size** (*Calibration → Field sizes…*: name, magnification, nominal WD; to start with
-   100 µm ×1200 WD 7 mm, 250 µm ×500 WD 11 mm, 500 µm ×250 WD 24 mm).  After loading the sample,
-   select one in the **Microscope window**: it sets the magnification at once, then asks before it
-   moves the stage Z to **Z_cal = 1000 × the nominal WD** (µm) and sets the focus to **WD1** – both
-   or neither.  Tune either by hand.  A schedule runs at its own field size: when the Microscope
-   window is at another (or none), *Run* asks first – listing the magnification, the stage Z (the
-   field size's Z) and WD1 it will set – then selects the schedule's (the Microscope window
-   follows); No: nothing changes.  The run sets whichever differ: step 1 the magnification, the
-   field size's Z (X / Y stay) and WD1; a run from a later step does the same before it skips the
-   fixed steps.  This Z move is not limited by *largest Z move*; a Z farther than that from the
-   field size's Z is asked about too, also at the same field size.
-2. **Z_cal and WD1** need no recording: Z_cal comes from the field size; WD1 starts as the
-   nominal WD and becomes the WD focused by hand on the calibration sample at the first focus of a
-   beam calibration (kept for the session only – after a restart it is the nominal WD again until
-   the next beam calibration).  Every ΔZ is against Z_cal; *Go to XYZ* moves to Z_cal + ΔZ and
-   sets the focus to WD1.
-3. **WD2**: go to the chip, focus on the corner / first alignment mark with the stage still at
-   Z_cal, and record it in the chip's *Height…* dialog – one WD2 for the chip, or WD2x at ≥ 3
-   points for a plane (a least-squares plane in chip coordinates; each field's WD from it at its
-   centre).  A height is refused at another Z than Z_cal, and a schedule with a chip height
-   recorded at another Z (Z_cal changed since) does not run.
-4. A WD2 / WD2x more than 1 mm from WD1 is warned about.
+   100 µm ×1200 WD 7 mm, 250 µm ×500 WD 11 mm, 500 µm ×250 WD 24 mm).  There is no field size
+   "selected" anywhere: outside a schedule the magnification is just the magnification.  A
+   schedule has one (its first Column setting); **its run sets it**: step 1 sets the magnification
+   and moves the stage Z to **Z_cal = 1000 × the nominal WD** (µm; X / Y stay; not limited by
+   *largest Z move*).  The WD is kept when it is within **2 mm** of the nominal WD, else set to the
+   nominal.  Then the Beam calibration step takes the stage to the **calibration sample** and waits
+   while you **focus and stigmate by hand** (*Continue* / *Abort*; do not move Z) – also when it uses
+   a stored calibration.  When the magnification or Z will change, *Run* asks first.  A run from a
+   later step sets the column the same way (no focus prompt) before it skips the fixed steps.
+2. **Z_cal** needs no recording: it comes from the schedule's field size.  Every ΔZ is against it;
+   *Go to XYZ* (Lithography window) moves to Z_cal + ΔZ, the focus stays.  The Microscope window
+   has no field size: its Stage positions go to X / Y only.
+3. **WD2**: go to the chip, focus on the corner / first alignment mark with the stage at Z_cal, and
+   record it in the chip's *Height…* dialog – one WD2 for the chip, or WD2x at ≥ 3 points for a
+   plane (a least-squares plane in chip coordinates; each field's WD from it at its centre).
+   Recording it with the stage at another Z than the field size's is warned about (the one Z
+   check); it is recorded anyway.
 
 **Calibrations per field size.**  *Field sizes…* also shows each field size's calibrations at its
 magnification: the field calibration's **rotation** (mrad, stage ↔ beam) and the beam calibration's
@@ -605,24 +600,24 @@ The stage mirror is a hardware setting: *Hardware → Configure… → Devices �
 ### Calibrations
 
 Every schedule starts with two steps that cannot be deleted, moved or disabled: **Column
-setting** (the schedule's field size – the magnification; the focus goes to WD1 –, beam preset)
+setting** (the schedule's field size – the magnification and Z –, beam preset)
 and **Beam calibration**.  *Calibration → Run the fixed steps only* (Ctrl+K)
 runs just these two.  Later Column settings change the beam preset only – another preset forgets
 the beam current in force (a Measure beam current step after it gives the new one).
 
-* **Beam calibration**: the stage goes to the calibration sample (its X, Y, Z_cal), the focus to
-  WD1.  The focus is always confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
+* **Beam calibration**: the stage goes to the calibration sample (its X, Y, Z_cal); the focus
+  stays.  The focus is always confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
   SEM window scans live, and a prompt waits – it does not block the other windows: focus and
-  stigmate (it should be very close), then *Continue* (or *Abort*); the WD read back is WD1 from
-  then on (saved for the field size); the stage Z must not change.
+  stigmate (it should be close), then *Continue* (or *Abort*); the WD read back (WD0) is where
+  the grid is in focus at Z_cal; the stage Z must not change.
   **At the chips' WD**: when the schedule's chips (its enabled Exposures) have heights, the beam
   is calibrated in focus at their WD `T` (the mean of each chip's WD2 / WD2x, averaged over the
   chips).  The stage cannot reach it at Z_cal, so it is found by hand in turns: the focus set to
-  `T` and Z moved to Z' = Z_cal + (T − WD1') (1 mm of WD = 1000 µm of Z), focused by hand again
+  `T` and Z moved to Z' = Z_cal + (T − WD0) (1 mm of WD = 1000 µm of Z), focused by hand again
   (WD'), then Z'' = Z' + (T − WD'), … until the focus found is within the tolerance of `T` – a
   quarter of the depth of focus, at least 4 fine-focus steps.  After *focus tries at the chips' WD*
-  (default 6) without that the step fails.  A WD1 already within the tolerance needs no Z move;
-  no chip height: the calibration stays at WD1 and Z_cal.  After the image the stage goes back to
+  (default 6) without that the step fails.  A WD0 already within the tolerance needs no Z move;
+  no chip height: the calibration stays at WD0 and Z_cal.  After the image the stage goes back to
   Z_cal and the focus stays at `T`.  Back at the step's magnification one image of the calibration grid (1 µm
   square) is taken over the whole field at ≤ 0.1 µm pixels (5000 × 5000 for 500 µm), at the step's
   *scan speed* (Fast 1 / 2, Slow 1 / 2 / 3; default Slow 1 – the editor shows about how long the
@@ -630,24 +625,30 @@ the beam current in force (a Measure beam current step after it gives the new on
   two lattice frequencies are demodulated and their phases fitted for the X / Y scale, shear and
   pincushion `k` (the grid's rotation and shift are fitted and dropped).  A window shows the
   image, the numbers, the fit residual and a map of the beam position error over the field;
-  *Accept* keeps it, saved in `litho.json`, for the **field size** (used at any WD on the chips).
+  *Accept* keeps it, saved in `litho.json`, for the **field size** (used at any WD on the chips);
+  *Accept* (or *Use anyway*) and *Discard* close the window.
   Every accepted one is stored with its field size (the last one per field size and
   magnification).  With *use a stored calibration* the step takes the one stored for the
-  schedule's field size instead of measuring (and measures when none is); the step's line and
+  schedule's field size instead of measuring (and measures when none is) – after the focus by
+  hand on the calibration sample, which always happens; the step's line and
   editor show which one (its date and numbers).  One stored without a field size (an older file)
   is not used.  The one-step inverse leaves an error of about 3·k²·r⁵ (≈ 40 nm at the field edge for
   0.8 µm of distortion there).
-* **Measure beam current**: the image the Faraday cup is found in covers the **full field** of
+* **Measure beam current**: first sets the magnification back to the field size's when it differs
+  (e.g. zoomed in for the focus by hand, the Beam calibration reused); the image the Faraday cup is
+  found in covers the **full field** of
   the field size by default (*image width* at its lowest: "full field"); a width can be typed –
-  useful when a small cup covers less than 0.2 % of the full field and is not found.  The beam
+  useful when a small cup covers less than 0.2 % of the full field and is not found.  When the cup
+  is **not found automatically**, the SEM window asks you to **click the centre of its hole** (as
+  for a marker; Esc cancels the run), and the beam is parked there for the reading.  The beam
   current is set here: the **beam current** typed in the step (100 pA by default) can always be
   edited.  *Skip* uses it at run time; not skipped, the step measures one at run time and the typed
   current is the reference the following Exposures' dwell and exposure time are shown with until
   then ("(ref.)" in the list).  The current of an Exposure is the last Measure beam current step's
   before it.
 * **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a
-  schedule, at the field size selected now, at a chosen stage position with a structured feature
-  (Z_cal + ΔZ, the focus at WD1): a reference image, then one at each of a 3 × 3 grid (or 5-point
+  schedule, at the schedule's field size (its magnification and Z set first), at a chosen stage
+  position with a structured feature (Z_cal + ΔZ; the focus stays): a reference image, then one at each of a 3 × 3 grid (or 5-point
   cross) of stage shifts of ±30 % of the field; the images are de-noised (Gaussian, 2.5 px) and
   flattened (a wide blur subtracted), matched by partially whitened phase correlation (sub-pixel;
   quality: the peak-to-sidelobe ratio), and an image far off the others is left out of the fit;
@@ -677,13 +678,13 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 
 * **Stage Positions**: named positions X, Y and **ΔZ**: *Add current stage*, *Add…*, *Replace
   with current* (the selected one becomes the stage now; the calibration sample: X, Y), *Go to XYZ*
-  (X, Y, Z_cal + ΔZ, the focus to WD1), *Go to XY*,
+  (X, Y, Z_cal + ΔZ of the schedule's field size; the focus stays), *Go to XY*,
   *Delete*.  *Calibration sample* and *Faraday cup* are always in the list (replaced, not
   deleted).  A position without ΔZ (from an older file, which stored H or Z) is shown red.  The
-  same list, with the same buttons, is in the Microscope window; both follow every change.
+  same list is in the Microscope window (no field size there: *Go to XY* only, *Replace* keeps the
+  ΔZ); both follow every change.
   Saved in `%APPDATA%\easyEBL\litho.json` (`EASYEBL_LITHO_SETTINGS` overrides) with the field
-  sizes and the calibrations (not Z_cal or WD1).  Below the list: Z_cal and WD1 of the selected
-  field size (WD1 *nominal* or *focused by hand*).
+  sizes and the calibrations (not Z_cal).  Below the list: Z_cal of the schedule's field size.
 * **Chips**: name, the nominal stage position of the CCS origin, **Rotation** (mrad), **Scale** and
   **Shear** (mrad) – the chip's map on the stage beyond the stage axes, typed for a first alignment by
   eye: the plot, the field targets and the marker predictions follow at once (saved with the
@@ -740,19 +741,17 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     stage move, focus and Local marker).  The editor shows the copies' dose factor range.
 
   *Validate* (and Run) warns about: patterns outside the field of view, markers in no field or
-  two in one, Global markers not in one field, unknown chips, beam presets or field sizes, the
-  Microscope window at another field size, missing beam or field calibrations, no WD1, chips
-  without a usable height or recorded at another Z, WD2 more than 1 mm from WD1.  A run is
-  refused (with the reasons) at another field size than the Microscope window's, without WD1, or
-  with a chip height recorded at another Z than Z_cal.  Schedules are JSON files (`*.ebls.json`,
+  two in one, Global markers not in one field, unknown chips, beam presets or field sizes, missing
+  beam or field calibrations, chips without a usable height.  A run is refused (with the reasons)
+  without a field size or a calibration sample, or with a chip height not recorded.  Schedules are JSON files (`*.ebls.json`,
   version 5: the field size, the Beam calibration settings, the chips' heights) with the chips;
   GDS paths are stored relative to the file.  Version 3 and 4 files open with their WD, heights
   and Field calibration steps dropped and the magnification turned into the default field size
   with it (none if no default has it).
 * **Run** starts by putting the SEM in RUN mode on Slow scan 2 (left so afterwards), then runs
   every step from the first.  When it finishes, the stage goes back to the calibration sample
-  (Z_cal, the focus at WD1); after a failure or Abort it stays.  **While a schedule runs the
-  column is locked** in the Microscope panel and the SEM tab: HV, field size, magnification, WD /
+  (Z_cal; the focus stays); after a failure or Abort it stays.  **While a schedule runs the
+  column is locked** in the Microscope panel and the SEM tab: HV, magnification, WD /
   focus, stigmator, beam current, presets, AGA, Auto focus / Auto stigma and the alignments; only
   brightness / contrast, ABC (Auto C/B, Auto levels) and zoom by beam (the scan width, Shift +
   wheel) stay free.  While the run asks for a focus by hand, focus and stigmation are free.
@@ -793,11 +792,11 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 * **Demo files**: `python -m easyebl.litho.demo` writes them to `examples/litho/`:
   `multifield_demo.gds` (3 × 3 fields of 80 µm on a 100 µm pitch; layer 1 the pattern, its dose in
   the datatype – 1000, the rings 1200 –, layer 2 alignment crosses at (±45, ±45) µm), `multifield_demo.ebls.json` (field size 250 µm, chip at
-  stage (5000, 5000) µm, the fixed steps – record the calibration sample and its WD1 –, one
+  stage (5000, 5000) µm, the fixed steps – record the calibration sample –, one
   Exposure of layer 1 with Global Align in the first field and a Local marker in every other) and
   `dummy_demo.ebls.json` (the GDS without alignment, then an alignment-only Exposure).
 
-Not implemented yet: automatic marker finding (markers are clicked), autofocus for WD1 / WD2
+Not implemented yet: automatic marker finding (markers are clicked), autofocus
 (focused by hand) and a measured beam current.  On the simulators the SEM image follows
 the simulated stage through a hidden stage → beam map (0.35° and +0.6 %), so a field calibration has something to find.
 

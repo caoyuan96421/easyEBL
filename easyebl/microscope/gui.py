@@ -140,8 +140,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     # ================================================================ SEM panel
     def column_controls(self) -> list:
-        """What a running schedule locks: HV, field size, magnification, beam current, presets, AGA."""
-        return [self.hv_set, self.b_hv, self.field_size, self.mag_combo, self.b_mag_dn, self.b_mag_up,
+        """What a running schedule locks: HV, magnification, beam current, presets, AGA."""
+        return [self.hv_set, self.b_hv, self.mag_combo, self.b_mag_dn, self.b_mag_up,
                 self.beam_c, self.beam_f, self.b_presets, self.b_aga]
 
     def focus_controls(self) -> list:
@@ -291,10 +291,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         f.addWidget(self.hv_set, 1, 0, 1, 2)
         f.addWidget(self.b_hv, 1, 2, 1, 2)
 
-        # --- exposure field size (the Lithography's) and magnification
-        g, f = grid("Field size && magnification")
-        f.addWidget(QtWidgets.QLabel("Field size"), 0, 0)
-        f.addWidget(self._field_size_combo(), 0, 1, 1, 4)
+        # --- magnification (a Lithography run sets its schedule's field size itself)
+        g, f = grid("Magnification")
         self.l_mag = QtWidgets.QLabel("×—")
         self.l_mag.setStyleSheet(_BIG)
         self.mag_combo = QtWidgets.QComboBox()
@@ -521,83 +519,10 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self._show_move_state()
         return w
 
-    def _field_size_box(self):
-        """The exposure field size (the Lithography's list, shared settings): selecting one sets its
-        magnification, then – once confirmed – the stage Z to Z_cal (1000 × its nominal WD, µm) and
-        the focus to WD1 (the nominal WD until a beam calibration's focus by hand).  A schedule runs only at
-        the field size selected here."""
-        g = QtWidgets.QGroupBox("Exposure field size")
-        f = QtWidgets.QHBoxLayout(g)
-        f.addWidget(self._field_size_combo(), 1)
-        return g
-
-    def _field_size_combo(self):
-        """The field size selector (see :meth:`_field_size_box`)."""
-        from ..litho.module.tabs import PositionsHub
-        from ..litho.settings import LithoSettings
-
-        self.litho_settings = LithoSettings.shared()
-        self.field_size = QtWidgets.QComboBox()
-        self.field_size.setToolTip("sets the magnification; then, once confirmed, the stage Z to Z_cal (1000 × the "
-                                   "nominal WD) and the focus to WD1 (the nominal WD until a beam calibration's "
-                                   "focus by hand); tune either by hand after.  The Lithography runs a schedule only at the field size "
-                                   "selected here (Lithography → Calibration → Field sizes… edits the list)")
-        self.field_size.activated.connect(lambda i: self.select_field_size(self.field_size.itemData(i)))
-        self._fill_field_sizes()
-        PositionsHub.instance().changed.connect(lambda st: st is self.litho_settings and self._fill_field_sizes())
-        return self.field_size
-
-    def _fill_field_sizes(self):
-        st = self.litho_settings
-        self.field_size.blockSignals(True)
-        self.field_size.clear()
-        self.field_size.addItem("(none)", "")
-        for fs in st.field_sizes:
-            self.field_size.addItem(fs.describe(), fs.name)
-        self.field_size.setCurrentIndex(max(0, self.field_size.findData(st.field_size)))
-        self.field_size.blockSignals(False)
-
-    def select_field_size(self, name: str, move_z: bool = True, confirm: bool | None = None) -> bool:
-        """Select field size *name* ("" none): its magnification at once; then the stage Z to Z_cal
-        (1000 × its nominal WD µm; *move_z*) and the focus to its WD1 – both only once confirmed
-        (*confirm*; None: when the window confirms moves), neither when declined."""
-        from ..litho.module.tabs import PositionsHub
-
-        st = self.litho_settings
-        fs = st.find_field_size(name) if name else None
-        if name and fs is None:
-            self.notify(f"no field size named {name!r}")
-            return False
-        st.field_size = fs.name if fs is not None else ""
-        try:
-            st.save()
-        except OSError as e:
-            self.notify(f"litho settings not saved: {e}")
-        self._fill_field_sizes()
-        PositionsHub.instance().changed.emit(st)
-        if fs is None:
-            self.notify("field size: none")
-            return True
-        wd = st.wd1(fs.name)
-        z = st.z_cal(fs.name)
-        self._call(self.sem.set_magnification, fs.magnification, what=f"magnification ×{fs.magnification}")
-        what = f"WD1 {wd:g} mm" + ("" if st.wd1_focused(fs.name) else " (nominal)")
-        if move_z:
-            ask = self.confirm if confirm is None else confirm
-            if ask and QtWidgets.QMessageBox.question(
-                    self, "Field size", f"Field size {fs.describe()}:\n\nmove the stage Z to Z_cal {z:g} µm and set "
-                    f"the focus to {what}?") != QtWidgets.QMessageBox.Yes:
-                self.notify(f"field size {fs.describe()}: Z and the focus kept")
-                return True
-            self.move({"Z": z}, relative=False, confirm=False)
-        self._call(self.sem.set_working_distance, wd, what=f"working distance {wd:g} mm")
-        self.notify(f"field size {fs.describe()}; the focus to {what}" + (f", Z to {z:g} µm" if move_z else ""))
-        return True
-
     def _positions_box(self):
         """The Lithography window's Stage Positions (the same list, shared settings): X, Y and ΔZ
-        (against Z_cal, 1000 × the field size's nominal WD); Go to XYZ sets Z_cal +
-        ΔZ and the focus to WD1."""
+        (against Z_cal of a field size – there is none here, so *Go to XY* only; Replace with
+        current keeps the ΔZ)."""
         from ..litho.module.tabs import StagePositionsTab
         from ..litho.settings import LithoSettings
 
@@ -615,6 +540,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
         self.positions_tab = StagePositionsTab(LithoSettings.shared(), pos, z, self.sem.working_distance_mm)
         self.positions_tab.table.setMinimumHeight(110)
+        self.positions_tab.b_go.setVisible(False)  # no field size here: Z_cal + ΔZ is not known
         self.positions_tab.gotoRequested.connect(self.goto_position)
         v.addWidget(self.positions_tab)
         return g

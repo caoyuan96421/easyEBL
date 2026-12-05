@@ -3,12 +3,12 @@
 Per step (on the calling thread; the litho window runs it on a worker thread):
 
 * **Column setting** – recall the beam preset (unless kept as is), take the nominal current; the
-  first one also sets the schedule's field size (its magnification; the field follows the global
-  field calibration) and the focus to WD1 (the calibration sample's).
-* **Beam calibration** – the stage to the calibration sample (X, Y, Z_cal), the focus at WD1,
-  zoomed in for the user to focus by hand (the WD then is WD1 from there on).  Then, when the
-  run's chips have heights, the beam is brought to their WD (the mean of their WD2 / WD2x,
-  ``T``): the focus set to ``T`` and Z moved by the WD still missing – Z' = Z_cal + (T − WD1'),
+  first one also sets the schedule's field size (its magnification – the field follows the global
+  field calibration – and the stage Z, Z_cal; the WD only when more than 2 mm from the nominal).
+* **Beam calibration** – the stage to the calibration sample (X, Y, Z_cal), zoomed in for the
+  user to focus and stigmate by hand (in focus at WD0) – also when a stored calibration is used.  Then, when the run's chips have heights, the beam is
+  brought to their WD (the mean of their WD2 / WD2x, ``T``): the focus set to ``T`` and Z moved
+  by the WD still missing – Z' = Z_cal + (T − WD0),
   focused by hand (WD'), Z'' = Z' + (T − WD'), … – until the focus found is within the
   tolerance of ``T`` (depth of focus / 4, at least 4 fine-focus steps; else an error after
   ``focus_iterations`` tries).  The grid image is taken there and fitted
@@ -32,17 +32,18 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
      field calibration (kept per field size, measured outside a schedule:
      :meth:`ScheduleRunner.field_calibrate`).
 
-A run sets the column to the schedule's field size: its magnification, the stage Z to the field
-size's Z (Z_cal, 1000 × its nominal WD) and the focus to WD1, whichever differ (the Lithography
-window asks before it switches the field size selected in the Microscope window).  A run from a
-step after the three fixed ones (Column setting, Beam calibration, Measure beam current) skips
+A run sets the column to the schedule's field size: its magnification and the stage Z (Z_cal,
+1000 × its nominal WD); the WD is kept when it is within :data:`WD_RANGE_MM` of the nominal WD,
+else set to it; the Beam calibration step then has the user focus by hand on the calibration
+sample.  A run from a step after the
+three fixed ones (Column setting, Beam calibration, Measure beam current) skips
 them: the column is set the same way, and a beam calibration of the field size must be in force
 (the beam current: the last measured one, else the Column setting's).
 
 *Measure beam current*: the stage to the Faraday cup's X / Y (Z stays), one image, the cup's
 centre found (:mod:`easyebl.litho.faraday`), the beam parked there and the picoammeter read; the
 Exposures after it calculate their dwell from that current (``dwell = dose · step² / I``).
-When a run finishes the stage goes back to the calibration sample (Z_cal, WD1).
+When a run finishes the stage goes back to the calibration sample (Z_cal; the focus stays).
 While it runs the GUI locks the column (the Lithography window's ``runLock``): only brightness /
 contrast, ABC and zoom by beam stay free; focus and stigmation too while a focus by hand is asked.
 
@@ -69,9 +70,11 @@ from .height import Z_MATCH_UM
 from .schedule import (FIXED_STEPS, field_pattern, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary,
                        Schedule,
                        ScheduleError, assign_markers, calibration_problem, exposure_fields, field_size_of, find_beamcal,
-                       position_problem, wd_far_problem)
+                       position_problem)
 from .writer import ExposureParameters
 
+#: the WD a run keeps: within this of the field size's nominal WD (mm; else set to the nominal)
+WD_RANGE_MM = 2.0
 #: the focus tolerance of the beam calibration's WD search: at least this many FOCUS F steps
 FOCUS_TOL_FINE_STEPS = 4
 #: … or this (mm) when the fine-focus step is not known
@@ -91,13 +94,15 @@ class RunAborted(RuntimeError):
 @dataclass
 class MarkRequest:
     """One marker to measure: its CCS position, the nominal stage position (from the chip origin),
-    where it is predicted in the scan (XCS) and the zoomed view width."""
+    where it is predicted in the scan (XCS) and the zoomed view width; *prompt*: the text shown
+    instead of the marker's (e.g. the Faraday cup's centre)."""
 
     label: str
     ccs: tuple
     nominal_scs: tuple
     predicted_xcs: tuple
     view_um: float
+    prompt: str = ""
 
 
 def params_for_dwell(dwell_s: float, step_um: float, settings=None) -> ExposureParameters:
@@ -528,8 +533,7 @@ class ScheduleRunner:
     condition, field_um}), ``"calibration_image"`` ({k, n, shift, image, reference}),
     ``"calibration"`` ({result}), ``"beamcal_start"`` ({index, position, condition, field_um, pixels}),
     ``"beamcal_image"`` ({image, pixel_um}), ``"beamcal"`` ({result}), ``"focus_request"`` ({index,
-    position, magnification}), ``"wd1"`` ({wd_mm, old, z_um}: the WD on the calibration sample,
-    focused again), ``"exposed"`` ({index, report}) and ``"finished"`` ({state, message}).
+    position, magnification}), ``"exposed"`` ({index, report}) and ``"finished"`` ({state, message}).
 
     ``review(result) -> bool`` / ``review_beam(result) -> bool`` (optional, blocking) decide whether
     a field / beam calibration is used: False discards it (a schedule run stops).  They are also
@@ -537,16 +541,14 @@ class ScheduleRunner:
     fails the step.
 
     *positions*: {name: :class:`~easyebl.litho.settings.StagePosition`} with the calibration sample
-    (copied: WD1 focused again reaches the caller through the ``"wd1"`` event);
-    *calibration*: the field calibration of the schedule's field size; *field_sizes*: [FieldSize]
-    (None: the defaults); *selected*: the field size selected in the Microscope window (a run at
-    another one is refused; None: not checked)."""
+    (copied); *calibration*: the field calibration of the schedule's field size; *field_sizes*:
+    [FieldSize] (None: the defaults)."""
 
     def __init__(self, schedule: Schedule, hardware: LithoHardware, axes: StageAxes | None = None,
                  library: PatternLibrary | None = None, chips: dict | None = None,
                  on_event: Callable | None = None, calibration: FieldCalResult | None = None,
                  positions: dict | None = None, stage_tolerance_um: float = 0.5, review: Callable | None = None,
-                 beamcals=None, review_beam: Callable | None = None, field_sizes=None, selected: str | None = None,
+                 beamcals=None, review_beam: Callable | None = None, field_sizes=None,
                  measured_pa: float | None = None):
         self.schedule = schedule
         self.hw = hardware
@@ -560,7 +562,6 @@ class ScheduleRunner:
         self.review_beam = review_beam
         self.beamcals = list(beamcals or [])
         self.field_sizes = field_sizes
-        self.selected = selected
         self.on_event = on_event or (lambda kind, data: None)
         self.current_pa = None
         #: the beam current measured last (pA; kept by the window between runs): used by a run that
@@ -603,18 +604,14 @@ class ScheduleRunner:
 
     @property
     def cal_position(self):
-        """The calibration sample (a copy: WD1 focused again is kept here for the run)."""
+        """The calibration sample (at Z_cal)."""
         return next((p for p in self.positions.values() if p.role == "calibration"), None)
 
     @property
     def z_cal(self) -> float | None:
-        p = self.cal_position
-        return None if p is None else p.z_um
-
-    @property
-    def wd1(self) -> float | None:
-        p = self.cal_position
-        return None if p is None else p.wd_mm
+        """The stage Z of the schedule's field size: 1000 × its nominal WD (µm; None: no field size)."""
+        fs = self.field_size
+        return None if fs is None else 1000.0 * fs.wd_mm
 
     def _need_calibration_sample(self):
         p = self.cal_position
@@ -737,16 +734,15 @@ class ScheduleRunner:
         return self.state
 
     def _park(self) -> None:
-        """After a finished run: the stage to the calibration sample (Z_cal), the focus at WD1.
-        A failure is only logged."""
+        """After a finished run: the stage to the calibration sample (Z_cal); the focus stays.  A
+        failure is only logged."""
         p = self.cal_position
-        if calibration_problem(p):
-            self.log("the stage stays: the calibration sample is not recorded")
+        if calibration_problem(p) or self.z_cal is None:
+            self.log("the stage stays: the calibration sample or the field size is not known")
             return
         try:
-            self.move_stage(p.x, p.y, p.z_um)
-            self.hw.set_working_distance(p.wd_mm)
-            self.log(f"stage parked at {p.name!r}, WD1 {p.wd_mm:g} mm")
+            self.move_stage(p.x, p.y, self.z_cal)
+            self.log(f"stage parked at {p.name!r}")
         except Exception as e:  # noqa: BLE001 - the run is done
             self.log(f"WARNING the stage could not go to {p.name!r}: {type(e).__name__}: {e}")
 
@@ -755,17 +751,15 @@ class ScheduleRunner:
         z = self.hw.stage_z()
         zc = self.z_cal
         if z is None or zc is None:
-            raise ScheduleError("the stage Z or the calibration sample's Z is not known")
+            raise ScheduleError("the stage Z or the field size's Z is not known")
         if abs(z - zc) > max(self.tolerance, Z_MATCH_UM):
-            raise ScheduleError(f"the stage is at Z {z:.1f} µm, not at the calibration sample's Z {zc:.1f} µm "
+            raise ScheduleError(f"the stage is at Z {z:.1f} µm, not at the field size's Z {zc:.1f} µm "
                                 "(the chip heights are WDs at that Z)")
 
-    def _set_column(self, label: str, wd: bool = True) -> None:
-        """The column to the schedule's field size, whichever differs: the magnification, the stage Z
-        to the field size's Z (Z_cal; X / Y stay – not limited by the largest Z move: the window
-        confirms a field size switch) and the focus to WD1."""
+    def _set_magnification(self, label: str):
+        """The magnification to the schedule's field size's when it differs (e.g. changed while
+        focusing by hand); returns the field size."""
         fs = self._need_field_size()
-        p = self._need_calibration_sample()
         mag = self.hw.magnification()
         if mag is None or int(round(mag)) != fs.magnification:
             self.field = float(self.hw.set_magnification(fs.magnification))
@@ -773,16 +767,26 @@ class ScheduleRunner:
         else:
             self.field = float(self.hw.field_um())
         self.magnification = fs.magnification
+        return fs
+
+    def _set_column(self, label: str) -> None:
+        """The column to the schedule's field size, whichever differs: the magnification, the stage Z
+        to the field size's Z (Z_cal; X / Y stay – not limited by the largest Z move) and the WD –
+        kept within :data:`WD_RANGE_MM` of the nominal WD, else set to the nominal."""
+        fs = self._set_magnification(label)
+        zc = self.z_cal
         z = self.hw.stage_z()
-        if z is None or abs(z - p.z_um) > max(self.tolerance, Z_MATCH_UM):
+        if z is None or abs(z - zc) > max(self.tolerance, Z_MATCH_UM):
             pos = self.hw.read_stage()
             if pos is None:
                 raise StageError("the stage position could not be read")
-            self.log(f"{label}: stage Z {'?' if z is None else f'{z:.1f}'} → {p.z_um:.1f} µm (field size {fs.name})")
-            self.move_stage(pos[0], pos[1], p.z_um, z_limit=False)
-        now = self._wd() if wd else None
-        if wd and (now is None or abs(now - p.wd_mm) >= 5e-4):
-            self.hw.set_working_distance(p.wd_mm)
+            self.log(f"{label}: stage Z {'?' if z is None else f'{z:.1f}'} → {zc:.1f} µm (field size {fs.name})")
+            self.move_stage(pos[0], pos[1], zc, z_limit=False)
+        now = self._wd()
+        if now is None or abs(now - fs.wd_mm) > WD_RANGE_MM:
+            self.hw.set_working_distance(fs.wd_mm)
+            self.log(f"{label}: WD {'?' if now is None else f'{now:g}'} → {fs.wd_mm:g} mm (more than "
+                     f"{WD_RANGE_MM:g} mm from field size {fs.name}'s nominal WD)")
 
     def _resume_column(self) -> None:
         """A run after the fixed steps: the column set to the field size (:meth:`_set_column`); a beam
@@ -827,15 +831,13 @@ class ScheduleRunner:
             self.current_pa = None
         if i == 0:
             fs = self._need_field_size()
-            p = self._need_calibration_sample()
-            self.magnification = fs.magnification
-            self.field = float(self.hw.set_magnification(fs.magnification))
-            self._set_column("step 1", wd=False)
-            self.hw.set_working_distance(p.wd_mm)
-            self.log(f"step 1: field size {fs.name} (×{fs.magnification:g}), Z {p.z_um:g} µm, the focus at WD1 "
-                     f"{p.wd_mm:g} mm")
+            self._set_column("step 1")  # the focus by hand follows on the calibration sample (Beam calibration)
+            zc = self.z_cal
+            wd = self._wd()
+            self.log(f"step 1: field size {fs.name} (×{fs.magnification:g}), Z {zc:g} µm"
+                     + ("" if wd is None else f", WD {wd:g} mm"))
             return (f"field {fs.name}, ×{fs.magnification:g} ({self.field:.4g} µm), beam {op.preset or 'kept as is'}, "
-                    f"WD1 {p.wd_mm:g} mm")
+                    f"Z {zc:g} µm" + ("" if wd is None else f", WD {wd:g} mm"))
         cond = self.condition
         if self.beamcal(cond) is None:
             self.log(f"step {i + 1}: no beam calibration for {cond.describe()} (an Exposure needs one)")
@@ -853,6 +855,7 @@ class ScheduleRunner:
         p = next((q for q in self.positions.values() if q.role == "faraday"), None)
         if p is None:
             raise ScheduleError("the Faraday cup's position is not recorded (Stage positions)")
+        self._set_magnification(f"step {i + 1}")  # the Beam calibration may have been skipped (reused)
         self.log(f"step {i + 1}: stage → Faraday cup ({p.x:.1f}, {p.y:.1f}) µm (Z stays)")
         self.move_stage(p.x, p.y)
         self._check()
@@ -862,9 +865,17 @@ class ScheduleRunner:
         self._emit("beam_current_image", index=i, image=image, pixel_um=pix)
         try:
             cx, cy = find_cup_centre(image, pix)
-        except FaradayCupError as e:
-            hint = "" if op.view_um else " – a small cup in the full field: set a narrower image width"
-            raise ScheduleError(f"Faraday cup not found: {e}{hint}") from e
+        except FaradayCupError as e:  # not found automatically: the user clicks the cup's centre
+            self.log(f"step {i + 1}: the Faraday cup was not found automatically ({e}): click its centre in the "
+                     "SEM window")
+            req = MarkRequest(f"step {i + 1} Faraday cup", (0.0, 0.0), (float(p.x), float(p.y)), (0.0, 0.0), width,
+                              prompt=f"Step {i + 1}: the Faraday cup was not found automatically – click the centre "
+                                     "of its hole")
+            got = self.hw.measure_marks([req])
+            if not got:
+                raise RunAborted("Faraday cup centre not clicked") from e
+            cx, cy = (float(v) for v in got[0])
+            self.log(f"step {i + 1}: cup centre clicked at ({cx:+.2f}, {cy:+.2f}) µm in the field")
         self._check()
         self.log(f"step {i + 1}: cup centre at ({cx:+.2f}, {cy:+.2f}) µm in the field: beam parked, reading")
         a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
@@ -878,23 +889,21 @@ class ScheduleRunner:
     def _beam_calibrate(self, i: int, op: BeamCalibrationStep) -> str:
         from .beamcal import BeamCalError, measure_beam_calibration
 
+        cfg = op.config
+        p = self._need_calibration_sample()
+        x, y, zc = p.x, p.y, self.z_cal
+        self.move_stage(x, y, zc)
+        found = self._manual_focus(i, cfg)  # always: also when a stored calibration is used
         cond = self.condition
         if op.reuse:
             bc = self.beamcal(cond)
             if bc is not None:
                 self.log(f"step {i + 1}: the stored beam calibration for {cond.describe()}: {bc.describe()}")
                 return f"stored: {bc.describe()}"
-        cfg = op.config
-        p = self._need_calibration_sample()
-        x, y, zc = p.x, p.y, p.z_um
-        self.move_stage(x, y, zc)
-        if self._wd() is None or abs(self._wd() - p.wd_mm) >= 5e-4:
-            self.hw.set_working_distance(p.wd_mm)
-        self._manual_focus(i, cfg)
         target = self.target_wd()
         z = zc
         if target is not None:
-            z = self._focus_at_target(i, cfg, p, target)
+            z = self._focus_at_target(i, cfg, p, target, found)
         cond = self.condition
         field = float(self.hw.field_um())
         self._emit("beamcal_start", index=i, position=(x, y, z), condition=cond, field_um=field,
@@ -932,7 +941,7 @@ class ScheduleRunner:
         """The WD the beam is calibrated at: the mean of the heights (WD2, or the mean of WD2x) of
         the chips the schedule exposes (its enabled Exposures – also when only the calibration
         steps run; heights recorded at Z_cal).  None: none of them has a height – the calibration
-        stays at WD1."""
+        stays at the focus found on the grid."""
         names = []
         for op in self.schedule:
             if isinstance(op, Exposure) and op.enabled and op.chip not in names:
@@ -940,7 +949,7 @@ class ScheduleRunner:
         wds = []
         for n in names:
             chip = self.schedule.chip(n)
-            if chip is None or chip.height.mode == "none" or chip.height.problem(self.z_cal, check_z=True):
+            if chip is None or chip.height.mode == "none" or chip.height.problem():
                 continue
             w = chip.height.wds()
             if w:
@@ -962,20 +971,19 @@ class ScheduleRunner:
         lo = FOCUS_TOL_FINE_STEPS * float(fine) if fine else FOCUS_TOL_DEFAULT_MM
         return max(lo, float(dof) / 4.0 if dof else 0.0)
 
-    def _focus_at_target(self, i: int, cfg, p, target: float) -> float:
-        """Bring the focus on the calibration sample to *target* (mm): the focus set to it, Z moved
-        by the WD still missing, focused by hand – until the focus found is within
-        :meth:`focus_tolerance_mm` of it.  Returns the stage Z there (µm)."""
-        zc = p.z_um
+    def _focus_at_target(self, i: int, cfg, p, target: float, found: float) -> float:
+        """Bring the focus on the calibration sample to *target* (mm) from *found* (focused at Z_cal):
+        the focus set to it, Z moved by the WD still missing, focused by hand – until the focus found
+        is within :meth:`focus_tolerance_mm` of it.  Returns the stage Z there (µm)."""
+        zc = self.z_cal
         tol = self.focus_tolerance_mm()
-        found = p.wd_mm  # WD1': focused at Z_cal
         if abs(target - found) < tol:
-            self.log(f"step {i + 1}: WD1 {found:.4f} mm is within {tol * 1e3:.2f} µm of the chips' WD "
-                     f"{target:.4f} mm: calibrated at Z_cal")
+            self.log(f"step {i + 1}: the grid in focus at WD {found:.4f} mm, within {tol * 1e3:.2f} µm of the "
+                     f"chips' WD {target:.4f} mm: calibrated at Z_cal")
             return zc
         n = max(1, int(getattr(cfg, "focus_iterations", 6)))
         z = zc + (target - found) * 1000.0
-        self.log(f"step {i + 1}: the chips' WD {target:.4f} mm (WD1 {found:.4f} mm): Z moves to bring the "
+        self.log(f"step {i + 1}: the chips' WD {target:.4f} mm (the grid in focus at {found:.4f} mm): Z moves to bring the "
                  f"calibration sample into focus there (tolerance {tol * 1e3:.2f} µm)")
         for k in range(1, n + 1):
             self._check()
@@ -1023,40 +1031,28 @@ class ScheduleRunner:
             raise ScheduleError(f"the WD after the focus ({wd:g} mm) is outside 4–60 mm")
         return wd
 
-    def _manual_focus(self, i: int, cfg) -> None:
+    def _manual_focus(self, i: int, cfg) -> float:
         """Zoom in on the calibration sample at Z_cal and wait while the user focuses and stigmates
-        by hand; the WD read back is WD1 from then on (``"wd1"``)."""
+        by hand; returns the WD in focus."""
         p = self.cal_position
         self._check_z_cal()
         self.log(f"step {i + 1}: ×{int(cfg.focus_magnification):g} on {p.name!r}: focus and stigmate by hand")
         wd = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on the calibration grid ({p.name}, "
-                                     f"×{int(cfg.focus_magnification):,}) – it should be close at WD1 {p.wd_mm:g} mm – "
-                                     "then Continue.\n\nDo not move the stage Z: the chip heights are WDs at this Z.",
-                             p.z_um)
-        old = p.wd_mm
-        if abs(wd - old) >= 5e-4:
-            p.wd_mm = wd
-            self.log(f"step {i + 1}: WD1 {old:g} → {wd:g} mm (focused by hand)")
-            self._emit("wd1", wd_mm=wd, old=old, z_um=p.z_um)
+                                     f"×{int(cfg.focus_magnification):,}) – then Continue.\n\nDo not move the "
+                                     "stage Z: the chip heights are WDs at this Z.", self.z_cal)
+        self.log(f"step {i + 1}: the grid in focus at WD {wd:g} mm")
+        return wd
 
     # ---------------------------------------------------------------- field calibration (standalone)
     def field_calibrate(self, config: FieldCalConfig) -> FieldCalResult:
-        """The field calibration of the field size (outside a schedule): at the stage position of
-        *config* (Z_cal + ΔZ, the focus at WD1), the column as it is – at the field size's
-        magnification.  Returns the result (also :attr:`calibration`, ``"calibration"`` event)."""
-        fs = self._need_field_size()
-        mag = self.hw.magnification()
-        if mag is None or int(round(mag)) != fs.magnification:
-            raise ScheduleError(f"the column is at ×{mag:g}, not field size {fs.name}'s ×{fs.magnification:g} "
-                                "(select the field size in the Microscope window)" if mag is not None
-                                else "the magnification is not known")
-        self.magnification = fs.magnification
-        self.field = float(self.hw.field_um())
-        cal = self._need_calibration_sample()
+        """The field calibration of the schedule's field size (outside a run): the column set to it
+        (:meth:`_set_column`), at the stage position of *config* (Z_cal + ΔZ; the focus stays).
+        Returns the result (also :attr:`calibration`, ``"calibration"`` event)."""
+        self._need_field_size()
+        self._need_calibration_sample()
         p = self._position(config.position, "field calibration")
+        self._set_column("field calibration")
         self.move_stage(p.x, p.y, self.z_of(p))
-        if self._wd() is None or abs(self._wd() - cal.wd_mm) >= 5e-4:
-            self.hw.set_working_distance(cal.wd_mm)
         cond = self.condition
         bc = self.beamcal(cond)
         if bc is None:
@@ -1180,14 +1176,11 @@ class ScheduleRunner:
         if asg.field0:
             self.log(f"step {i + 1}: the Global Align markers are in no field: {flds[asg.global_field].name} at CCS "
                      f"({flds[asg.global_field].centre_ccs[0]:.2f}, {flds[asg.global_field].centre_ccs[1]:.2f}) µm")
-        w = chip.height.problem(self.z_cal, check_z=True)
+        w = chip.height.problem()
         if w:
             raise ScheduleError(f"chip {chip.name}: {w}")
         if chip.height.mode == "none":
             self.log(f"step {i + 1}: chip {chip.name} has no height: the focus is kept")
-        w = wd_far_problem(chip.height, self.wd1)
-        if w:
-            self.log(f"step {i + 1}: WARNING chip {chip.name}: {w}")
         self._check_z_cal()
         cond = self.condition
         b, calibrated = self.stage_to_beam(cond)

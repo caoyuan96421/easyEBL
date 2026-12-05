@@ -483,6 +483,40 @@ def test_timeout_makes_the_link_uncertain_until_resync(mic):
     assert sem.state["contrast"] == 700
 
 
+def test_a_link_failure_saves_the_raw_log_and_the_jobs(mic, tmp_path):
+    """Uncertain: the raw port log and the recent jobs go to a file (after the wait for late replies);
+    an info event names it.  Only on the change to uncertain, not for each refused request."""
+    link, sem, stage = mic
+    link.log_dir, link.log_delay_s = str(tmp_path), 0.0
+    sub = link.events.subscribe()
+    link.session.sem.timeouts.default = 0.3
+    link.session.simulator.faults.drop_next_reply = 1
+    with pytest.raises(Exception):
+        sem.set_contrast(500).result(10)
+    with pytest.raises(Exception):  # refused while uncertain: no second file
+        sem.set_contrast(600).result(10)
+    deadline = time.monotonic() + 5
+    while not link.saved_logs and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.2)
+    files = list(tmp_path.glob("link_*.log"))
+    assert len(files) == 1 and link.saved_logs == [str(files[0])]
+    text = files[0].read_text(encoding="utf-8")
+    assert "microscope link uncertain" in text and "ConnectionUncertain" in text
+    assert "# jobs" in text and "-> ok" in text  # the earlier refreshes
+    assert "TX   CONT 500<CR>" in text and "no complete reply" in text  # the raw line that got no reply
+    infos = [e for e in sub.drain() if e.kind == "info" and "link log saved" in e.message]
+    assert infos and infos[0].data["path"] == str(files[0])
+
+
+def test_a_simulated_link_writes_no_failure_log():
+    link = MicroscopeLink.simulated(command_delay_s=0.0)
+    try:
+        assert link.log_dir == "" and link._save_failure_log("test") is None
+    finally:
+        link.close()
+
+
 def test_a_failed_read_is_tried_again_up_to_three_times(mic):
     """A read with no reply (or a garbled one) is sent again – the link stays connected; three failed
     tries in a row make it uncertain."""

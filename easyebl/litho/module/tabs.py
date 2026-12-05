@@ -82,13 +82,14 @@ def _here(stage_position, stage_z):
 
 class StagePositionsTab(QtWidgets.QWidget):
     """Named stage positions: X, Y and ΔZ (µm, relative to the calibration sample's Z; positive
-    away from the gun).  The *Calibration sample* (its Z is Z_cal: 1000 × the selected field size's
-    nominal WD; WD1: the nominal WD until a beam calibration's focus by hand) and the *Faraday cup*
-    are always there (replaced, not deleted).  *Go to* moves to X, Y, Z_cal + ΔZ and sets the focus
-    to WD1.  Saved at once; every tab on the same settings follows."""
+    away from the gun).  The *Calibration sample* (its Z is Z_cal: 1000 × the schedule's field
+    size's nominal WD) and the *Faraday cup* are always there (replaced, not deleted).  *Go to XYZ*
+    moves to X, Y, Z_cal + ΔZ (the focus stays) – only where a field size is known (:attr:`z_cal`:
+    the Lithography window's schedule; none in the Microscope window).  Saved at once; every tab on
+    the same settings follows."""
 
     changed = QtCore.Signal()
-    gotoRequested = QtCore.Signal(float, float, object, object)  # SCS µm, Z µm (None: keep Z), WD mm (None: keep)
+    gotoRequested = QtCore.Signal(float, float, object, object)  # SCS µm, Z µm (None: keep Z), WD mm (always None)
 
     def __init__(self, settings, stage_position=None, stage_z=None, wd=None, parent=None):
         super().__init__(parent)
@@ -96,6 +97,8 @@ class StagePositionsTab(QtWidgets.QWidget):
         self.stage_position = stage_position or (lambda: None)  # () -> (x, y) | None
         self.stage_z = stage_z or (lambda: None)  # () -> z µm | None
         self.wd = wd or (lambda: None)  # () -> the column's WD (mm) | None
+        self.z_cal = lambda: None  # () -> Z_cal of the field size in use (µm) | None: none (ΔZ not known)
+        self.field_size = lambda: ""  # () -> the name of the field size in use ("": none)
         self.table = _table(["Name", "X (µm)", "Y (µm)", "ΔZ (µm)", "Note"])
         self.table.itemChanged.connect(self._edited)
         self.table.itemSelectionChanged.connect(self._sync_buttons)
@@ -115,7 +118,8 @@ class StagePositionsTab(QtWidgets.QWidget):
         self.b_del = QtWidgets.QPushButton("Delete")
         self.b_del.clicked.connect(self.delete_selected)
         self.b_go = QtWidgets.QPushButton("Go to XYZ")
-        self.b_go.setToolTip("move the stage to the selected X, Y and Z_cal + ΔZ; the focus to WD1")
+        self.b_go.setToolTip("move the stage to the selected X, Y and Z_cal + ΔZ (the schedule's field size); "
+                             "the focus stays")
         self.b_go.clicked.connect(lambda: self._goto(True))
         self.b_go_xy = QtWidgets.QPushButton("Go to XY")
         self.b_go_xy.setToolTip("move the stage to the selected X, Y; Z and the focus stay")
@@ -170,13 +174,12 @@ class StagePositionsTab(QtWidgets.QWidget):
         finally:
             self.table.blockSignals(False)
         cal = self.settings.calibration
-        fs = self.settings.field_size
-        if cal.z_um is None or cal.wd_mm is None:
-            self.l_cal.setText(f"{cal.name}: no field size selected – Z_cal and WD1 come from it")
-            self.l_cal.setStyleSheet("color:#fb4")
+        zc = self.z_cal()
+        if zc is None:
+            self.l_cal.setText(f"{cal.name}: ΔZ against Z_cal of a field size – none here (Go to XY only)")
+            self.l_cal.setStyleSheet("color:#9aa")
         else:
-            how = "focused by hand" if self.settings.wd1_focused() else "nominal, until a beam calibration's focus"
-            self.l_cal.setText(f"{cal.name} ({fs}): Z_cal {cal.z_um:.1f} µm, WD1 {cal.wd_mm:.4f} mm ({how})")
+            self.l_cal.setText(f"{cal.name}: Z_cal {zc:.1f} µm (field size {self.field_size()})")
             self.l_cal.setStyleSheet("")
         self._sync_buttons()
 
@@ -185,7 +188,7 @@ class StagePositionsTab(QtWidgets.QWidget):
         for b in (self.b_replace, self.b_go_xy):
             b.setEnabled(p is not None)
         self.b_del.setEnabled(p is not None and not p.fixed)
-        self.b_go.setEnabled(p is not None and self.settings.z_of(p) is not None)
+        self.b_go.setEnabled(p is not None and self.settings.z_of(p, self.z_cal()) is not None)
 
     def _selected(self):
         r = _selected_row(self.table)
@@ -250,7 +253,7 @@ class StagePositionsTab(QtWidgets.QWidget):
             if not ok:
                 return
         x, y, z = here
-        self.add(name, x, y, self.settings.dz_here(z))
+        self.add(name, x, y, self.settings.dz_here(z, self.z_cal()))
 
     def replace_selected(self, confirm: bool = True) -> None:
         p = self._selected()
@@ -263,14 +266,14 @@ class StagePositionsTab(QtWidgets.QWidget):
         if p.role == "calibration":
             what = "its Z stays Z_cal (from the field size)"
         else:
-            dz = self.settings.dz_here(z)
-            what = "ΔZ not known (no field size selected)" if dz is None else f"ΔZ {dz:+.1f} µm"
+            dz = self.settings.dz_here(z, self.z_cal())
+            what = "ΔZ kept (no field size here)" if dz is None else f"ΔZ {dz:+.1f} µm"
         if confirm and QtWidgets.QMessageBox.question(
                 self, "Stage position", f"Replace {p.name!r} with the stage now: ({x:.2f}, {y:.2f}) µm, {what}?") \
                 != QtWidgets.QMessageBox.Yes:
             return
         r = _selected_row(self.table)
-        self.settings.replace_position(p.name, x, y, z)
+        self.settings.replace_position(p.name, x, y, z, self.z_cal())
         self._save(f"{p.name!r}: ({x:.2f}, {y:.2f}) µm, {what}")
         self.table.selectRow(r)
 
@@ -307,14 +310,13 @@ class StagePositionsTab(QtWidgets.QWidget):
         p = self._selected()
         if p is None:
             return
-        z = wd = None
+        z = None
         if xyz:
-            z = self.settings.z_of(p)
+            z = self.settings.z_of(p, self.z_cal())
             if z is None:
-                return self._error(f"{p.name!r}: Z not known (" + ("no field size selected"
-                                   if self.settings.calibration.z_um is None else "no ΔZ: Replace with current") + ")")
-            wd = self.settings.calibration.wd_mm
-        self.gotoRequested.emit(p.x, p.y, z, wd)
+                return self._error(f"{p.name!r}: Z not known (" + ("no field size here"
+                                   if self.z_cal() is None else "no ΔZ: Replace with current") + ")")
+        self.gotoRequested.emit(p.x, p.y, z, None)
 
 
 # ====================================================================== chips
@@ -409,9 +411,9 @@ class ChipsTab(QtWidgets.QWidget):
                     if k in (3, 4, 5) and g is not None:
                         it.setForeground(QtGui.QBrush(QtGui.QColor("#5d5")))
                         it.setToolTip("measured by Global Align – editing replaces the measured map")
-                    if k == 7 and (c.height.mode == "none" or c.height.problem(self.z_cal(), check_z=True)):
+                    if k == 7 and (c.height.mode == "none" or c.height.problem()):
                         it.setForeground(QtGui.QBrush(QtGui.QColor("#fb4")))
-                        it.setToolTip(c.height.problem(self.z_cal(), check_z=True) or "the focus is kept")
+                        it.setToolTip(c.height.problem() or "the focus is kept")
                     self.table.setItem(r, k, it)
         finally:
             self.table.blockSignals(False)
@@ -523,17 +525,17 @@ class ChipsTab(QtWidgets.QWidget):
 
 
 class HeightDialog(QtWidgets.QDialog):
-    """A chip's height as the WD in focus on it, with the stage at the calibration sample's Z
+    """A chip's height as the WD in focus on it, with the stage at the schedule's field size's Z
     (*z_cal*): the focus kept, one WD2, or a map of WD2x at ≥ 3 points (CCS) with a least-squares
     plane.  *Record here* takes the WD and the stage now – focus on the chip first, the stage Z at
-    Z_cal (refused at another Z) – and converts its X, Y to CCS through the chip's present map
+    Z_cal (at another Z: recorded, with a warning) – and converts its X, Y to CCS through the chip's present map
     (*to_ccs*); *Go to* moves to a point (*goto(x, y, z, wd)*, the point through *to_scs*, Z_cal,
     its WD).  :meth:`value` is the edited :class:`~easyebl.litho.height.ChipHeight`; *fields_ccs*:
     the chip's field centres (for the WD range); *nominal_wd*: the field size's (the value to start
-    with); *wd1*: the calibration sample's (a WD2 more than 1 mm from it is warned about)."""
+    with)."""
 
     def __init__(self, chip, stage_position, stage_z, wd, to_ccs, to_scs, goto=None, fields_ccs=(),
-                 z_cal=None, nominal_wd=None, wd1=None, parent=None):
+                 z_cal=None, nominal_wd=None, parent=None):
         super().__init__(parent)
         from ..height import ChipHeight
 
@@ -542,10 +544,10 @@ class HeightDialog(QtWidgets.QDialog):
         self.stage_position, self.stage_z, self.wd = stage_position, stage_z, wd
         self.to_ccs, self.to_scs, self.goto = to_ccs, to_scs, goto
         self.fields_ccs = list(fields_ccs)
-        self.z_cal, self.nominal_wd, self.wd1 = z_cal, nominal_wd, wd1
+        self.z_cal, self.nominal_wd = z_cal, nominal_wd
         intro = QtWidgets.QLabel(
-            "The WD in focus on the chip (WD2), with the stage Z left at the calibration sample's Z_cal"
-            + (f" ({z_cal:.1f} µm)" if z_cal is not None else " (no field size selected)")
+            "The WD in focus on the chip (WD2), with the stage Z at the schedule's field size's Z_cal"
+            + (f" ({z_cal:.1f} µm)" if z_cal is not None else " (the schedule has no field size)")
             + ".  During the run Z stays at Z_cal and the focus is set to the chip's WD at each field.")
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#9aa")
@@ -558,7 +560,7 @@ class HeightDialog(QtWidgets.QDialog):
         # constant
         self.g_const = QtWidgets.QGroupBox("Constant")
         fc = QtWidgets.QFormLayout(self.g_const)
-        self.wd_value = _spin(self.h.wd_mm or wd1 or nominal_wd or 15.0, 4, 60, 4, " mm", 0.01)
+        self.wd_value = _spin(self.h.wd_mm or nominal_wd or 15.0, 4, 60, 4, " mm", 0.01)
         self.wd_value.valueChanged.connect(self._typed)
         b_rec = QtWidgets.QPushButton("Record here")
         b_rec.setToolTip("The WD in focus now (focus on a feature of the chip first, the stage Z at Z_cal)")
@@ -633,8 +635,6 @@ class HeightDialog(QtWidgets.QDialog):
         self._info()
 
     def _info(self):
-        from ..schedule import wd_far_problem
-
         txt = self.h.describe()
         warn = []
         if self.h.mode != "none":
@@ -642,21 +642,19 @@ class HeightDialog(QtWidgets.QDialog):
                 wds = [w for w in (self.h.wd_at(c) for c in self.fields_ccs) if w is not None]
                 if wds:
                     txt += f" · WD over the {len(wds)} field(s): {min(wds):.4f} … {max(wds):.4f} mm"
-            p = self.h.problem(self.z_cal, check_z=True)
+            p = self.h.problem(self.z_cal, check_z=True)  # the one Z check: recorded at the field size's Z
             if p:
                 warn.append(p)
-            w = wd_far_problem(self.h, self.wd1)
-            if w:
-                warn.append(w)
         cap = lambda t: t[:1].upper() + t[1:]  # noqa: E731
         self.info.setText(cap(txt) + ("".join(f"\n⚠ {cap(w)}" for w in warn)))
         self.info.setStyleSheet("color:#fb4" if warn else "")
 
     def _here(self):
-        """(x, y, z, wd) now – the stage at Z_cal – or None (the reason in the message)."""
+        """(x, y, z, wd) now (a stage Z other than Z_cal: a warning) – or None (the reason in the message)."""
         from ..height import z_problem
 
         pos, z, wd = self.stage_position(), self.stage_z(), self.wd()
+        self.msg.setStyleSheet("color:#f66")
         if pos is None or z is None:
             self.msg.setText("The stage position is not known (microscope not connected?)")
             return None
@@ -664,11 +662,12 @@ class HeightDialog(QtWidgets.QDialog):
             self.msg.setText("The working distance is not known (microscope not connected?)")
             return None
         p = z_problem(z, self.z_cal, "the stage")
-        if p:
+        if p:  # recorded anyway, with a warning: the height is a WD at this Z
             p = p.replace("was recorded", "is") if self.z_cal is not None else p
-            self.msg.setText(p[:1].upper() + p[1:])
-            return None
-        self.msg.clear()
+            self.msg.setText("⚠ " + p[:1].upper() + p[1:])
+            self.msg.setStyleSheet("color:#fb4")
+        else:
+            self.msg.clear()
         return float(pos[0]), float(pos[1]), float(z), float(wd)
 
     def record_constant(self):
@@ -921,7 +920,7 @@ class OpEditor(QtWidgets.QWidget):
     def _beamcal(self, f) -> None:
         op = self.op
         info = QtWidgets.QLabel(
-            "On the calibration sample (Stage positions; the stage at Z_cal, the focus at WD1), focused by hand, "
+            "On the calibration sample (Stage positions; the stage at Z_cal), focused by hand, "
             "then – when the run's chips have heights – Z moved and focused by hand again until the beam is in focus "
             "at their WD (the mean of WD2 / WD2x); the stage goes back to Z_cal afterwards.  One image of its "
             "square grid over the whole field of view, at ≤ 0.1 µm pixels (5000 × 5000 for a 500 µm field).  The "
@@ -964,8 +963,8 @@ class OpEditor(QtWidgets.QWidget):
             w.valueChanged.connect(show_time)
         show_time()
         mm = mag_combo(op.config.focus_magnification, lambda m: self._cfg("focus_magnification", int(m)))
-        mm.setToolTip("each focus by hand: zoomed in on the grid at this magnification (the focus at WD1, or at the "
-                      "chips' WD – it should be close); the WD then is WD1 / the one the beam is calibrated at")
+        mm.setToolTip("each focus by hand: zoomed in on the grid at this magnification (then at the chips' WD – it "
+                      "should be close); the WD found is the one the beam is calibrated at")
         self.focus_mag = mm
         f.addRow("focus by hand at", mm)
         it = self._int_spin(f, "focus tries at the chips' WD", "focus_iterations", 1, 20)
@@ -1062,8 +1061,9 @@ class OpEditor(QtWidgets.QWidget):
             if not op.field_size:
                 fs.insertItem(0, "(choose a field size)", "")
             fs.setCurrentIndex(max(0, fs.findData(op.field_size)))
-            fs.setToolTip("the schedule's field size (Calibration → Field sizes…): sets the magnification; the focus "
-                          "goes to WD1.  The Microscope window must be at the same field size to run")
+            fs.setToolTip("the schedule's field size (Calibration → Field sizes…): the run sets its magnification "
+                          "and the stage Z (1000 × the nominal WD); the WD only when more than 2 mm from the "
+                          "nominal; then you focus by hand")
             fs.currentIndexChanged.connect(lambda _: self._set("field_size", fs.currentData() or ""))
             f.addRow("field size", fs)
             self.field_size_combo = fs

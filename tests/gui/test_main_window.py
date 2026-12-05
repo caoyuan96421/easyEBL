@@ -493,15 +493,15 @@ def test_a_running_schedule_locks_the_column(ui, qtbot):
 
 
 def test_corrected_view_follows_the_lithography(ui):
-    """The SEM tab's Corrected View: from the Lithography – greyed out without a field size, the stage
-    (STS) on by itself once one is selected, each chip of the schedule (CCS) to choose from."""
+    """The SEM tab's Corrected View: from the Lithography – greyed out when the schedule has no field size,
+    the stage (STS) on by itself once it has one, each chip of the schedule (CCS) to choose from."""
     mw = ui.main
     sem, lw = mw.sem, mw.litho
-    st = lw.settings
-    st.field_size = ""
+    fs = lw.schedule.field_size
+    lw.schedule.field_size = ""
     sem.sync_corrected_view()
     assert not sem.a_corr.isEnabled() and sem.corrected_view() is None
-    st.field_size = "250 µm"
+    lw.schedule.field_size = fs or "250 µm"
     sem.sync_corrected_view()
     assert sem.corrected_view() == "stage" and sem.a_corr.text() == "Corrected View (Stage)"
     keys = [k for k, _, _ in lw.corrected_views()["options"]]

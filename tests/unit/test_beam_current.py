@@ -173,8 +173,7 @@ def frac_gds(tmp_path):
 SIZES = [FieldSize("100 µm", 1000, 15.0)]
 ORIGIN = (5000.0, 5000.0)
 CUP = (2000.0, 1000.0)
-POS = {"Calibration sample": StagePosition("Calibration sample", 1000.0, 1000.0, role="calibration", z_um=15000.0,
-                                           wd_mm=15.0),
+POS = {"Calibration sample": StagePosition("Calibration sample", 1000.0, 1000.0, role="calibration"),
        "Faraday cup": StagePosition("Faraday cup", *CUP, role="faraday")}
 
 
@@ -258,6 +257,46 @@ def test_measure_beam_current_then_expose(frac_gds):
     assert any(k == "beam_current" and d["current_pa"] == pytest.approx(250.0) for k, d in events)
     # the dwell of the Exposure from the measured current
     assert hw.exposures and hw.exposures[0]["params"].area_dwell() == pytest.approx(300.0 * 1e-14 * 0.02 ** 2 / 250e-12)
+    # zoomed in while focusing by hand at step 1, the Beam calibration reused (no column change): the
+    # magnification set back to the field size's before the cup is imaged
+    hw = SimulatedHardware(start=ORIGIN, cup_at=((CUP[0] + 4.0, CUP[1] - 3.0), 6.0), beam_current_a=250e-12)
+
+    def zoom_in(text):
+        hw.calls.append(("focus", hw.mag))
+        hw.mag = 5000.0
+        return True
+
+    hw.ask_focus = zoom_in
+    r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
+                       field_sizes=SIZES, calibration=CAL)
+    assert r.run() == "done", r.states
+    k = hw.calls.index(("move", CUP[0], CUP[1]))
+    assert ("mag", 1000) in hw.calls[:k] and hw.captures[0][0] == pytest.approx(100.0)
+    # the cup not found automatically: its centre clicked (the SEM window's pick), then measured there
+    import easyebl.litho.faraday as faraday
+
+    def not_found(image, pix):
+        raise faraday.FaradayCupError("no hole found")
+
+    real = faraday.find_cup_centre
+    faraday.find_cup_centre = not_found
+    try:
+        hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 6.0), beam_current_a=250e-12)
+        log = []
+        r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
+                           field_sizes=SIZES, calibration=CAL, on_event=lambda k, d: log.append(str(d)))
+        assert r.run() == "done", r.states
+        (req, _), = hw.measurements
+        assert req.nominal_scs == CUP and "click the centre of its hole" in req.prompt
+        assert r.measured_pa == pytest.approx(250.0) and any("not found automatically" in t for t in log)
+        # the click cancelled: aborted, nothing written
+        hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 6.0), beam_current_a=250e-12)
+        hw.measure_marks = lambda reqs: None
+        r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
+                           field_sizes=SIZES, calibration=CAL)
+        assert r.run() == "aborted" and r.states[2] == "aborted" and not hw.exposures
+    finally:
+        faraday.find_cup_centre = real
     # no cup where the beam is parked: the step fails, nothing is written
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,

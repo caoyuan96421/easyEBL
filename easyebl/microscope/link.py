@@ -21,11 +21,17 @@ the stage client, which sends S0 even while the bus is busy).
 The link never retries on its own.  After a timeout the driver refuses further
 commands (``uncertain``) until :meth:`MicroscopeLink.resync` – call it after
 checking the instrument.
+
+When the link becomes uncertain or disconnected, the raw port log (every TX / RX line
+and note) and the last jobs the worker ran are written to a file in
+:func:`default_log_dir` (``%APPDATA%/easyEBL/linklogs``), a few seconds later so that
+late replies are in it too; an ``info`` event names the file.
 """
 from __future__ import annotations
 
 import concurrent.futures
 import itertools
+import os
 import queue
 import threading
 import time
@@ -34,10 +40,22 @@ from typing import Callable
 from ..imaging.engine.frames import EventBus
 from .s3000 import ConnectionUncertain, Session, TransportError
 
-__all__ = ["MicroscopeLink", "SEM_SET", "STAGE_CMD", "READ", "POLL"]
+__all__ = ["MicroscopeLink", "SEM_SET", "STAGE_CMD", "READ", "POLL", "default_log_dir"]
 
 SEM_SET, STAGE_CMD, READ, POLL = 0, 1, 2, 3
 _NAMES = {SEM_SET: "SEM", STAGE_CMD: "stage", READ: "read", POLL: "poll"}
+
+
+def default_log_dir() -> str:
+    """Where link-failure logs go: ``EASYEBL_LINK_LOG_DIR``, else ``%APPDATA%/easyEBL/linklogs``
+    (``~/.config/easyebl/linklogs`` elsewhere)."""
+    env = os.environ.get("EASYEBL_LINK_LOG_DIR")
+    if env:
+        return env
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "easyEBL", "linklogs")
+    return os.path.join(os.path.expanduser("~"), ".config", "easyebl", "linklogs")
 
 
 class _Request:
@@ -76,6 +94,13 @@ class MicroscopeLink:
         #: reads pause, other requests wait in the queue until it ends
         self.exclusive: str | None = None
         self.executed: list[tuple[int, str]] = []  # (priority, what) – last 200, for tests and the log
+        #: (time, priority, what, outcome) of the last 200 jobs – written with the raw log on a failure
+        self.history: list[tuple[float, int, str, str]] = []
+        #: link-failure logs: directory (None: :func:`default_log_dir`; "" : none written) and the
+        #: wait before writing, so that late replies are in the file
+        self.log_dir: str | None = "" if simulated else None
+        self.log_delay_s = 3.0
+        self.saved_logs: list[str] = []
         self._closed = threading.Event()
         self._worker = threading.Thread(target=self._run, name="easyebl-microscope", daemon=True)
         self._worker.start()
@@ -175,9 +200,11 @@ class MicroscopeLink:
             if not r.future.set_running_or_notify_cancel():
                 continue
             self._busy = r
+            t_start, outcome = time.time(), "ok"
             try:
                 res = r.fn(self.session)
             except BaseException as e:  # noqa: BLE001 - delivered to the caller
+                outcome = f"{type(e).__name__}: {e}"
                 r.future.set_exception(e)
                 self._failed(r, e)
             else:
@@ -189,6 +216,8 @@ class MicroscopeLink:
                 self.completed += 1
                 self.executed.append((r.priority, r.what))
                 del self.executed[:-200]
+                self.history.append((t_start, r.priority, r.what, outcome))
+                del self.history[:-200]
                 with self._klock:
                     if r.key is not None and self._keys.get(r.key) is r:
                         del self._keys[r.key]
@@ -202,11 +231,43 @@ class MicroscopeLink:
                 r.future.cancel()
 
     def _failed(self, r: _Request, e: BaseException) -> None:
+        before = self._state
         if isinstance(e, ConnectionUncertain):
             self._set_state("uncertain", str(e))
         elif isinstance(e, TransportError):
             self._set_state("disconnected", str(e))
         self.events.emit("error", f"{r.what}: {type(e).__name__}: {e}", what=r.what, priority=r.priority)
+        if self._state != before and self._state in ("uncertain", "disconnected"):
+            reason = f"{r.what}: {type(e).__name__}: {e}"
+            t = threading.Timer(max(0.0, self.log_delay_s), self._save_failure_log, (reason,))
+            t.daemon = True
+            t.start()
+
+    def _save_failure_log(self, reason: str) -> str | None:
+        """Write the raw port log and the job history to a file (link failures); returns its path."""
+        d = default_log_dir() if self.log_dir is None else self.log_dir
+        if not d:
+            return None
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(d, f"link_{stamp}.log")
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f"# microscope link {self._state} on {self.port or '?'} at "
+                         f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                fh.write(f"# {reason}\n\n# jobs (start, kind, what, outcome), oldest first\n")
+                for t, prio, what, outcome in list(self.history):
+                    ts = time.strftime("%H:%M:%S", time.localtime(t)) + f".{int(t % 1 * 1000):03d}"
+                    fh.write(f"{ts} {_NAMES.get(prio, prio)!s:<5} {what}  -> {outcome}\n")
+                fh.write("\n# raw port log (TX / RX / NOTE), oldest first\n")
+                for entry in self.log_entries():
+                    fh.write(entry.format() + "\n")
+        except Exception as e:  # noqa: BLE001 - a log must never break the link
+            self.events.emit("error", f"the link log could not be written to {path}: {e}")
+            return None
+        self.saved_logs.append(path)
+        self.events.emit("info", f"microscope link log saved: {path}", path=path)
+        return path
 
     def resync(self) -> list:
         """Clear the *uncertain* state after checking the instrument (nothing is resent).

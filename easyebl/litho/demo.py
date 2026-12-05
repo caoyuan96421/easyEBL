@@ -11,7 +11,7 @@ writes
   each field centre (meant to be on the sample already – not exposed);
 * ``multifield_demo.ebls.json`` – chip "Demo chip" (CCS origin at stage (5000, 5000) µm, no
   height: the focus kept), the fixed steps – Column setting (field size "250 µm": ×500, beam
-  kept as is), Beam calibration on the calibration sample (record it and its WD1 in the Stage
+  kept as is), Beam calibration on the calibration sample (record it in the Stage
   Positions) – and one Exposure of the whole GDS (layer 1): Global Align on two crosses of the
   first field, a Local marker (the upper-left cross) in every field;
 * ``dummy_demo.ebls.json`` – the same GDS written without alignment, then an alignment-only

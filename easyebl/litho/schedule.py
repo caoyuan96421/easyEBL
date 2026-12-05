@@ -1,18 +1,18 @@
 """The exposure schedule (no Qt): chips, and Column setting / Beam calibration / Exposure steps.
 
 * **Field size** – one per schedule (in its first Column setting): a magnification and a nominal
-  WD (:class:`~easyebl.litho.settings.FieldSize`).  A schedule runs only at the field size
-  selected in the Microscope window (a run switches to it, asked first).
-* **Focus** – the stage Z stays at the calibration sample's ``Z_cal``; the focus (WD) does the
-  rest: ``WD1`` on the calibration sample, ``WD2`` (or a plane through ``WD2x``) on a chip
-  (:mod:`easyebl.litho.height`), all recorded with the stage at ``Z_cal``.
+  WD (:class:`~easyebl.litho.settings.FieldSize`); the run sets it (the magnification, the stage Z
+  ``Z_cal`` = 1000 × the nominal WD).
+* **Focus** – the stage Z stays at ``Z_cal``; the focus (WD) does the rest: the user focuses at
+  the start, ``WD2`` (or a plane through ``WD2x``) on a chip (:mod:`easyebl.litho.height`),
+  recorded with the stage at ``Z_cal``.
 * **Chip** – a sample with its own chip coordinates (CCS, :mod:`easyebl.litho.coords`): a name,
   the stage position of the CCS origin (nominal, through the stage axes) and its height.  A Global
   Align measures where the chip really is (CCS → SCS, affine); that holds for every later
   Exposure on the chip.
 * Every schedule starts with two fixed steps (not deleted, moved or disabled):
-  **Column setting** (``column``) – the field size (sets the magnification; the focus goes to
-  WD1), the beam preset of the microscope module (or keep as is), an optional nominal beam
+  **Column setting** (``column``) – the field size (sets the magnification and the stage Z; the
+  WD only when more than 2 mm from the nominal; then a focus by hand), the beam preset of the microscope module (or keep as is), an optional nominal beam
   current (for the dose readout); **Beam calibration** (``beam_calibration``) – the grid image on
   the calibration sample (:mod:`easyebl.litho.beamcal`).  Later Column settings change the beam
   preset / current only.  The field calibration (stage ↔ beam rotation) is not a step: one is
@@ -52,14 +52,14 @@ from .beamcal import BeamCalConfig
 from .coords import S3000_AXES, ChipTransform, FieldMap, StageAxes, check_field, stage_rotation
 from .gds import dose_summary, dose_warnings, encoded_layers, load_library, pattern_from_cell
 from .geometry import Dot, Pattern, Polyline, clip_pattern, rectangle, with_dose_factor
-from .height import WD_WARN_MM, ChipHeight
+from .height import ChipHeight
 
 __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
            "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
            "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration", "field_pattern",
            "clip_to_field", "MAGNIFICATIONS", "nearest_magnification", "op_from_dict", "find_beamcal",
-           "FIXED_STEPS", "field_size_of", "calibration_problem", "wd_far_problem", "beam_current_for",
+           "FIXED_STEPS", "field_size_of", "calibration_problem", "beam_current_for",
            "faraday_problem"]
 
 SCHEDULE_FORMAT = "easyebl-schedule"
@@ -343,8 +343,8 @@ class _CalibrationStep(Operation):
 
 @dataclass
 class BeamCalibrationStep(_CalibrationStep):
-    """Beam calibration: one image of the calibration grid on the calibration sample (at Z_cal, the
-    focus at WD1 – confirmed by hand), fitted (:mod:`easyebl.litho.beamcal`); valid for the field
+    """Beam calibration: one image of the calibration grid on the calibration sample (at Z_cal,
+    focused by hand), fitted (:mod:`easyebl.litho.beamcal`); valid for the field
     size (at any WD)."""
 
     TYPE: ClassVar[str] = "beam_calibration"
@@ -1045,31 +1045,14 @@ def position_problem(name: str, positions: dict, what: str) -> str | None:
         return calibration_problem(p)
     if getattr(p, "dz", None) is None:
         return f"the stage position {name!r} has no ΔZ (Replace it with the current stage)"
-    cal = _calibration_of(positions)
-    if cal is None or cal.z_um is None:
-        return "no field size selected (the Microscope window): Z_cal is 1000 × its nominal WD"
     return None
 
 
 def calibration_problem(p) -> str | None:
-    """Why the calibration sample *p* cannot be used (None: its Z_cal and WD1 are known – from the
-    selected field size)."""
+    """Why the calibration sample *p* cannot be used (None: it can – at Z_cal of the field size)."""
     if p is None:
         return "no calibration sample"
-    if p.z_um is None or p.wd_mm is None:
-        return "no field size selected (the Microscope window): Z_cal is 1000 × its nominal WD"
     return None
-
-
-def wd_far_problem(height, wd1) -> str | None:
-    """A chip's WD2 / WD2x more than :data:`~easyebl.litho.height.WD_WARN_MM` from WD1 (None: not, or
-    either not known)."""
-    if wd1 is None:
-        return None
-    far = [w for w in height.wds() if abs(w - wd1) > WD_WARN_MM]
-    if not far:
-        return None
-    return f"WD2 {', '.join(f'{w:.3f}' for w in far)} mm more than {WD_WARN_MM:g} mm from WD1 {wd1:g} mm"
 
 
 def _calibration_of(positions: dict):
@@ -1079,15 +1062,14 @@ def _calibration_of(positions: dict):
 def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = None, presets=None,
          library: PatternLibrary | None = None, chips: dict | None = None, calibration=None,
          preset: str | None = None, positions: dict | None = None, beamcals=None, start: int = 0,
-         field_sizes=None, selected: str | None = None, measured_pa: float | None = None) -> list:
+         field_sizes=None, measured_pa: float | None = None) -> list:
     """Walk *schedule* without hardware.  *chips*: {chip name: measured ChipTransform} (else the
     nominal map from the chip origin; a Global Align is assumed to measure what is known);
     *calibration*: the field calibration of the schedule's field size (None: none),
     *beamcals*: the stored beam calibrations; *field_at_1x_um*: the global field calibration
     (field = K / mag); *preset*: the beam preset in force before the schedule (None: not known);
     *positions*: {name: StagePosition} (with the calibration sample); *field_sizes*: [FieldSize]
-    (None: the defaults); *selected*: the field size selected in the Microscope window (None: not
-    known); *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
+    (None: the defaults); *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
     force must apply); *measured_pa*: the beam current a Measure beam current step measured (its
     Exposures' dwell and beam time; None: not measured yet).  One :class:`StepPlan` per operation."""
     from .fieldcal import Condition
@@ -1100,12 +1082,6 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
     mag = fs.magnification if fs is not None else None
     field_um = float(field_at_1x_um) / (mag or 1000)
     cal_pos = _calibration_of(positions)
-    if cal_pos is not None and fs is not None and selected is not None and selected != fs.name:
-        # another field size selected now: the run switches to the schedule's (its Z, its nominal WD)
-        from dataclasses import replace as _replace
-
-        cal_pos = _replace(cal_pos, z_um=1000.0 * fs.wd_mm, wd_mm=fs.wd_mm)
-    z_cal = cal_pos.z_um if cal_pos is not None else None
     cur, measured = 0.0, False
     beams = list(beamcals or [])
     beam_measured: list = []  # conditions a Beam calibration step of the schedule measures
@@ -1182,8 +1158,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                          "beam current step")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
-                _plan_exposure(sp, op, schedule, chips, axes, bmat, bc, field_um, library, i, z_cal,
-                               cal_pos.wd_mm if cal_pos is not None else None)
+                _plan_exposure(sp, op, schedule, chips, axes, bmat, bc, field_um, library, i)
                 i_pa = ((measured_pa if measured else None) or cur) or 0.0
                 if not op.alignment_only and i_pa > 0:
                     sp.dwell_s = dosemod.area_dwell_s(op.dose_uC_cm2, op.step_nm * 1e-3, i_pa * 1e-12)
@@ -1197,7 +1172,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
 
 
 def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, axes, bmat, bc, field_um,
-                   library, i, z_cal=None, wd1=None) -> None:
+                   library, i) -> None:
     chip = schedule.chip(op.chip)
     if chip is None:
         sp.warnings.append(f"no chip named {op.chip!r} (Chips tab)" if op.chip else "no chip chosen")
@@ -1206,12 +1181,8 @@ def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, 
     sp.chip = g
     if chip.height.mode == "none":
         sp.warnings.append(f"chip {chip.name} has no height: the focus is kept (Chips → Height…)")
-    elif chip.height.problem(z_cal, check_z=True):
-        sp.warnings.append(f"chip {chip.name}: {chip.height.problem(z_cal, check_z=True)}")
-    else:
-        w = wd_far_problem(chip.height, wd1)
-        if w:
-            sp.warnings.append(f"chip {chip.name}: {w}")
+    elif chip.height.problem():
+        sp.warnings.append(f"chip {chip.name}: {chip.height.problem()}")
     flds = exposure_fields(op, library)
     if not flds:
         sp.warnings.append("no fields: the GDS has no non-empty top-level cells" if op.path

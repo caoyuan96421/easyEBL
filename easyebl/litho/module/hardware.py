@@ -383,8 +383,8 @@ class BackendHardware(LithoHardware):
                     # centred on the prediction (not started: the user scans); near the field edge the scan
                     # narrows to fit instead of moving away from it
                     self.engine.center_and_fit(r.predicted_xcs, r.view_um)
-                    sem.request_pick(f"{r.label} (CCS {r.ccs[0]:.2f}, {r.ccs[1]:.2f} µm) – "
-                                     "predicted at the magenta cross, centre it on the green one",
+                    sem.request_pick(r.prompt or f"{r.label} (CCS {r.ccs[0]:.2f}, {r.ccs[1]:.2f} µm) – "
+                                                 "predicted at the magenta cross, centre it on the green one",
                                      lambda xy: fut.done() or fut.set_result(xy), targets=[r.predicted_xcs],
                                      width_um=r.view_um)
 

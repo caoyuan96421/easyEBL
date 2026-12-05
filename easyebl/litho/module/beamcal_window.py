@@ -218,6 +218,7 @@ class BeamCalWindow(QtWidgets.QDialog):
         self.step.setStyleSheet("color:#5d5" if ok else "color:#fb4")
         self._buttons("done")
         self.decided.emit(bool(ok))
+        self.close()  # decided (the run goes on, or the step stops): the window has done its job
 
     def cancel(self) -> None:
         if self.awaiting:

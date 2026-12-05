@@ -16,6 +16,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..coords import stage_rotation
+from ..height import Z_MATCH_UM
 from ..fieldcal import Condition
 from ..runner import LithoHardware, ScheduleRunner
 from ..schedule import (FIXED_STEPS, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary, Schedule,
@@ -89,12 +90,14 @@ class LithoWindow(QtWidgets.QMainWindow):
 
         # --- side tabs
         self.tab_positions = StagePositionsTab(self.settings, self.hw.stage_position, self.hw.stage_z, self._wd)
+        self.tab_positions.z_cal = self.z_cal  # the schedule's field size
+        self.tab_positions.field_size = lambda: self.schedule.field_size
         self.tab_positions.changed.connect(self._positions_changed)
         self.tab_positions.gotoRequested.connect(self.goto_stage)
         self.tab_chips = ChipsTab()
         self.tab_chips.stage_position = self.hw.stage_position
         self.tab_chips.alignment = self._chip_status
-        self.tab_chips.z_cal = lambda: self.settings.calibration.z_um
+        self.tab_chips.z_cal = self.z_cal
         self.tab_chips.measured = lambda name: self.chips.get(name)
         self.tab_chips.forget = lambda name: self.chips.pop(name, None)
         self.tab_chips.axes = lambda: self.axes
@@ -362,16 +365,18 @@ class LithoWindow(QtWidgets.QMainWindow):
         else:
             self.l_global.setText(f"Chip {name}: {g.describe(self.axes)}")
             self.l_global.setStyleSheet("color:#5d5")
-        sel, sch = self.settings.field_size, self.schedule.field_size
-        self.l_fs.setText(f"Field size {sel or 'none'} (Microscope)" + ("" if sel == sch else f", schedule {sch or '?'}"))
-        self.l_fs.setStyleSheet("color:#5d5" if sel and sel == sch else "color:#fb4")
+        fs = field_size_of(self.schedule.field_size, self.settings.field_sizes)
+        sch = self.schedule.field_size
+        self.l_fs.setText(f"Field size {sch or 'none'} (schedule)" + (f": ×{fs.magnification:g}, Z {self.z_cal():g} µm"
+                                                                       if fs is not None else ""))
+        self.l_fs.setStyleSheet("" if fs is not None else "color:#fb4")
         wd = self._wd()
-        cal_p = self.settings.calibration
-        wd1 = f"WD1 {cal_p.wd_mm:g}" if cal_p.wd_mm is not None else "WD1 not recorded"
-        self.l_wd.setText(("WD ?" if wd is None else f"WD {wd:.3f} mm") + f" ({wd1})")
-        self.l_wd.setStyleSheet("color:#9aa" if cal_p.wd_mm is None else "")
-        cond = self.condition()
-        bc = self.beamcal()
+        self.l_wd.setText("WD ?" if wd is None else f"WD {wd:.3f} mm")
+        self.l_wd.setStyleSheet("")
+        # the calibrations of the schedule's field size (at its magnification, whatever the column's now)
+        cond = (Condition(float(fs.magnification), getattr(self.hw, "last_preset", None), wd, fs.name)
+                if fs is not None else self.condition())
+        bc = self.beamcal(cond)
         if bc is None:
             self.l_beam.setText(f"Beam calibration: none for {cond.describe()}")
             self.l_beam.setStyleSheet("color:#fb4" if self.settings.beamcals else "color:#9aa")
@@ -380,7 +385,7 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.l_beam.setStyleSheet("color:#5d5")
         cal = self.calibration
         if cal is None:
-            self.l_cal.setText(f"Field calibration: none for {sel or 'no field size'}")
+            self.l_cal.setText(f"Field calibration: none for {sch or 'no field size'}")
             self.l_cal.setStyleSheet("color:#9aa")
         elif cal.valid_for(cond):
             self.l_cal.setText(f"Field calibration: {cal.describe(self.axes)}")
@@ -411,12 +416,16 @@ class LithoWindow(QtWidgets.QMainWindow):
 
     def condition(self) -> Condition:
         """The column condition now (magnification, the beam preset this program recalled last, WD,
-        the field size selected in the Microscope window)."""
+        the schedule's field size)."""
         try:
             mag = self.hw.magnification()
         except Exception:  # noqa: BLE001
             mag = None
-        return Condition(mag, getattr(self.hw, "last_preset", None), self._wd(), self.settings.field_size or None)
+        return Condition(mag, getattr(self.hw, "last_preset", None), self._wd(), self.schedule.field_size or None)
+
+    def z_cal(self) -> float | None:
+        """Z_cal: the stage Z of the schedule's field size (1000 × its nominal WD, µm; None: none)."""
+        return self.settings.z_cal(self.schedule.field_size)
 
     def _stored_beamcal(self):
         """The beam calibration stored for the schedule's field size (None: none, or no field size)."""
@@ -430,8 +439,8 @@ class LithoWindow(QtWidgets.QMainWindow):
 
     @property
     def calibration(self):
-        """The field calibration of the field size selected in the Microscope window (None: none)."""
-        return self.settings.fieldcal()
+        """The field calibration of the schedule's field size (None: none)."""
+        return self.settings.fieldcal(self.schedule.field_size)
 
     def stage_to_beam(self) -> np.ndarray:
         cond = self.condition()
@@ -557,7 +566,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                     calibration=self.settings.fieldcal(self.schedule.field_size),
                     preset=getattr(self.hw, "last_preset", None), positions=self.settings.positions(),
                     beamcals=self.settings.beamcals, start=start, field_sizes=self.settings.field_sizes,
-                    selected=self.settings.field_size, measured_pa=self.measured_pa)
+                    measured_pa=self.measured_pa)
 
     def warnings(self) -> list:
         return [(p.index, w) for p in (self.plans or self.replan()) for w in p.warnings]
@@ -906,9 +915,9 @@ class LithoWindow(QtWidgets.QMainWindow):
         d = HeightDialog(chip, self.hw.stage_position, self.hw.stage_z, self._wd,
                          to_ccs=lambda scs: g.to_ccs(np.asarray(scs, float)),
                          to_scs=lambda ccs: g.to_scs(np.asarray(ccs, float)),
-                         goto=self.goto_stage, fields_ccs=centres, z_cal=self.settings.calibration.z_um,
+                         goto=self.goto_stage, fields_ccs=centres, z_cal=self.z_cal(),
                          nominal_wd=getattr(field_size_of(self.schedule.field_size, self.settings.field_sizes),
-                                            "wd_mm", None), wd1=self.settings.calibration.wd_mm, parent=self)
+                                            "wd_mm", None), parent=self)
         self._height_dialog = d
         if not exec_:
             return d
@@ -1097,7 +1106,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         plans = self.plans or self.replan()
         if 0 <= i < len(plans) and plans[i].target is not None:
             wd = plans[i].fields[0].wd
-            self.goto_stage(*plans[i].target, self.settings.calibration.z_um if wd is not None else None, wd)
+            self.goto_stage(*plans[i].target, self.z_cal() if wd is not None else None, wd)
 
     def _write_progress(self, f: float) -> None:
         """The write progress of the field being written: its polygons filled in the writing order."""
@@ -1156,8 +1165,8 @@ class LithoWindow(QtWidgets.QMainWindow):
     def forget_calibration(self):
         if self._running():
             return
-        name = self.settings.field_size
-        if self.settings.fieldcals.pop(name, None) is not None:
+        name = self.schedule.field_size
+        if name and self.settings.fieldcals.pop(name, None) is not None:
             self._save_settings()
             self.log(f"field calibration of field size {name} forgotten (nominal stage ↔ beam rotation)")
         self._update_status()
@@ -1193,16 +1202,16 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._save_settings()
         self.log("field sizes: " + "; ".join(s.describe() for s in sizes))
         self._update_status()
-        PositionsHub.instance().changed.emit(self.settings)  # the Microscope window's selector follows
+        PositionsHub.instance().changed.emit(self.settings)
         self.tab_schedule.refresh(select=self.tab_schedule.selected())
         self._replan_soon()
 
     def field_calibration_dialog(self, exec_: bool = True):
-        """Calibration → Field calibration…: set it up, then measure (the field size selected now)."""
+        """Calibration → Field calibration…: set it up, then measure (the schedule's field size)."""
         if self._running():
             return None
         cur = self.calibration
-        d = FieldCalSetupDialog(self.settings.fieldcal_config, self.settings.positions(), self.settings.field_size,
+        d = FieldCalSetupDialog(self.settings.fieldcal_config, self.settings.positions(), self.schedule.field_size,
                                 cur.describe(self.axes) if cur is not None else None, self)
         self._fieldcal_dialog = d
         if not exec_:
@@ -1214,12 +1223,13 @@ class LithoWindow(QtWidgets.QMainWindow):
         return d
 
     def run_field_calibration(self) -> bool:
-        """Measure the field calibration of the field size selected now (on the runner thread)."""
+        """Measure the field calibration of the schedule's field size (on the runner thread): the run
+        sets its magnification and stage Z first."""
         if self._running():
             return False
-        name = self.settings.field_size
+        name = self.schedule.field_size
         if not name:
-            self.log("field calibration: no field size selected (Microscope window)")
+            self.log("field calibration: the schedule has no field size (its first Column setting)")
             return False
         s = Schedule([ColumnSetting(field_size=name)])
         self.bridge.cancelled.clear()
@@ -1260,7 +1270,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                               stage_tolerance_um=self.settings.stage_tolerance_um,
                               review=self._review_calibration, beamcals=self.settings.beamcals,
                               review_beam=self._review_beamcal, field_sizes=self.settings.field_sizes,
-                              selected=self.settings.field_size, measured_pa=self.measured_pa)
+                              measured_pa=self.measured_pa)
 
     # ---------------------------------------------------------------- calibration windows
     def _calwin(self) -> FieldCalWindow:
@@ -1345,19 +1355,19 @@ class LithoWindow(QtWidgets.QMainWindow):
 
     # ================================================================ Corrected View (the SEM window)
     def stage_to_beam_now(self) -> np.ndarray:
-        """Stage → beam rotation of the selected field size: its field calibration's (with the stage
+        """Stage → beam rotation of the schedule's field size: its field calibration's (with the stage
         mirror), else the stage axes."""
-        fc = self.settings.fieldcal()
+        fc = self.settings.fieldcal(self.schedule.field_size)
         return stage_rotation(fc.stage_to_beam, self.axes) if fc is not None else self.axes.matrix
 
     def corrected_views(self) -> dict:
         """What the SEM window's Corrected View can show: ``{"options": [(key, label, 2×2)], "forced":
         key | None}`` – each a map of the beam field to the shown coordinates: ``"stage"`` (STS, the
         field rotation turned back; the stage mirror as on the stage plot) and ``"chip:<name>"`` per
-        chip (CCS: the chip's map in force and the field rotation – markers look as in the GDS).  No
-        field size selected: none.  While a schedule runs the chip of the step running (or the next
+        chip (CCS: the chip's map in force and the field rotation – markers look as in the GDS).  The
+        schedule has no field size: none.  While a schedule runs the chip of the step running (or the next
         Exposure's) is forced."""
-        if self.settings.selected_field_size is None:
+        if field_size_of(self.schedule.field_size, self.settings.field_sizes) is None:
             return {"options": [], "forced": None}
         b = self.stage_to_beam_now()
         # the image is in XCS (the scan): its beam calibration L (bcs = L·xcs) first – the deflection's
@@ -1379,29 +1389,21 @@ class LithoWindow(QtWidgets.QMainWindow):
         return {"options": opts, "forced": forced, "stage_move": np.linalg.inv(b) @ lin}
 
     def run_problems(self, start: int = 0, stop: int | None = None) -> list:
-        """Why the schedule cannot run (from step *start*): the field size, the calibration sample
-        (Z_cal, WD1), the chip heights (recorded at the field size's Z); after the fixed steps also a
-        beam calibration.  Another field size selected in the Microscope window is no problem: the
-        run switches to the schedule's (:meth:`run` asks first).  Empty: it can."""
+        """Why the schedule cannot run (from step *start*): the field size, the calibration sample,
+        the plan's errors; after the fixed steps also a beam calibration.  Empty: it can."""
         out = []
         fs = field_size_of(self.schedule.field_size, self.settings.field_sizes)
-        sel = self.settings.field_size
         if fs is None:
             out.append(f"no field size named {self.schedule.field_size!r}" if self.schedule.field_size
                        else "the schedule has no field size (its first Column setting)")
-        cal = self.settings.calibration
-        if fs is not None and sel != fs.name:  # the run switches to the schedule's field size (its Z and WD1)
-            w = None if cal is not None else "no calibration sample"
-        else:
-            w = calibration_problem(cal)
-        z_fs = self.settings.z_cal(fs.name) if fs is not None else getattr(cal, "z_um", None)
+        w = calibration_problem(self.settings.calibration)
         if w:
             out.append(w)
         used = {op.chip for i, op in enumerate(self.schedule.operations)
                 if isinstance(op, Exposure) and op.enabled and i >= start}
         for chip in self.schedule.chips:
             if chip.name in used:
-                w = chip.height.problem(z_fs, check_z=True)
+                w = chip.height.problem()
                 if w:
                     out.append(f"chip {chip.name}: {w}")
         try:
@@ -1418,16 +1420,13 @@ class LithoWindow(QtWidgets.QMainWindow):
                 out.append(f"no beam calibration for {cond.describe()}: run the schedule (or its fixed steps) first")
         return out
 
-    def _switch_field_size(self, ask: bool) -> bool:
-        """Before a run: the schedule's field size selected (the Microscope window follows) when
-        another is – asked first (*ask*); the run then sets the magnification, the stage Z (the field
-        size's) and the focus (WD1).  Also asked: a Z move larger than the schedule's largest Z move.
-        False: declined (nothing changed)."""
+    def _confirm_column(self, ask: bool) -> bool:
+        """Before a run: the run sets the column to the schedule's field size – the magnification and
+        the stage Z (the WD only when more than 2 mm from the nominal), then asks for a focus by hand.
+        Asked first (*ask*) when the magnification or the stage Z changes.  False: declined."""
         fs = field_size_of(self.schedule.field_size, self.settings.field_sizes)
         if fs is None:
             return True  # run_problems says why
-        st = self.settings
-        switch = st.field_size != fs.name
         try:
             z = self.hw.stage_z()
         except Exception:  # noqa: BLE001
@@ -1436,30 +1435,18 @@ class LithoWindow(QtWidgets.QMainWindow):
             mag = self.hw.magnification()
         except Exception:  # noqa: BLE001
             mag = None
-        z_fs, wd1 = st.z_cal(fs.name), st.wd1(fs.name)
-        far = z is not None and abs(z - z_fs) > float(self.schedule.settings.max_z_change_um)
-        if not (switch or far):
+        zc = self.z_cal()
+        mag_off = mag is None or int(round(mag)) != fs.magnification
+        z_off = z is None or abs(z - zc) > Z_MATCH_UM
+        if not (mag_off or z_off) or not ask:
             return True
-        changes = [f"magnification ×{mag:g} → ×{fs.magnification:g}" if mag and int(round(mag)) != fs.magnification
-                   else f"magnification ×{fs.magnification:g}",
-                   f"stage Z {'?' if z is None else f'{z:.0f}'} → {z_fs:.0f} µm (the field size's Z)",
-                   f"focus → WD1 {wd1:g} mm"]
-        nl = "\n\n"
-        head = (f"The Microscope window is at field size {st.field_size or 'none'}; the schedule is at {fs.name}.{nl}"
-                f"Switch to {fs.name}?" if switch else
-                f"The stage Z is {abs(z - z_fs):.0f} µm from field size {fs.name}'s Z.{nl}Move it?")
-        if ask and QtWidgets.QMessageBox.question(self, "Run schedule", head + nl + "\n".join(changes)) \
+        changes = [f"magnification ×{mag:g} → ×{fs.magnification:g}" if mag else f"magnification ×{fs.magnification:g}",
+                   f"stage Z {'?' if z is None else f'{z:.0f}'} → {zc:.0f} µm"]
+        if QtWidgets.QMessageBox.question(self, "Run schedule", f"The run sets field size {fs.describe()}:\n\n"
+                                          + "\n".join(changes) + "\n\nthen asks you to focus by hand.  Run?") \
                 != QtWidgets.QMessageBox.Yes:
-            self.log(f"run cancelled: field size {fs.name} not " + ("selected" if switch else "set"))
+            self.log(f"run cancelled: field size {fs.name} not set")
             return False
-        if switch:
-            st.field_size = fs.name
-            self._save_settings()
-            PositionsHub.instance().changed.emit(st)  # the Microscope window's selector follows
-            self.log(f"field size {fs.name} selected for the run (it sets ×{fs.magnification:g}, Z {z_fs:g} µm, "
-                     f"WD1 {wd1:g} mm)")
-            self._update_status()
-            self.plans = None
         return True
 
     def run_from_problem(self, start: int) -> str | None:
@@ -1468,7 +1455,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         return ps[0] if ps else None
 
     def run_calibration_steps(self) -> bool:
-        """Only the fixed steps: the column (field size, WD1) and the beam calibration."""
+        """Only the fixed steps: the column (field size, focus by hand), the beam calibration and current."""
         return self.run(0, stop=len(FIXED_STEPS))
 
     def run(self, start: int = 0, confirm: bool | None = None, stop: int | None = None) -> bool:
@@ -1476,7 +1463,7 @@ class LithoWindow(QtWidgets.QMainWindow):
             return False
         if start < len(FIXED_STEPS):
             start = 0
-        if not self._switch_field_size(self.ask_on_close if confirm is None else confirm):
+        if not self._confirm_column(self.ask_on_close if confirm is None else confirm):
             return False
         why = self.run_problems(start, stop)
         if why:
@@ -1567,7 +1554,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                 self.fieldcal_window.add_image(data["k"], data["n"], data["shift"], data["image"], data["reference"])
         elif kind == "calibration":
             res = data["result"]
-            name = res.condition.field_size or self.settings.field_size
+            name = res.condition.field_size or self.schedule.field_size
             if name:
                 self.settings.fieldcals[name] = res
                 self._save_settings()
@@ -1594,11 +1581,6 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.replan()  # the Exposures' dwell and beam time in the list
         elif kind == "focus_request":
             self.l_run.setText(f"focus and stigmate by hand at ×{data['magnification']:,}")
-        elif kind == "wd1":
-            # focused by hand on the calibration sample: WD1 from now on (this session; Z_cal from the field size)
-            self.settings.record_wd(float(data["wd_mm"]))
-            PositionsHub.instance().changed.emit(self.settings)  # every Stage Positions tab
-            self._update_status()
         elif kind == "exposed":
             self.progress.setValue(1000)
         elif kind == "finished":

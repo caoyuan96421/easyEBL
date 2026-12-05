@@ -1,5 +1,5 @@
 """Lithography window (offscreen Qt): tabs, chips, step editor, schedule file, simulated runs, beam and field
-calibration windows, field sizes, the calibration sample (Z_cal, WD1), chip heights (WD2), SEM mark picking, the
+calibration windows, field sizes, the calibration sample (Z_cal, WD0), chip heights (WD2), SEM mark picking, the
 program's backend."""
 import math
 import os
@@ -24,8 +24,8 @@ from easyebl.litho.schedule import Chip, ColumnSetting, Exposure, Schedule  # no
 from easyebl.litho.settings import FieldSize, LithoSettings, StagePosition  # noqa: E402
 
 ORIGIN = (5000.0, 5000.0)
-ZC = 11000.0  # the fixture's calibration sample: Z_cal …
-WD1 = 11.0  # … and WD1 (the simulator's Z and WD); the demo's field size "250 µm" is ×500
+ZC = 11000.0  # Z_cal of the demo's field size "250 µm" (×500, nominal WD 11 mm) …
+WD0 = 11.0  # … and its nominal WD (the simulator's Z and WD)
 CAL_NAME = "Calibration sample"
 
 
@@ -47,13 +47,15 @@ def win(qtbot, tmp_path):
 
     hw = SimulatedHardware(_rot(0.3, 1.001), stage_noise_um=0.3, pivot=ORIGIN, start=ORIGIN,
                            beam_linear=[[1.002, 0.0], [0.0, 0.999]], beam_k=1e-7, grid_at=((2000.0, 2000.0), 60.0),
-                           start_z=ZC, magnification=500, wd_mm=WD1)
+                           start_z=ZC, magnification=500, wd_mm=WD0)
     settings = LithoSettings.load(str(tmp_path / "litho.json"))
-    settings.field_size = "250 µm"  # as selected in the Microscope window
-    settings.replace_position(CAL_NAME, 2000.0, 2000.0, ZC)  # the grid (Z_cal: 1000 × the nominal 11 mm)
-    settings.replace_position("Faraday cup", 4700.0, 5000.0, ZC + 20.0)  # a texture there
+    settings.replace_position(CAL_NAME, 2000.0, 2000.0, ZC, ZC)  # the grid (Z_cal: 1000 × the nominal 11 mm)
+    settings.replace_position("Faraday cup", 4700.0, 5000.0, ZC + 20.0, ZC)  # a texture there
     w = LithoWindow(hw, settings)
     w.ask_on_close = False
+    w.schedule.field_size = "250 µm"  # the schedule's field size (Z_cal 11000 µm)
+    w.tab_positions.refresh()
+    w._update_status()
     qtbot.addWidget(w)
     w.show()
     return w
@@ -69,7 +71,7 @@ def _calibration_waits(win, qtbot, timeout=30000):
 
 
 def _stored_beamcal(win, mag=500.0, fs="250 µm"):
-    win.settings.set_beamcal(BeamCalibration(condition=Condition(mag, None, WD1, fs)))
+    win.settings.set_beamcal(BeamCalibration(condition=Condition(mag, None, WD0, fs)))
 
 
 def _typed_fieldcal(st, axes, mag=500.0, fs="250 µm", rotation_mrad=0.0):
@@ -131,7 +133,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     before = win.schedule.to_dict(str(tmp_path))
     assert win.open_schedule(p) and win.schedule.to_dict(str(tmp_path)) == before
 
-    # run the demo (a stored beam calibration): the field size, WD1; the Exposure with Global Align (confirmed) +
+    # run the demo (a stored beam calibration): the field size, WD0; the Exposure with Global Align (confirmed) +
     # Local markers; the stage moves in X, Y only, the focus to the chip's WD2; parked at the calibration sample
     assert win.open_schedule(demo["schedule"])
     win.schedule[1].reuse = True
@@ -175,9 +177,10 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     del win.hw.output_rate
     win.replan()
     calls = win.hw.calls
-    assert calls[:3] == [("prepare",), ("mag", 500), ("wd", WD1)] and ("wd", 11.3) in calls
-    assert all(len(c) == 3 for c in calls[:-2] if c[0] == "move") and win.hw.z == ZC  # Z stays
-    assert calls[-2:] == [("move", 2000.0, 2000.0, ZC), ("wd", WD1)]  # parked: the calibration sample
+    assert calls[:2] == [("prepare",), ("move", 2000.0, 2000.0, ZC)] and ("wd", 11.3) in calls  # ×500, Z_cal, WD
+    assert ("focus", 10000.0) in calls  # kept; then on the calibration sample focused by hand (a stored beam cal.)
+    assert all(len(c) == 3 or c[3] == ZC for c in calls if c[0] == "move") and win.hw.z == ZC  # Z stays at Z_cal
+    assert calls[-1] == ("move", 2000.0, 2000.0, ZC)  # parked: the calibration sample (the focus stays)
     assert len(win.hw.measurements) == 4 + 8  # the Global Align markers twice, 8 Local markers
     assert win.chips["Demo chip"].measured and win.l_global.text().startswith("Chip Demo chip: rot")
     win.replan()
@@ -193,17 +196,18 @@ def test_stage_positions_dz_and_replace(win, qtbot):
     pt = win.tab_positions
     assert [pt.table.item(r, 0).text() for r in range(pt.table.rowCount())] == [CAL_NAME, "Faraday cup"]
     assert pt.table.item(0, 3).text() == "0 (reference)" and pt.table.item(1, 3).text() == "+20.0"
-    assert "Calibration sample (250 µm): Z_cal 11000.0 µm, WD1 11.0000 mm (nominal" in pt.l_cal.text()
+    assert pt.l_cal.text() == "Calibration sample: Z_cal 11000.0 µm (field size 250 µm)"
     assert not hasattr(pt, "b_record")
     pt.table.selectRow(0)
     assert not pt.b_del.isEnabled() and pt.b_replace.isEnabled()  # always kept
-    # a position: ΔZ against the calibration sample; Go to XYZ: Z_cal + ΔZ and the focus to WD1
+    # a position: ΔZ against the calibration sample; Go to XYZ: Z_cal + ΔZ, the focus stays
     win.hw.wd = 12.0
     pt.add("Spot", 100.0, 200.0, 30.0)
     assert LithoSettings.load(win.settings.path).positions()["Spot"] == StagePosition("Spot", 100.0, 200.0, 30.0)
     pt.table.selectRow(2)
     pt.b_go.click()
-    qtbot.waitUntil(lambda: win.hw.calls[-2:] == [("move", 100.0, 200.0, ZC + 30.0), ("wd", WD1)])
+    qtbot.waitUntil(lambda: win.hw.calls[-1] == ("move", 100.0, 200.0, ZC + 30.0))
+    assert not any(c[0] == "wd" for c in win.hw.calls)
     pt.b_go_xy.click()
     qtbot.waitUntil(lambda: win.hw.calls[-1] == ("move", 100.0, 200.0))
     win.hw.z = ZC + 50.0
@@ -215,8 +219,8 @@ def test_stage_positions_dz_and_replace(win, qtbot):
     win.hw.z = ZC + 10.0
     pt.replace_selected(confirm=False)
     cal = win.settings.calibration
-    assert cal.z_um == ZC and cal.x == 2010.0 and win.settings.positions()["Spot"].dz == 50.0
-    assert win.settings.faraday.dz == 20.0 and cal.wd_mm == WD1
+    assert cal.dz == 0.0 and cal.x == 2010.0 and win.settings.positions()["Spot"].dz == 50.0
+    assert win.settings.faraday.dz == 20.0
     # a second tab on the settings follows; a position without ΔZ: Go to XYZ off; the fixed ones are not deleted
     other = StagePositionsTab(win.settings)
     qtbot.addWidget(other)
@@ -274,7 +278,7 @@ def test_editor_types_chips_and_warnings(win, demo):
     win.replan()
     assert "(none stored: measures)" in tab.row_text(1)
     _stored_beamcal(win)  # stored with its field size: the step reuses it
-    win.settings.set_beamcal(BeamCalibration(sx=1.01, condition=Condition(500.0, None, WD1, "500 µm")))  # not this
+    win.settings.set_beamcal(BeamCalibration(sx=1.01, condition=Condition(500.0, None, WD0, "500 µm")))  # not this
     win.replan()
     assert "(stored " in tab.row_text(1)
     assert "stored for field size 250 µm" in tab.editor.stored.text() and "used, nothing measured" in \
@@ -323,7 +327,10 @@ def test_menu_bar(win):
     step = [a.text() for a in win.menuBar().actions()[1].menu().actions() if a.text()]
     assert "Add Field calibration" not in step and "Add Beam calibration" in step
     assert not win.a_abort.isEnabled() and win.a_run.isEnabled()
-    assert win.l_fs.text() == "Field size 250 µm (Microscope), schedule ?"
+    assert win.l_fs.text() == "Field size 250 µm (schedule): ×500, Z 11000 µm"
+    win.schedule.field_size = ""
+    win._update_status()
+    assert win.l_fs.text() == "Field size none (schedule)"
 
 
 def test_move_chip(win, demo, qtbot, monkeypatch):
@@ -451,9 +458,8 @@ def _beam_schedule(win):
     s[1].config = BeamCalConfig(pixels=800)
     s[2].skip = True  # no Faraday cup on the simulator here
     st = win.settings
-    st.set_field_sizes([FieldSize("100 µm", 1200, WD1)] + [f for f in st.field_sizes if f.name != "100 µm"])
-    st.field_size = "100 µm"  # Z_cal = ZC, WD1 the nominal WD1
-    win.set_schedule(s)
+    st.set_field_sizes([FieldSize("100 µm", 1200, WD0)] + [f for f in st.field_sizes if f.name != "100 µm"])
+    win.set_schedule(s)  # Z_cal = ZC
     return s
 
 
@@ -468,13 +474,14 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     assert win.hw.z == ZC and win.beamcal() is None  # on the calibration sample; not before Accept
     assert ("move", 2000.0, 2000.0, ZC) in win.hw.calls and ("focus", 10000) in win.hw.calls
     bw.b_accept.click()
+    assert not bw.isVisible()  # decided: the window closes by itself
     assert win.wait(30)
     bc = win.beamcal()
     assert bc is not None and bc.sx == pytest.approx(1.002, abs=3e-5) and bc.sy == pytest.approx(0.999, abs=3e-5)
     assert bc.condition.field_size == "100 µm" and len(LithoSettings.load(win.settings.path).beamcals) == 1  # saved
     assert win.tab_schedule.states == ["done", "done", "skipped"], win.log_box.toPlainText()
     win._update_status()
-    assert win.l_beam.text().startswith("Beam calibration: sx") and win.l_wd.text() == "WD 11.000 mm (WD1 11)"
+    assert win.l_beam.text().startswith("Beam calibration: sx") and win.l_wd.text() == "WD 11.000 mm"
     # now the schedule may run from a step after the fixed ones
     win.schedule.add(Exposure(chip="A", global_align=True, global_markers=[(0.0, 0.0), (10.0, 0.0)]))
     win.schedule.add_chip("A", ORIGIN)
@@ -488,6 +495,7 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     # Discard, and Abort while it waits
     assert win.run_calibration_steps()
     _waits(qtbot, lambda: win.beamcal_window).b_discard.click()
+    assert not win.beamcal_window.isVisible()
     assert win.wait(30) and win.beamcal() is None and "discarded" in win.log_box.toPlainText()
     assert win.run_calibration_steps()
     _waits(qtbot, lambda: win.beamcal_window)
@@ -495,27 +503,25 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     assert win.wait(30) and not win.beamcal_window.awaiting
 
 
-def test_the_focus_confirmed_by_hand_is_wd1_for_the_session(win, qtbot):
+def test_the_focus_by_hand_is_not_kept(win, qtbot):
+    """No WD1: the WD focused by hand stays where the user left it – nothing is recorded or saved."""
     s = _beam_schedule(win)
     win.hw.refocus_wd = 11.08
     win.hw.stage_noise = 0.0
     assert win.run_calibration_steps()
     _waits(qtbot, lambda: win.beamcal_window).b_accept.click()
     assert win.wait(30)
-    assert win.settings.calibration.wd_mm == 11.08 and win.settings.wd1_focused()
-    assert LithoSettings.load(win.settings.path).calibration.wd_mm == WD1  # not saved: the nominal WD after a restart
-    assert "WD1 11.08 mm" in win.tab_positions.l_cal.text() or "WD1 11.0800 mm" in win.tab_positions.l_cal.text()
+    assert win.hw.wd == pytest.approx(11.08) and not hasattr(win.settings.calibration, "wd_mm")
+    assert "WD1" not in win.tab_positions.l_cal.text() and "WD1" not in win.l_wd.text()
     assert s[1].config.focus_magnification == 10000
 
 
-def test_a_run_switches_to_the_schedules_field_size(win, demo, monkeypatch):
-    """Another field size selected in the Microscope window: Run asks, then selects the schedule's
-    (its Z and WD1 follow); declined: nothing changes and it does not run."""
-    from easyebl.litho.module.tabs import PositionsHub
-
-    assert win.open_schedule(demo["schedule"])  # field size 250 µm
-    win.settings.field_size = "100 µm"
-    assert not any("Microscope window" in p for p in win.run_problems())
+def test_a_run_sets_the_schedules_field_size(win, demo, monkeypatch):
+    """No field size is selected anywhere: Run asks when the magnification or Z will change, then step 1 sets
+    the schedule's (×, Z; the WD only when more than 2 mm off) and asks for a focus by hand; declined: it does not
+    run.  A chip height recorded at another Z is no run problem (the Height dialog warns)."""
+    assert win.open_schedule(demo["schedule"])  # field size 250 µm: ×500, Z_cal 11000 µm
+    assert not any("Microscope window" in p or "selected" in p for p in win.run_problems())
     asked = []
 
     def answer(yes):
@@ -525,21 +531,15 @@ def test_a_run_switches_to_the_schedules_field_size(win, demo, monkeypatch):
         return q
 
     monkeypatch.setattr(QtWidgets.QMessageBox, "question", answer(False))
-    assert not win._switch_field_size(True) and win.settings.field_size == "100 µm"
-    assert "the schedule is at 250 µm" in asked[0] and "×500" in asked[0] and f"{ZC:.0f} µm" in asked[0]
-    seen = []
-    PositionsHub.instance().changed.connect(lambda st: seen.append(st.field_size))
+    assert win._confirm_column(True) and not asked  # at ×500 and Z_cal already: not asked
+    win.hw.mag, win.hw.z = 1200, ZC + 300.0
+    assert not win._confirm_column(True)
+    assert "250 µm" in asked[0] and "×500" in asked[0] and f"{ZC:.0f} µm" in asked[0] and "focus by hand" in asked[0]
     monkeypatch.setattr(QtWidgets.QMessageBox, "question", answer(True))
-    assert win._switch_field_size(True) and win.settings.field_size == "250 µm" and seen[-1] == "250 µm"
-    assert win.settings.calibration.z_um == ZC and len(asked) == 2
-    assert win._switch_field_size(True) and len(asked) == 2  # the same field size, Z there: not asked
-    win.settings.field_size = win.schedule.field_size = "250 µm"
-    assert win.settings.calibration.wd_mm == WD1
-    # a chip height recorded at another Z than Z_cal: not allowed to run
+    assert win._confirm_column(True) and len(asked) == 2
+    # a chip height recorded at another Z than Z_cal: no run problem
     win.set_chip_height("Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC + 40.0))
-    assert any("chip Demo chip" in p and "not at the calibration sample's Z" in p for p in win.run_problems())
-    assert not win.run(confirm=False)
-    assert "⚠" in win.tab_chips.table.item(0, 7).toolTip() or win.tab_chips.table.item(0, 7).toolTip()
+    assert not any("chip Demo chip" in p for p in win.run_problems())
 
 
 def test_the_field_calibration_dialog(win, qtbot, monkeypatch):
@@ -591,10 +591,13 @@ def test_the_field_calibration_dialog(win, qtbot, monkeypatch):
     assert win.wait(30) and win.calibration is cw.result and "override" in win.log_box.toPlainText()
     win.forget_calibration()
     assert win.calibration is None and LithoSettings.load(win.settings.path).fieldcal("250 µm") is None
-    # not at the field size's magnification: refused
+    # at another magnification: the field size's set first, then measured
     win.hw.mag = 1000.0
-    assert win.run_field_calibration() and win.wait(30)
-    assert "not field size 250 µm's ×500" in win.log_box.toPlainText()
+    assert win.run_field_calibration()
+    qtbot.waitUntil(lambda: win.fieldcal_window.awaiting, timeout=30000)
+    assert win.hw.mag == 500 and ("mag", 500) in win.hw.calls
+    win.abort()
+    assert win.wait(30)
 
 
 def test_the_field_sizes_dialog(win, qtbot):
@@ -635,14 +638,18 @@ def test_chip_heights_from_the_chips_tab(win, qtbot, demo):
     assert ct.table.item(0, 7).text() == "WD2 11.300 mm at Z 11000 µm" and win.modified
     p = win._plan()[3]
     assert {f.wd for f in p.fields} == {11.3}
-    # not at Z_cal: refused
+    # not at Z_cal (the field size's Z): recorded, with a warning (the one Z check)
     win.hw.z = ZC + 10.0
     d = win.height_dialog("Demo chip", exec_=False)
     qtbot.addWidget(d)
     d.mode.setCurrentIndex(d.mode.findData("map"))
     d.record_point()
-    assert not d.value().points and "is at Z 11010.0 µm" in d.msg.text()
+    assert d.value().points and "is at Z 11010.0 µm, not at the field size's Z 11000.0 µm" in d.msg.text()
+    assert "⚠" in d.msg.text()
     win.hw.z = ZC
+    d = win.height_dialog("Demo chip", exec_=False)  # again, without that point
+    qtbot.addWidget(d)
+    d.mode.setCurrentIndex(d.mode.findData("map"))
     # a map: three points at three stage positions (recorded in CCS), each with its WD
     for (x, y), wd in (((5000.0, 5000.0), 11.3), ((4900.0, 5000.0), 11.31), ((5000.0, 5100.0), 11.29)):
         win.hw.readback = np.array([x, y])
@@ -665,12 +672,12 @@ def test_chip_heights_from_the_chips_tab(win, qtbot, demo):
     assert any("at least 3" in w for i, w in win.validate() if i == 3)
     win.save_to(demo["schedule"])
     assert Schedule.load(demo["schedule"]).chips[0].height.points == [tuple(q) for q in h.points[:2]]
-    # more than 1 mm from WD1 (11 mm): warned, also in the dialog
+    # no WD1: a WD2 far from the nominal WD is no warning
     win.set_chip_height("Demo chip", ChipHeight("constant", wd_mm=12.5, z_um=ZC))
-    assert any("WD2 12.500 mm more than 1 mm from WD1 11 mm" in w for i, w in win.validate() if i == 3)
+    assert not any("WD2" in w or "WD1" in w for i, w in win.validate() if i == 3)
     d = win.height_dialog("Demo chip", exec_=False)
     qtbot.addWidget(d)
-    assert "from WD1 11 mm" in d.info.text()
+    assert "WD1" not in d.info.text() and "⚠" not in d.info.text()
 
 
 def test_every_gds_layer_is_drawn_gray(win, tmp_path):
@@ -994,7 +1001,7 @@ def test_the_fov_is_inferred_without_a_field_calibration_at_this_magnification(w
     b, exact = win.fov_stage_to_beam()
     assert not exact and np.allclose(b @ win.axes.matrix, _rot(math.degrees(5e-3)))
     assert drawn()[0] == QtCore.Qt.DashLine
-    # at this magnification (the selected field size's): solid
+    # at this magnification (the schedule's field size's): solid
     st.fieldcals["250 µm"] = FieldCalResult.typed_rotation(2.0, win.axes, Condition(500.0, None, None, "250 µm"))
     assert drawn() == (QtCore.Qt.SolidLine, "FoV", "imaging")
     assert np.allclose(win.fov_stage_to_beam()[0] @ win.axes.matrix, _rot(math.degrees(2e-3)))
@@ -1048,7 +1055,7 @@ def test_move_stage_dialog(win, demo, qtbot, monkeypatch):
     win._last_menu.close()
     assert picked["v"] == (2000.0, 2000.0)
     qtbot.waitUntil(lambda: win.hw.calls and win.hw.calls[-1] == ("move", 2000.0, 2000.0))  # Z and the focus stay
-    assert ("wd", WD1) not in win.hw.calls
+    assert ("wd", WD0) not in win.hw.calls
 
 
 # ====================================================================== in the easyEBL program
@@ -1130,17 +1137,18 @@ def test_litho_in_the_program_marks_are_clicked_in_the_sem_window(ui, qtbot):
 
 
 def _program_setup(w, mag=1000):
-    """On the program's simulators: a field size "t" at ×*mag* selected, the calibration sample where the stage
-    is now (Z_cal, WD1 = the WD now), a stored (identity) beam calibration, the column at ×*mag*."""
+    """On the program's simulators: a field size "t" at ×*mag* (Z_cal: the stage Z now, nominal WD = Z / 1000),
+    the calibration sample where the stage is now, a stored (identity) beam calibration, the column at ×*mag*;
+    the focus prompts answered at once."""
     mic = w.hw.bundle
     mic.stage.refresh(("X", "Y", "Z")).result(30)
     x, y, z = (float(mic.stage.positions[k]) for k in ("X", "Y", "Z"))
     wd = float(mic.sem.working_distance_mm())
     st = w.settings
     st.set_field_sizes(st.field_sizes + [FieldSize("t", mag, z / 1000.0)])  # Z_cal: the stage Z now
-    st.field_size = "t"
     st.replace_position(CAL_NAME, x, y, z)
-    st.record_wd(wd)  # focused by hand
+    w.schedule.field_size = "t"  # the field size of the window's schedule (a field calibration's too)
+    w.hw.ask_focus = lambda text: True  # step 1's focus by hand: "done"
     if "tex" not in st.positions():
         st.add_position("tex", 300.0, 300.0, 0.0)
     st.set_beamcal(BeamCalibration(condition=Condition(float(mag), None, wd, "t")))

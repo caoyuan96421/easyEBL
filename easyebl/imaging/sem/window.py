@@ -620,7 +620,7 @@ class SEMWindow(QtWidgets.QMainWindow):
 
     def sync_corrected_view(self) -> None:
         """Follow the provider: off without options (greyed out); on by itself when options appear
-        (a field size selected); a running schedule's chip when the run starts (or moves to another
+        (the Lithography schedule has a field size); a running schedule's chip when the run starts (or moves to another
         chip) – the user can still pick another view or Off meanwhile; the user's choice after the run."""
         opts, forced = self._corr_state()
         keys = [o[0] for o in opts]
@@ -634,7 +634,7 @@ class SEMWindow(QtWidgets.QMainWindow):
                 self._corr_key = forced
         elif self._corr_forced is not None:  # the run ended: the user's choice again
             self._corr_key = self._corr_choice if self._corr_choice in keys else keys[0]
-        elif not self._corr_had:  # a field size was just selected: on
+        elif not self._corr_had:  # options just appeared (a field size): on
             self._corr_key = self._corr_choice if self._corr_choice in keys else keys[0]
         elif self._corr_key is not None and self._corr_key not in keys:
             self._corr_key = self._corr_choice if self._corr_choice in keys else keys[0]
