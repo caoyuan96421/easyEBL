@@ -208,7 +208,7 @@ class SEMWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------- UI
     def _make_toolbar(self):
         """SEM tools (icon, text under it): scan, capture, the field, our auto functions; the overlays,
-        Advanced… and Full screen."""
+        Advanced…."""
         tb = tool_bar("sem_tools", self)
         self.addToolBar(QtCore.Qt.TopToolBarArea, tb)
         self.tools = tb
@@ -290,10 +290,6 @@ class SEMWindow(QtWidgets.QMainWindow):
         self._corr_forced = None  # the view a running schedule asked for at the last sync (None: no run)
         tb.addSeparator()
         self.a_adv = act("advanced", "Advanced…", self.open_advanced, "scan timing, calibration, inputs, saving")
-        self.a_fullscreen = act("full_screen", "Full screen",
-                                lambda: self.showNormal() if self.isFullScreen() else self.showFullScreen(),
-                                "this window full screen")
-        self.a_fullscreen.setObjectName("full_screen")
         self.tune_actions = (self.a_af, self.a_as)
         self.run_lock = ""  # set_run_lock
 

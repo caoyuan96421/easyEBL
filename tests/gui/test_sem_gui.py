@@ -82,7 +82,7 @@ def test_sem_window_live_controls_capture(qtbot, sem, tmp_path):
     texts = [a.text() for a in w.tools.actions() if a.text()]
     assert texts[0] in ("Run", "Stop")  # Stop while scanning
     for t in ("Single", "Capture", "Full FoV", "A. F.", "A. Stig", "A. G. A.", "Auto C/B",
-              "Crosshair", "Scan line", "Field inset", "Corrected View", "Advanced…", "Full screen"):
+              "Crosshair", "Scan line", "Field inset", "Corrected View", "Advanced…"):
         assert t in texts, t
     assert w.a_af.toolTip().startswith("Autofocus") and w.a_as.toolTip().startswith("Auto stigmation")
     assert w.a_aga.toolTip().startswith("Auto gun alignment")

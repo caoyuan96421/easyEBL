@@ -70,7 +70,7 @@ class DeviceLock:
                 pid = self.holder_pid()
                 raise DeviceBusyError(
                     f"{self.name} is in use by another easyEBL process" + (f" (PID {pid})" if pid else "")
-                    + " – use its menu (tray icon) to open more subsystems instead of a second program"
+                    + " – use its window instead of starting a second program"
                 ) from None
             fh.seek(0)
             fh.truncate()

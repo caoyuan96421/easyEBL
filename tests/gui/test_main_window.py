@@ -40,14 +40,16 @@ def test_the_main_window_holds_every_subsystem(ui):
     assert [mw.tabs.tabText(i) for i in range(mw.tabs.count())] == ["SEM", "EDS", "Lithography"]
     assert mw.sem is not None and mw.eds is not None and mw.litho is not None and mw.mic is not None
     assert [mw.left_tabs.tabText(i) for i in range(mw.left_tabs.count())] == ["Column", "Stage"]
+    assert mw.mic.sem_poll in mw.m_hardware.actions()  # Read SEM in background: in the Hardware menu
     assert mw.monitor is not None
     # bottom: messages | EDS live spectrum
     assert mw.bottom_split.count() == 2 and mw.bottom_split.widget(0) is mw.messages_box
     assert mw.bottom_split.widget(1) is mw.spectrum_box
     assert mw.live_spectrum is not None and mw.live_spectrum.parent() is mw.spectrum_box
-    # left: Column / Stage (with the stage positions), the beam monitor; not in the Lithography's tabs
+    # left: the microscope toolbar, Column / Stage (with the stage positions), the beam monitor;
+    # not in the Lithography's tabs
     lv = mw.left.layout()
-    assert [lv.itemAt(i).widget() for i in range(lv.count())] == [mw.left_tabs, mw.monitor_box]
+    assert [lv.itemAt(i).widget() for i in range(lv.count())] == [mw._mic_toolbar, mw.left_tabs, mw.monitor_box]
     # the beam monitor has a fixed size: the screen is 256 px (1:1 at the default resolution)
     box = mw.monitor_box
     assert box.minimumSize() == box.maximumSize() == box.size()
@@ -57,8 +59,8 @@ def test_the_main_window_holds_every_subsystem(ui):
     QtWidgets.QApplication.processEvents()
     assert box.size() == before
     stage_tab = mw.left_tabs.widget(1)
-    assert mw.mic.positions_tab.isVisibleTo(stage_tab)
-    assert mw.hosts["litho"].right.indexOf(mw.litho.tab_positions) < 0
+    assert mw.mic.positions.isVisibleTo(stage_tab)
+    assert not hasattr(mw.litho, "tab_positions")  # the stage positions are in the Stage tab only
     # the EDS Data Manager under the EDS settings (right)
     assert mw.eds.data_tabs.parent() is mw.eds_right
     # no toolbar of the main window: each tab has its own tools at its top
@@ -294,7 +296,7 @@ def test_reconnect_rebuilds_the_subsystems(ui):
     assert ui.restart_backend(ask=False)
     assert mw.sem is not None and mw.sem is not old and mw.sem.engine is ui.backend.engine
     assert mw.tabs.count() == 3 and mw.left_tabs.count() == 2 and mw.bottom_split.count() == 2
-    assert mw.mic.positions_tab is not None and mw.live_spectrum.parent() is mw.spectrum_box
+    assert mw.mic.positions is not None and mw.live_spectrum.parent() is mw.spectrum_box
     assert sum(1 for a in mw.menuBar().actions() if a.text() == "&Schedule") == 1
 
 

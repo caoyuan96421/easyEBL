@@ -873,7 +873,7 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
             f"Field size {field_size or '(the schedule has none)'}: images at known stage shifts of a "
             "feature with structure give the stage ↔ beam rotation (through the beam calibration of the field size).  "
             "One is kept per field size, across sessions; the schedules use it automatically.  The stage goes to the "
-            "position (Z_cal + ΔZ) after the magnification and Z of the field size are set; the focus stays."
+            "position (X, Y at Z_cal) after the magnification and Z of the field size are set; the focus stays."
             + (f"\n\nIn force now: {current}" if current else "\n\nNone in force for this field size."))
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
@@ -881,8 +881,7 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
         pos = QtWidgets.QComboBox()
         pos.addItem("(choose a stage position)", "")
         for n, p in positions.items():
-            dz = getattr(p, "dz", None)
-            pos.addItem(f"{n}  ({p.x:.1f}, {p.y:.1f}, " + ("ΔZ " + f"{dz:+.1f})" if dz is not None else "NO ΔZ)"), n)
+            pos.addItem(f"{n}  ({p.x:.1f}, {p.y:.1f})", n)
         if self.cfg.position and pos.findData(self.cfg.position) < 0:
             pos.addItem(f"{self.cfg.position} (unknown)", self.cfg.position)
         pos.setCurrentIndex(max(0, pos.findData(self.cfg.position)))

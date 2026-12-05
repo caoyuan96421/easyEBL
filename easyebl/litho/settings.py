@@ -4,9 +4,9 @@ positions, the beam calibrations and the field calibration of each field size.
 * **Field sizes** – each a magnification and a nominal WD (editable; three to start with).  There is
   no field size "selected": a schedule has one (its first Column setting), set when it runs.  The
   field size gives the stage Z of the calibration sample: ``Z_cal`` = 1000 × its nominal WD (µm).
-* **Stage positions** – X, Y and ΔZ (µm, relative to Z_cal; positive moves the stage away from
-  the gun).  Two are always there (replaced, never deleted): the **Calibration sample** – X, Y,
-  ΔZ 0 – and the **Faraday cup**.
+* **Stage positions** – named X, Y (µm; no Z: a run keeps the stage at Z_cal).  Two are always
+  there (set again, never deleted): the **Calibration sample** and the **Faraday cup**; the user's
+  own come after them.
 * **Field calibrations** – one per field size, kept across sessions (only its stage ↔ beam
   rotation is used).
 
@@ -84,37 +84,24 @@ def DEFAULT_FIELD_SIZES() -> list:  # noqa: N802 - a fresh list each time
 
 @dataclass
 class StagePosition:
-    """A fixed object on the stage: X, Y (SCS µm) and *dz* – its Z relative to the calibration
-    sample's (Z_cal of a field size; µm, positive away from the gun; None: not recorded).  *role*
-    calibration | faraday | "" (a user's position)."""
+    """A named place on the stage: X, Y (SCS µm).  *role* calibration | faraday | "" (a user's)."""
 
     name: str
     x: float
     y: float
-    dz: float | None = None
-    note: str = ""
     role: str = ""
-
-    def __post_init__(self):
-        if self.role == CALIBRATION:
-            self.dz = 0.0
 
     @property
     def fixed(self) -> bool:
-        """The calibration sample or the Faraday cup (replaced, never deleted)."""
+        """The calibration sample or the Faraday cup (set again, never deleted or renamed)."""
         return bool(self.role)
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "x": self.x, "y": self.y, "dz": self.dz, "note": self.note, "role": self.role}
+        return {"name": self.name, "x": self.x, "y": self.y, "role": self.role}
 
     @classmethod
     def from_dict(cls, d: dict) -> "StagePosition":
-        def f(k):
-            v = d.get(k)
-            return None if v is None else float(v)
-        # an older file's "h" (= WD − Z) or "z" cannot be converted: ΔZ not recorded
-        return cls(str(d["name"]), float(d["x"]), float(d["y"]), f("dz"), str(d.get("note", "")),
-                   str(d.get("role", "")))
+        return cls(str(d["name"]), float(d["x"]), float(d["y"]), str(d.get("role", "")))
 
 
 _SHARED: dict = {}
@@ -153,7 +140,7 @@ class LithoSettings:
     @classmethod
     def shared(cls, path: str | None = None) -> "LithoSettings":
         """The one instance of the settings file *path* in this process (the Lithography and the
-        Microscope windows share it, so their Stage Positions and field sizes agree)."""
+        Microscope windows share it, so their stage positions and field sizes agree)."""
         key = os.path.normcase(os.path.abspath(path or default_litho_settings_path()))
         s = _SHARED.get(key)
         if s is None:
@@ -188,11 +175,9 @@ class LithoSettings:
                 j = self.find(name)  # an older file's position of that name becomes the fixed one
                 if j >= 0:
                     old = self.stage_positions.pop(j)
-                    p = StagePosition(old.name, old.x, old.y, None, old.note, role)
+                    p = StagePosition(old.name, old.x, old.y, role)
                 else:
-                    p = StagePosition(name, 0.0, 0.0, None, "", role)
-                if role == CALIBRATION:
-                    p.dz = 0.0
+                    p = StagePosition(name, 0.0, 0.0, role)
             self.stage_positions.insert(k, p)
 
     def positions(self) -> dict:
@@ -204,7 +189,7 @@ class LithoSettings:
 
     @property
     def calibration(self) -> StagePosition:
-        """The calibration sample (at Z_cal: ΔZ 0)."""
+        """The calibration sample."""
         return self.role(CALIBRATION)
 
     @property
@@ -214,35 +199,21 @@ class LithoSettings:
     def find(self, name: str) -> int:
         return next((i for i, p in enumerate(self.stage_positions) if p.name == name), -1)
 
-    def unique_name(self, base: str = "Position") -> str:
+    def custom_name(self) -> str:
+        """The next free "Custom<k>" (k = 1, 2, …)."""
         names = {p.name for p in self.stage_positions}
-        if base not in names:
-            return base
-        k = 2
-        while f"{base} {k}" in names:
+        k = 1
+        while f"Custom{k}" in names:
             k += 1
-        return f"{base} {k}"
+        return f"Custom{k}"
 
-    @staticmethod
-    def dz_here(z_um: float | None, z_cal: float | None) -> float | None:
-        """ΔZ of the stage Z *z_um* against *z_cal* (Z_cal of a field size; None: either not known)."""
-        return None if z_um is None or z_cal is None else float(z_um) - float(z_cal)
-
-    @staticmethod
-    def z_of(p: StagePosition, z_cal: float | None) -> float | None:
-        """The stage Z of position *p* at *z_cal* (Z_cal of a field size): ``Z_cal + ΔZ`` (None: not known)."""
-        if z_cal is None:
-            return None
-        if p.role == CALIBRATION:
-            return float(z_cal)
-        return None if p.dz is None else float(z_cal) + p.dz
-
-    def add_position(self, name: str, x: float, y: float, dz: float | None = None, note: str = "") -> StagePosition:
-        if not name.strip():
+    def add_position(self, name: str, x: float, y: float) -> StagePosition:
+        name = name.strip()
+        if not name:
             raise ValueError("a stage position needs a name")
         if self.find(name) >= 0:
             raise ValueError(f"a stage position named {name!r} exists already")
-        p = StagePosition(name.strip(), float(x), float(y), None if dz is None else float(dz), note)
+        p = StagePosition(name, float(x), float(y))
         self.stage_positions.append(p)
         return p
 
@@ -251,20 +222,32 @@ class LithoSettings:
         if i < 0:
             raise ValueError(f"no stage position named {name!r}")
         if self.stage_positions[i].fixed:
-            raise ValueError(f"{name!r} is always kept (replace it instead)")
+            raise ValueError(f"{name!r} is always kept (set it again instead)")
         del self.stage_positions[i]
 
-    def replace_position(self, name: str, x: float, y: float, z_um: float | None,
-                         z_cal: float | None = None) -> StagePosition:
-        """Position *name* to the stage at (x, y, z_um).  The calibration sample: X, Y only (its Z is
-        Z_cal); another position: ΔZ from *z_cal* (None: not known – its ΔZ is kept)."""
+    def set_position(self, name: str, x: float, y: float) -> StagePosition:
+        """Position *name* to (x, y)."""
         i = self.find(name)
         if i < 0:
             raise ValueError(f"no stage position named {name!r}")
         p = self.stage_positions[i]
         p.x, p.y = float(x), float(y)
-        if p.role != CALIBRATION and z_cal is not None:
-            p.dz = self.dz_here(z_um, z_cal)
+        return p
+
+    def rename_position(self, name: str, new: str) -> StagePosition:
+        """A user's position *name* is called *new* from now on."""
+        i = self.find(name)
+        if i < 0:
+            raise ValueError(f"no stage position named {name!r}")
+        p = self.stage_positions[i]
+        if p.fixed:
+            raise ValueError(f"{name!r} keeps its name")
+        new = new.strip()
+        if not new:
+            raise ValueError("a stage position needs a name")
+        if new != name and self.find(new) >= 0:
+            raise ValueError(f"a stage position named {new!r} exists already")
+        p.name = new
         return p
 
     # ---------------------------------------------------------------- beam calibrations

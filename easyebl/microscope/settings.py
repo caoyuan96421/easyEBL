@@ -33,10 +33,10 @@ class MicroscopeSettings:
     field_at_1x_um: float = 100_000.0
     #: the magnification used while the microscope does not report one (not connected)
     manual_magnification: float = 1000.0
-    jog_step_um: float = 100.0
     #: X / Y one-way approach (backlash clearing) distance, µm; 0: off (easyebl.microscope.stage)
     stage_backlash_um: float = 50.0
-    jog_step_deg: float = 1.0
+    #: the Column panel's Advanced rollout is open
+    column_advanced: bool = False
     #: named beam presets: [{"name": ..., "beam_coarse": ..., "beam_fine": ..., "stig_x": ...,
     #: "stig_y": ..., "contrast": ..., "brightness": ...}, ...] (raw SEM settings)
     beam_presets: list = field(default_factory=list)

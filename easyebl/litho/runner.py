@@ -649,13 +649,6 @@ class ScheduleRunner:
             raise ScheduleError(w)
         return p
 
-    def z_of(self, p) -> float | None:
-        """The stage Z of stage position *p*: Z_cal + ΔZ (None: not known)."""
-        zc = self.z_cal
-        if p.role == "calibration":
-            return zc
-        return None if zc is None or p.dz is None else zc + p.dz
-
     def _position(self, name: str, what: str):
         w = position_problem(name, self.positions, what)
         if w:
@@ -1164,13 +1157,13 @@ class ScheduleRunner:
     # ---------------------------------------------------------------- field calibration (standalone)
     def field_calibrate(self, config: FieldCalConfig) -> FieldCalResult:
         """The field calibration of the schedule's field size (outside a run): the column set to it
-        (:meth:`_set_column`), at the stage position of *config* (Z_cal + ΔZ; the focus stays).
+        (:meth:`_set_column`), at the stage position of *config* (X, Y at Z_cal; the focus stays).
         Returns the result (also :attr:`calibration`, ``"calibration"`` event)."""
         self._need_field_size()
         self._need_calibration_sample()
         p = self._position(config.position, "field calibration")
         self._set_column("field calibration")
-        self.move_stage(p.x, p.y, self.z_of(p))
+        self.move_stage(p.x, p.y, self.z_cal)
         cond = self.condition
         bc = self.beamcal(cond)
         if bc is None:
@@ -1405,14 +1398,14 @@ class ScheduleRunner:
         else:
             z = float(z)
             if z < 0:
-                raise StageError(f"stage Z {z:.1f} µm is below 0 (ΔZ or Z_cal wrong?)")
+                raise StageError(f"stage Z {z:.1f} µm is below 0 (Z_cal wrong?)")
             z0 = self.hw.stage_z()
             if z0 is None:
                 raise StageError("the stage Z is not known")
             limit = float(self.schedule.settings.max_z_change_um)
             if z_limit and abs(z - z0) > limit:
                 raise StageError(f"Z would move by {z - z0:+.1f} µm (from {z0:.1f} to {z:.1f}), more than the "
-                                 f"schedule allows ({limit:g} µm): check ΔZ and Z_cal")
+                                 f"schedule allows ({limit:g} µm): check Z_cal")
             self.hw.move_stage(float(x), float(y), z)
             zr = self.hw.stage_z()
             if zr is None or abs(zr - z) > max(self.tolerance, 1.0):

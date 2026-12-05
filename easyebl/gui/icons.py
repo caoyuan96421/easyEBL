@@ -192,12 +192,6 @@ def _advanced(p):
                    QtCore.QPointF(16 + 12 * math.cos(a), 16 + 12 * math.sin(a)))
 
 
-def _full_screen(p):
-    _pen(p)
-    for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
-        _arrow(p, 16 + sx * 3, 16 + sy * 3, 16 + sx * 11, 16 + sy * 11, 5)
-
-
 def _column(p):
     _pen(p)
     p.drawRect(QtCore.QRectF(11, 3, 10, 6))
@@ -345,7 +339,7 @@ _DRAW = {
     "run": _run, "stop": _stop, "single": _single, "capture": _capture, "record": _record,
     "record_stop": _record_stop, "full_fov": _full_fov,
     "focus": _focus, "stig": _stig, "gun": _gun, "acb": _acb, "crosshair": _crosshair, "corrected": _corrected,
-    "scan_line": _scan_line, "inset": _inset, "advanced": _advanced, "full_screen": _full_screen, "column": _column,
+    "scan_line": _scan_line, "inset": _inset, "advanced": _advanced, "column": _column,
     "pan": _pan, "point": _point, "rect": _rect, "ellipse": _ellipse, "line": _line, "map": _map,
     "zoom_in": _zoom_in, "zoom_out": _zoom_out, "zoom_pattern": _zoom_pattern,
     "move_pattern": _move_pattern, "move_stage": _move_stage, "sample_stage": _sample_stage, "color_field": _color_field,

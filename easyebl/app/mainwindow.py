@@ -115,9 +115,6 @@ class ModuleHost:
         for a in list(mb.actions()):
             if a.menu() is None:
                 continue
-            for sub in _all_actions(a.menu()):
-                if sub.text().replace("&", "") == "Close":  # the tab is closed with the program
-                    sub.setVisible(False)
             self.menus.append(a.menu())
         mb.hide()
 
@@ -338,7 +335,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.a_resync.setToolTip("after three reads in a row without a reply the link refuses commands until you "
                                  "have checked the SEM and the stage")
         self.a_resync.setEnabled(False)
-        m.addSeparator()
+        self._hw_mic_end = m.addSeparator()  # the microscope's Read SEM in background goes above
         self.a_hw_debug = m.addAction("Hardware Debug…", self.hardware_debug)
         self.m_hardware = m
         self.m_panels = mb.addMenu("&Panels")
@@ -539,7 +536,6 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.notify(f"{title}: cannot open – {why}")
             self._install(key, title, win, why)
         self._install_microscope(st)
-        self._litho_positions_back()
         self._install_monitor()
         if self.mic is not None and self.sem is not None:  # the column's AGA: the SEM tab's (scan handed back)
             self.mic.aga_handler = self.sem.auto_gun_alignment
@@ -631,7 +627,6 @@ class MainWindow(QtWidgets.QMainWindow):
         w = host.window
         host.right = _take_dock(w, "controls")
         host.log = _take_dock(w, "messages")
-        w.a_fullscreen.setVisible(False)  # a tab is not full screen
 
     def _take_eds(self, host: ModuleHost) -> None:
         w = host.window
@@ -661,18 +656,7 @@ class MainWindow(QtWidgets.QMainWindow):
         w = host.window
         tabs = _take_dock(w, "litho-side")
         host.log = _take_dock(w, "litho-log")
-        i = tabs.indexOf(w.tab_positions)  # the Stage tab has the same list (put back without a microscope)
-        if i >= 0:
-            self._litho_positions = (tabs, i, tabs.tabText(i), w.tab_positions)
-            tabs.removeTab(i)
         host.right = tabs
-
-    def _litho_positions_back(self) -> None:
-        """No microscope (no Stage tab): the Lithography keeps its own Stage positions tab."""
-        kept, self._litho_positions = getattr(self, "_litho_positions", None), None
-        if kept is not None and self.mic is None:
-            tabs, i, title, w = kept
-            tabs.insertTab(i, w, title)
 
     def _install_microscope(self, st) -> None:
         b = self.app.backend
@@ -707,6 +691,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.left.layout().insertWidget(0, tb)
                 tb.show()
                 self._mic_toolbar = tb
+                if getattr(mic, "sem_poll", None) is not None:  # into the Hardware menu
+                    tb.removeAction(mic.sem_poll)
+                    self.m_hardware.insertAction(self._hw_mic_end, mic.sem_poll)
         mic_log = getattr(mic, "log", None)  # its messages (not the port log)
         if isinstance(mic_log, QtWidgets.QPlainTextEdit):
             self.log.follow("Microscope", mic_log)

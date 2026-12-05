@@ -599,9 +599,9 @@ def test_field_calibration_through_the_beam_calibration():
 
 
 def test_the_field_calibration_outside_a_schedule():
-    """Measured at a stage position (Z_cal + ΔZ; the focus stays) at the schedule's field size (its × and Z set
+    """Measured at a stage position (X, Y at Z_cal; the focus stays) at the schedule's field size (its × and Z set
     first), reviewed: Discard, a refused one not used / used anyway."""
-    tex = StagePosition("tex", 3000.0, 3000.0, dz=-50.0)
+    tex = StagePosition("tex", 3000.0, 3000.0)
     pos = dict(POS, tex=tex)
     cfg = FieldCalConfig(position="tex", settle_s=0.0)
     s = Schedule([ColumnSetting(field_size="100 µm")])
@@ -611,7 +611,7 @@ def test_the_field_calibration_outside_a_schedule():
     r = ScheduleRunner(s, hw, positions=pos, field_sizes=SIZES, on_event=lambda k, d: events.append((k, d)),
                        review=lambda res: seen.append(res) or True)
     assert r.run_field_calibration(cfg) == "done" and r.calibration is seen[0]
-    assert hw.calls[0] == ("move", 3000.0, 3000.0, 14950.0)  # Z_cal + ΔZ
+    assert hw.calls[0] == ("move", 3000.0, 3000.0, 15000.0)  # Z_cal
     assert not any(c[0] == "wd" for c in hw.calls)  # WD 14 mm: within 2 mm of the nominal 15 mm, kept
     assert np.allclose(stage_rotation(r.calibration.stage_to_beam, S3000_AXES), b, atol=1e-3)
     assert r.calibration.condition.field_size == "100 µm"
@@ -620,7 +620,7 @@ def test_the_field_calibration_outside_a_schedule():
     hw = SimulatedHardware(stage_to_beam=b, magnification=2000, start_z=14000.0)
     r = ScheduleRunner(s, hw, positions=pos, field_sizes=SIZES, review=lambda res: True)
     assert r.run_field_calibration(cfg) == "done"
-    assert hw.calls[0] == ("mag", 1000) and ("move", 3000.0, 3000.0, 14950.0) in hw.calls
+    assert hw.calls[0] == ("mag", 1000) and ("move", 3000.0, 3000.0, 15000.0) in hw.calls
     # Discard
     r = ScheduleRunner(s, SimulatedHardware(stage_to_beam=b), positions=pos, field_sizes=SIZES,
                        review=lambda res: False)
@@ -809,18 +809,25 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
         s.delete_position("Faraday cup")
     # no field size is selected: Z_cal is a field size's (1000 × its nominal WD), given where it is used
     assert not hasattr(s, "field_size") and s.z_cal("250 µm") == 11000.0 and s.z_cal("nope") is None
-    s.replace_position("Calibration sample", 100.0, 200.0, 11000.0, 11000.0)  # X, Y only: its Z is Z_cal
-    assert s.calibration.dz == 0.0 and (s.calibration.x, s.calibration.y) == (100.0, 200.0)
-    assert not hasattr(s.calibration, "z_um") and not hasattr(s.calibration, "wd_mm")
-    zc = s.z_cal("250 µm")
-    s.replace_position("Faraday cup", 500.0, 600.0, 11040.0, zc)
-    s.add_position("grid", 1.0, 2.0, s.dz_here(10990.0, zc))
-    assert s.faraday.dz == 40.0 and s.positions()["grid"].dz == -10.0 and s.z_of(s.faraday, zc) == 11040.0
-    assert s.z_of(s.faraday, s.z_cal("500 µm")) == 24040.0 and s.z_of(s.faraday, None) is None
-    s.replace_position("Faraday cup", 510.0, 600.0, 99999.0)  # no Z_cal known (the Microscope window): ΔZ kept
-    assert s.faraday.dz == 40.0 and s.faraday.x == 510.0
-    with pytest.raises(ValueError):
+    s.set_position("Calibration sample", 100.0, 200.0)  # X, Y only: no Z is kept
+    assert (s.calibration.x, s.calibration.y) == (100.0, 200.0)
+    assert not hasattr(s.calibration, "dz") and not hasattr(s.calibration, "note")
+    s.set_position("Faraday cup", 500.0, 600.0)
+    assert (s.faraday.x, s.faraday.y) == (500.0, 600.0)
+    # the user's own: Custom1, Custom2, …; renamed (not to a taken name, never the fixed ones), deleted
+    assert s.custom_name() == "Custom1"
+    s.add_position(s.custom_name(), 1.0, 2.0)
+    assert s.custom_name() == "Custom2"
+    s.rename_position("Custom1", " grid ")
+    assert s.positions()["grid"].x == 1.0 and s.custom_name() == "Custom1"
+    with pytest.raises(ValueError, match="exists already"):
         s.add_position("grid", 0, 0)
+    with pytest.raises(ValueError, match="keeps its name"):
+        s.rename_position("Faraday cup", "cup")
+    s.add_position("other", 0, 0)
+    with pytest.raises(ValueError, match="exists already"):
+        s.rename_position("other", "grid")
+    s.delete_position("other")
     s.delete_position("grid")
     with pytest.raises(ValueError, match="same name"):
         s.set_field_sizes([FieldSize("a", 100, 10), FieldSize("a", 200, 10)])
@@ -839,7 +846,7 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
     t = LithoSettings.load(s.path)
     d = t.to_dict()
     assert not {"field_size", "wd1", "wd1_session"} & set(d)
-    assert all(set(p) == {"name", "x", "y", "dz", "note", "role"} for p in d["stage_positions"])
+    assert all(set(p) == {"name", "x", "y", "role"} for p in d["stage_positions"])
     d["field_size"] = "250 µm"
     with open(s.path, "w", encoding="utf-8") as fh:
         json.dump(d, fh)
@@ -847,13 +854,13 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
     from easyebl.litho.schedule import calibration_problem
 
     assert calibration_problem(t.calibration) is None and calibration_problem(None) == "no calibration sample"
-    # an older file: H (= WD − Z) is not ΔZ; a "Calibration sample" by name becomes the fixed one
+    # a "Calibration sample" by name becomes the fixed one
     with open(s.path, "w", encoding="utf-8") as fh:
         json.dump({"stage_positions": [{"name": "old", "x": 1.0, "y": 2.0, "h": 8.0},
                                        {"name": "Calibration sample", "x": 5.0, "y": 6.0, "h": 3.0}]}, fh)
     t = LithoSettings.load(s.path)
     assert [p.name for p in t.stage_positions] == ["Calibration sample", "Faraday cup", "old"]
-    assert t.positions()["old"].dz is None and t.calibration.x == 5.0
+    assert t.positions()["old"].x == 1.0 and t.calibration.x == 5.0
     assert [f.name for f in t.field_sizes] == ["100 µm", "250 µm", "500 µm"]
     # one instance per file: the Lithography and the Microscope windows share it
     assert LithoSettings.shared(s.path) is LithoSettings.shared(str(tmp_path / "." / "l.json"))

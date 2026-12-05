@@ -1,4 +1,4 @@
-"""Side tabs of the litho window: Stage Positions, Chips and Exposure Schedule."""
+"""Side tabs of the litho window: Chips and Exposure Schedule (and the stage positions' change hub)."""
 from __future__ import annotations
 
 import os
@@ -8,7 +8,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..schedule import (KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure,
                         Operation, dose_readout, format_duration, written_point)
 
-__all__ = ["StagePositionsTab", "PositionsHub", "ChipsTab", "HeightDialog", "ScheduleTab", "OpEditor"]
+__all__ = ["PositionsHub", "ChipsTab", "HeightDialog", "ScheduleTab", "OpEditor"]
 
 STATE_COLORS = {"pending": None, "running": "#fd4", "done": "#5c5", "skipped": "#999", "failed": "#f55",
                 "aborted": "#f95"}
@@ -57,8 +57,8 @@ def _selected_row(table) -> int:
 
 # ====================================================================== stage positions
 class PositionsHub(QtCore.QObject):
-    """Tells every Stage Positions tab that the positions of a settings object changed (the
-    Lithography and the Microscope windows show the same list)."""
+    """Tells everyone showing the stage positions that those of a settings object changed (the
+    microscope's Stage tab edits them; the Lithography window draws them)."""
 
     changed = QtCore.Signal(object)  # the LithoSettings
 
@@ -69,254 +69,6 @@ class PositionsHub(QtCore.QObject):
         if cls._instance is None:
             cls._instance = cls()
         return cls._instance
-
-
-def _here(stage_position, stage_z):
-    """(x, y, z) of the stage now, or an error text."""
-    pos, z = stage_position(), stage_z()
-    if pos is None or z is None:
-        return "the stage position is not known (microscope not connected?)"
-    return float(pos[0]), float(pos[1]), float(z)
-
-
-
-class StagePositionsTab(QtWidgets.QWidget):
-    """Named stage positions: X, Y and ΔZ (µm, relative to the calibration sample's Z; positive
-    away from the gun).  The *Calibration sample* (its Z is Z_cal: 1000 × the schedule's field
-    size's nominal WD) and the *Faraday cup* are always there (replaced, not deleted).  *Go to XYZ*
-    moves to X, Y, Z_cal + ΔZ (the focus stays) – only where a field size is known (:attr:`z_cal`:
-    the Lithography window's schedule; none in the Microscope window).  Saved at once; every tab on
-    the same settings follows."""
-
-    changed = QtCore.Signal()
-    gotoRequested = QtCore.Signal(float, float, object, object)  # SCS µm, Z µm (None: keep Z), WD mm (always None)
-
-    def __init__(self, settings, stage_position=None, stage_z=None, wd=None, parent=None):
-        super().__init__(parent)
-        self.settings = settings
-        self.stage_position = stage_position or (lambda: None)  # () -> (x, y) | None
-        self.stage_z = stage_z or (lambda: None)  # () -> z µm | None
-        self.wd = wd or (lambda: None)  # () -> the column's WD (mm) | None
-        self.z_cal = lambda: None  # () -> Z_cal of the field size in use (µm) | None: none (ΔZ not known)
-        self.field_size = lambda: ""  # () -> the name of the field size in use ("": none)
-        self.table = _table(["Name", "X (µm)", "Y (µm)", "ΔZ (µm)", "Note"])
-        self.table.itemChanged.connect(self._edited)
-        self.table.itemSelectionChanged.connect(self._sync_buttons)
-        self.l_cal = QtWidgets.QLabel()
-        self.l_cal.setWordWrap(True)
-        self.msg = QtWidgets.QLabel()
-        self.msg.setWordWrap(True)
-        b_cur = QtWidgets.QPushButton("Add current stage")
-        b_cur.setToolTip("a new position at the stage's X, Y; ΔZ from the stage Z against the calibration sample's")
-        b_cur.clicked.connect(self.add_current)
-        b_add = QtWidgets.QPushButton("Add…")
-        b_add.clicked.connect(self.add_manual)
-        self.b_replace = QtWidgets.QPushButton("Replace with current")
-        self.b_replace.setToolTip("the selected position becomes the stage's X, Y and ΔZ now (the calibration "
-                                  "sample: X, Y only – its Z is Z_cal)")
-        self.b_replace.clicked.connect(self.replace_selected)
-        self.b_del = QtWidgets.QPushButton("Delete")
-        self.b_del.clicked.connect(self.delete_selected)
-        self.b_go = QtWidgets.QPushButton("Go to XYZ")
-        self.b_go.setToolTip("move the stage to the selected X, Y and Z_cal + ΔZ (the schedule's field size); "
-                             "the focus stays")
-        self.b_go.clicked.connect(lambda: self._goto(True))
-        self.b_go_xy = QtWidgets.QPushButton("Go to XY")
-        self.b_go_xy.setToolTip("move the stage to the selected X, Y; Z and the focus stay")
-        self.b_go_xy.clicked.connect(lambda: self._goto(False))
-        # the list (and its notes) on the left, the buttons in a column on the right
-        left = QtWidgets.QVBoxLayout()
-        left.addWidget(self.table, 1)
-        left.addWidget(self.l_cal)
-        left.addWidget(self.msg)
-        col = QtWidgets.QVBoxLayout()
-        col.setSpacing(3)
-        for b in (self.b_go, self.b_go_xy, None, b_cur, b_add, self.b_replace, None, self.b_del):
-            if b is None:
-                col.addSpacing(6)
-            else:
-                col.addWidget(b)
-        col.addStretch(1)
-        lay = QtWidgets.QHBoxLayout(self)
-        lay.addLayout(left, 1)
-        lay.addLayout(col)
-        PositionsHub.instance().changed.connect(self._hub_changed)
-        self.refresh()
-
-    def _hub_changed(self, settings) -> None:
-        if settings is self.settings:
-            sel = _selected_row(self.table)
-            self.refresh()
-            if 0 <= sel < self.table.rowCount():
-                self.table.selectRow(sel)
-            self.changed.emit()
-
-    def refresh(self) -> None:
-        self.table.blockSignals(True)
-        try:
-            self.table.setRowCount(len(self.settings.stage_positions))
-            for r, p in enumerate(self.settings.stage_positions):
-                dz = "0 (reference)" if p.role == "calibration" else ("" if p.dz is None else f"{p.dz:+.1f}")
-                vals = (p.name, f"{p.x:.2f}", f"{p.y:.2f}", dz, p.note)
-                for c, v in enumerate(vals):
-                    it = QtWidgets.QTableWidgetItem(v)
-                    if p.fixed and c == 0:
-                        f = it.font()
-                        f.setBold(True)
-                        it.setFont(f)
-                        it.setToolTip("always kept (Replace with current, not deleted)")
-                    if c == 3 and p.role == "calibration":
-                        it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
-                    elif c == 3 and p.dz is None:
-                        it.setBackground(QtGui.QColor("#622"))
-                        it.setToolTip("no ΔZ: Replace with current")
-                    self.table.setItem(r, c, it)
-        finally:
-            self.table.blockSignals(False)
-        cal = self.settings.calibration
-        zc = self.z_cal()
-        if zc is None:
-            self.l_cal.setText(f"{cal.name}: ΔZ against Z_cal of a field size – none here (Go to XY only)")
-            self.l_cal.setStyleSheet("color:#9aa")
-        else:
-            self.l_cal.setText(f"{cal.name}: Z_cal {zc:.1f} µm (field size {self.field_size()})")
-            self.l_cal.setStyleSheet("")
-        self._sync_buttons()
-
-    def _sync_buttons(self) -> None:
-        p = self._selected()
-        for b in (self.b_replace, self.b_go_xy):
-            b.setEnabled(p is not None)
-        self.b_del.setEnabled(p is not None and not p.fixed)
-        self.b_go.setEnabled(p is not None and self.settings.z_of(p, self.z_cal()) is not None)
-
-    def _selected(self):
-        r = _selected_row(self.table)
-        return self.settings.stage_positions[r] if 0 <= r < len(self.settings.stage_positions) else None
-
-    def _save(self, text: str = "") -> None:
-        try:
-            self.settings.save()
-            self.msg.setText(text)
-            self.msg.setStyleSheet("")
-        except OSError as e:
-            self.msg.setText(f"not saved: {e}")
-            self.msg.setStyleSheet("color:#f66")
-        PositionsHub.instance().changed.emit(self.settings)  # this tab and the others refresh
-
-    def _error(self, text: str) -> None:
-        self.msg.setText(text)
-        self.msg.setStyleSheet("color:#f66")
-
-    def _edited(self, item) -> None:
-        r, c = item.row(), item.column()
-        p = self.settings.stage_positions[r]
-        txt = item.text().strip()
-        try:
-            if c == 0:
-                if not txt:
-                    raise ValueError("a stage position needs a name")
-                if txt != p.name and self.settings.find(txt) >= 0:
-                    raise ValueError(f"a stage position named {txt!r} exists already")
-                p.name = txt
-            elif c in (1, 2):
-                v = float(txt)
-                if c == 1:
-                    p.x = v
-                else:
-                    p.y = v
-            elif c == 3:
-                if p.role != "calibration":
-                    p.dz = float(txt) if txt else None
-            else:
-                p.note = txt
-        except ValueError as e:
-            self.refresh()
-            return self._error(str(e))
-        self._save("saved")
-
-    def add(self, name: str, x: float, y: float, dz: float | None = None) -> None:
-        try:
-            self.settings.add_position(name, x, y, dz)
-        except ValueError as e:
-            return self._error(str(e))
-        self._save(f"added {name!r}")
-        self.table.selectRow(len(self.settings.stage_positions) - 1)
-
-    def add_current(self, name: str | None = None) -> None:
-        here = _here(self.stage_position, self.stage_z)
-        if isinstance(here, str):
-            return self._error(here)
-        if name is None:
-            name, ok = QtWidgets.QInputDialog.getText(self, "Stage position", "Name:",
-                                                      text=self.settings.unique_name())
-            if not ok:
-                return
-        x, y, z = here
-        self.add(name, x, y, self.settings.dz_here(z, self.z_cal()))
-
-    def replace_selected(self, confirm: bool = True) -> None:
-        p = self._selected()
-        if p is None:
-            return
-        here = _here(self.stage_position, self.stage_z)
-        if isinstance(here, str):
-            return self._error(here)
-        x, y, z = here
-        if p.role == "calibration":
-            what = "its Z stays Z_cal (from the field size)"
-        else:
-            dz = self.settings.dz_here(z, self.z_cal())
-            what = "ΔZ kept (no field size here)" if dz is None else f"ΔZ {dz:+.1f} µm"
-        if confirm and QtWidgets.QMessageBox.question(
-                self, "Stage position", f"Replace {p.name!r} with the stage now: ({x:.2f}, {y:.2f}) µm, {what}?") \
-                != QtWidgets.QMessageBox.Yes:
-            return
-        r = _selected_row(self.table)
-        self.settings.replace_position(p.name, x, y, z, self.z_cal())
-        self._save(f"{p.name!r}: ({x:.2f}, {y:.2f}) µm, {what}")
-        self.table.selectRow(r)
-
-    def add_manual(self) -> None:
-        d = QtWidgets.QDialog(self)
-        d.setWindowTitle("Stage position")
-        f = QtWidgets.QFormLayout(d)
-        name = QtWidgets.QLineEdit(self.settings.unique_name())
-        x, y = _spin(0, 0, 1e6, 2), _spin(0, 0, 1e6, 2)
-        dz = _spin(0, -1e6, 1e6, 1)
-        dz.setToolTip("Its Z relative to the calibration sample's (µm, positive away from the gun)")
-        f.addRow("Name", name)
-        f.addRow("X", x)
-        f.addRow("Y", y)
-        f.addRow("ΔZ", dz)
-        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        bb.accepted.connect(d.accept)
-        bb.rejected.connect(d.reject)
-        f.addRow(bb)
-        if d.exec() == QtWidgets.QDialog.Accepted:
-            self.add(name.text(), x.value(), y.value(), dz.value())
-
-    def delete_selected(self) -> None:
-        p = self._selected()
-        if p is None:
-            return
-        try:
-            self.settings.delete_position(p.name)
-        except ValueError as e:
-            return self._error(str(e))
-        self._save(f"deleted {p.name!r}")
-
-    def _goto(self, xyz: bool) -> None:
-        p = self._selected()
-        if p is None:
-            return
-        z = None
-        if xyz:
-            z = self.settings.z_of(p, self.z_cal())
-            if z is None:
-                return self._error(f"{p.name!r}: Z not known (" + ("no field size here"
-                                   if self.z_cal() is None else "no ΔZ: Replace with current") + ")")
-        self.gotoRequested.emit(p.x, p.y, z, None)
 
 
 # ====================================================================== chips

@@ -93,7 +93,7 @@ class Condition:
 class FieldCalConfig:
     """How to calibrate (the Field calibration dialog; kept in the litho settings)."""
 
-    position: str = ""  # the named stage position (its X, Y and ΔZ), with a feature with structure
+    position: str = ""  # the named stage position (its X, Y; at Z_cal), with a feature with structure
     pattern: str = "grid"  # grid (3 × 3) | cross (5)
     step_fraction: float = 0.3  # stage shift d / field
     image_fraction: float = 0.8  # scan width / field

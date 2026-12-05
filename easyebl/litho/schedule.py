@@ -1117,8 +1117,6 @@ def position_problem(name: str, positions: dict, what: str) -> str | None:
         return f"no stage position named {name!r} for the {what}"
     if getattr(p, "role", "") == "calibration":
         return calibration_problem(p)
-    if getattr(p, "dz", None) is None:
-        return f"the stage position {name!r} has no ΔZ (Replace it with the current stage)"
     return None
 
 

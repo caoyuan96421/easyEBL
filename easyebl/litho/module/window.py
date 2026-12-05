@@ -1,7 +1,7 @@
-"""The Lithography window: stage view (SCS with the chips and their fields), Stage Positions, Chips
-and Exposure Schedule tabs, calibration and alignment status.
+"""The Lithography window: stage view (SCS with the chips and their fields, the stage positions of
+the microscope's Stage tab), Chips and Exposure Schedule tabs, calibration and alignment status.
 
-Opened from the easyEBL menu (Open → Lithography).  The window works through a
+Hosted by the easyEBL main window (its Lithography tab).  The window works through a
 :class:`~easyebl.litho.runner.LithoHardware`: :class:`~.hardware.BackendHardware` on the
 easyEBL backend, or :class:`~easyebl.litho.runner.SimulatedHardware` (tests, demos).
 """
@@ -27,7 +27,7 @@ from .beamcal_window import BeamCalWindow
 from .dialogs import FieldCalSetupDialog, FieldSizesDialog, MoveFieldsDialog, MoveStageDialog, StageAxesDialog
 from .fieldcal_window import FieldCalWindow
 from .hardware import GuiBridge
-from .tabs import ChipsTab, HeightDialog, PositionsHub, ScheduleTab, StagePositionsTab
+from .tabs import ChipsTab, HeightDialog, PositionsHub, ScheduleTab
 from .view import StageView, snap_targets
 
 __all__ = ["LithoWindow"]
@@ -91,11 +91,8 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(self.view)
 
         # --- side tabs
-        self.tab_positions = StagePositionsTab(self.settings, self.hw.stage_position, self.hw.stage_z, self._wd)
-        self.tab_positions.z_cal = self.z_cal  # the schedule's field size
-        self.tab_positions.field_size = lambda: self.schedule.field_size
-        self.tab_positions.changed.connect(self._positions_changed)
-        self.tab_positions.gotoRequested.connect(self.goto_stage)
+        # the stage positions are edited in the microscope's Stage tab (the same settings)
+        PositionsHub.instance().changed.connect(self._hub_changed)
         self.tab_chips = ChipsTab()
         self.tab_chips.stage_position = self.hw.stage_position
         self.tab_chips.alignment = self._chip_status
@@ -135,7 +132,6 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.tab_schedule.pauseRequested.connect(self.pause)
         self.tab_schedule.abortRequested.connect(self.abort)
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self.tab_positions, "Stage Positions")
         self.tabs.addTab(self.tab_chips, "Chips")
         self.tabs.addTab(self.tab_schedule, "Exposure Schedule")
         self.tabs.setCurrentWidget(self.tab_schedule)
@@ -246,13 +242,10 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.a_as_sem.setCheckable(True)
         self.a_as_sem.setChecked(True)
         self.a_as_sem.toggled.connect(lambda on: self._orient())
-        m.addAction(self.side_dock.toggleViewAction())
-        m.addAction(self.log_dock.toggleViewAction())
 
         m = mb.addMenu("St&age")
         act(m, "Move stage…", lambda: self.move_stage_dialog())
         act(m, "Go to the selected step's first field", self.goto_selected_field)
-        act(m, "Add the stage position to Stage Positions…", self.tab_positions.add_current)
         m.addSeparator()
         act(m, "Sample stages…", lambda: self.sample_stages_dialog())
         act(m, "Stage settings…", self.edit_axes)
@@ -604,6 +597,10 @@ class LithoWindow(QtWidgets.QMainWindow):
         for i, w in ws:
             self.log(f"validate: step {i + 1}: {w}")
         return ws
+
+    def _hub_changed(self, settings) -> None:
+        if settings is self.settings:
+            self._positions_changed()
 
     def _positions_changed(self):
         self.view.set_stage_positions(self.settings.stage_positions)

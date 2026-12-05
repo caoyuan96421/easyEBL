@@ -64,14 +64,15 @@ window of the program, which runs in the foreground:
   - *SEM*: Run / Stop, Single, Capture, Record, Full FoV, **A. F.** (Autofocus: fine / coarse / with
     stigmation in its menu), **A. Stig** (Auto stigmation), **A. G. A.** (Auto gun alignment, the SEM's AGA;
     the full names in the tool tips), **Auto C/B** (the SEM's ABC), Crosshair, Scan line, Field inset,
-    **Corrected View**, Advanced…, Full screen;
+    **Corrected View**, Advanced…;
   - *EDS*: the electron-image tools Pan, Point, Rectangle, Ellipse, Line, Map area;
   - *Lithography*: Zoom to pattern, Move pattern, Move stage, Show Stage, Color by Field, Color by
     Dose, Writing order, Show dots.
-* **Left – the microscope**: *Column* (one HV ON / OFF button, exposure field size and
-  magnification, focus and stigmator, beam current, SEM display), *Stage* (STOP ALL AXES,
-  position – X / Y / Z on one row, R / T on the next –, jog, and the lithography's **Stage
-  positions**: the list on the left, ΔZ, Go to in a column on the right) and the **beam
+* **Left – the microscope**: *Column* (one setting per line: Acceleration with HV ON / OFF,
+  Magnification, Focus (WD), Stigmation X and Y, Beam Preset… and Auto Gun Alignment; under the
+  *Advanced* rollout coarse / fine focus, contrast / brightness, scan, detector, beam coarse / fine
+  and Freeze), *Stage* (STOP ALL AXES, one readout per axis, and the **stage positions**:
+  Calibration Position, Faraday Cup and your own, each *(x, y)* with Set and Goto) and the **beam
   monitor** (its settings on the left, the screen on the right; the scan monitor described below).
 * **Right – the active tab's settings**: SEM scan / capture / image / field of view / column; EDS acquire /
   map / composition with the **Data Manager** under them; lithography chips and exposure schedule.
@@ -459,25 +460,31 @@ S-3000. On top of it:
   (`microscope/coupling.py`) keeps the DAQ field at `K / magnification` (the global field calibration,
   see the SEM window); zooming keeps the scan's share of the field.  EDS takes the
   SEM's kV as the nominal beam energy, and spectra and images carry the column and stage readbacks.
-* The window: HV, the lithography's **exposure field size** (see *Lithography*), magnification,
-  focus / WD, stigmator, condenser and SEM display on the left.  On
-  the right is a compact stage panel:
+* The side bar's **Column** tab: one setting per line – Acceleration (kV, with the HV ON / OFF
+  button), Magnification (the combo box shows and sets it), Focus (WD), Stigmation X, Stigmation Y,
+  then Beam Preset… and Auto Gun Alignment; the **Advanced** rollout (remembered) holds coarse /
+  fine focus, contrast / brightness, scan, detector, beam coarse / fine (condenser) and Freeze.
+  *Read SEM in background* is in the Hardware menu.  The **Stage** tab:
   - **STOP ALL** (also *Esc*);
-  - the line showing who drives the stage;
-  - a digital readout of X, Y, Z, R and T (double-click a value to move that axis to / by a value;
-    a value turns orange while its axis moves, red on a limit or fault);
-  - the X/Y/Z/R/T jogs, with the step sizes and the X/Y approach beside them;
-  - the lithography's **Stage positions** (the same list and buttons as the Lithography window's
-    Stage Positions tab: X, Y, ΔZ; see *Lithography*);
-  - the raw TX/RX log.
+  - one large readout per line for X, Y, Z, R and T (double-click a value to move that axis to /
+    by a value; a value turns orange while its axis moves, red on a limit or fault), with Read
+    now, Auto-read and the X/Y approach under them;
+  - the **stage positions**, one per line: *Calibration Position* and *Faraday Cup* with
+    *(x, y)*, **Set** (the stage's X, Y now; asks first) and **Goto** (X, Y; Z and the focus
+    stay), then your own from **Add Custom Location** (Custom1, Custom2, … at the stage's X, Y)
+    with Set, Goto, **Rename** and **Delete**.  X, Y only – no Z is kept.  Saved at once in
+    `litho.json`; the Lithography plot draws them.
+
+  When the microscope link fails, the raw TX/RX port traffic and the last jobs are written to
+  `%APPDATA%\easyEBL\linklogs\link_<time>.log` (a line in the messages names the file).
 
   On the real instrument, HV switching, the automatic routines and moves ask for confirmation.  The
-  SEM's own routine left in the window is **Auto gun alignment** (`AGA ON`, in the beam current
-  group; also in the SEM toolbar).  HV is one button: *HV ON* while off.  The voltage box has no Set button: while HV is on it shows
+  SEM's own routine left in the window is **Auto Gun Alignment** (`AGA ON`, beside Beam Preset…;
+  also in the SEM toolbar).  HV is one button: *HV ON* while off.  The voltage box has no Set button: while HV is on it shows
   the SEM's voltage and Enter (or leaving the box) sets a new one; while HV is off a change is only
   kept, and HV ON switches on at it (at start: **30 kV** unless HV is already on), *HV OFF* while on; the
-  emission current is shown in µA.  Auto focus and stigma are in the SEM imaging window.  The SEM's own scan mode is read back (`R SCAN`: answered by the S-3000
-  although its manual does not list it) and shown in the display group.
+  emission current (µA) is in the button's tooltip.  Auto focus and stigma are in the SEM imaging window.  The SEM's own scan mode is read back (`R SCAN`: answered by the S-3000
+  although its manual does not list it) and shown under Advanced.
 * **Beam presets** (*Beam presets…* in the toolbar or *Presets…* in the beam group): any number of
   named settings of beam 1 coarse / fine, stigmator X / Y and contrast / brightness.  *Save current…*
   reads the six values fresh from the SEM; *Recall* (or double-click) sends them, after checking all
@@ -528,7 +535,7 @@ stay.
 The status bar shows the selected chip's alignment, the schedule's field size (its magnification
 and Z), the WD now, the beam and field calibrations of the field size, and the last field's map.
 
-### Field sizes and focus (WD2, ΔZ)
+### Field sizes and focus (WD2)
 
 The stage Z is not accurate enough, and there is no height sensor, to focus with Z, and the WD
 (from the focus) is nominal.  So the stage Z stays at the field size's **Z_cal** on every chip and
@@ -544,9 +551,9 @@ the **focus** does the rest:
    while you **focus and stigmate by hand** (*Continue* / *Abort*; do not move Z) – also when it uses
    a stored calibration.  When the magnification or Z will change, *Run* asks first.  A run from a
    later step sets the column the same way (no focus prompt) before it skips the fixed steps.
-2. **Z_cal** needs no recording: it comes from the schedule's field size.  Every ΔZ is against it;
-   *Go to XYZ* (Lithography window) moves to Z_cal + ΔZ, the focus stays.  The Microscope window
-   has no field size: its Stage positions go to X / Y only.
+2. **Z_cal** needs no recording: it comes from the schedule's field size.  Stage positions are
+   X, Y only; *Goto* (Stage tab) moves X, Y, and the lithography's own moves to a position
+   (calibration sample, field calibration, Faraday cup) go to its X, Y at Z_cal.
 3. **WD2**: go to the chip, focus on the corner / first alignment mark with the stage at Z_cal, and
    record it in the chip's *Height…* dialog – one WD2 for the chip, or WD2x at ≥ 3 points for a
    plane (a least-squares plane in chip coordinates; each field's WD from it at its centre).
@@ -570,9 +577,7 @@ the magnification the column is at; otherwise it is dashed, labelled *FoV (infer
 the field calibration of the closest magnification (the stage axes when there is none).
 
 During a run the stage moves in X and Y only; after it reaches a field centre the focus is set to
-the chip's WD there (WD2, or the plane).  Stage positions store **ΔZ** (µm, relative to Z_cal;
-positive moves the stage away from the gun).  Replacing the calibration sample (*Replace with
-current*) takes its X, Y only (its Z is Z_cal).  A Z move to a stage position larger than *largest Z move* (Schedule settings,
+the chip's WD there (WD2, or the plane).  A Z move larger than *largest Z move* (Schedule settings,
 default 2 mm) or a Z below 0 fails before the stage moves.
 
 ### Coordinates
@@ -685,7 +690,7 @@ the beam current in force (a Measure beam current step after it gives the new on
     marked on the SEM image (a yellow ring).
 * **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a
   schedule, at the schedule's field size (its magnification and Z set first), at a chosen stage
-  position with a structured feature (Z_cal + ΔZ; the focus stays): a reference image, then one at each of a 3 × 3 grid (or 5-point
+  position with a structured feature (its X, Y at Z_cal; the focus stays): a reference image, then one at each of a 3 × 3 grid (or 5-point
   cross) of stage shifts of ±30 % of the field; the images are de-noised (Gaussian, 2.5 px) and
   flattened (a wide blur subtracted), matched by partially whitened phase correlation (sub-pixel;
   quality: the peak-to-sidelobe ratio), and an image far off the others is left out of the fit;
@@ -703,7 +708,7 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 ### Stage
 
 - X and Y always end travelling in + by at least the *X/Y approach* distance (default 50 µm;
-  Microscope window, Jog), to clear the backlash.  Every move then waits until each moved axis
+  Stage tab, beside Auto-read), to clear the backlash.  Every move then waits until each moved axis
   reads within tolerance of its setpoint (X / Y / Z 0.5 µm, R / T 0.01°).
 - Every stage move of the lithography (schedule, calibrations, *Go to*) shows the modal *Stage
   moving* dialog (live positions, STOP); a move already in progress is waited for first, and
@@ -713,15 +718,9 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 
 ### Tabs
 
-* **Stage Positions**: named positions X, Y and **ΔZ**: *Add current stage*, *Add…*, *Replace
-  with current* (the selected one becomes the stage now; the calibration sample: X, Y), *Go to XYZ*
-  (X, Y, Z_cal + ΔZ of the schedule's field size; the focus stays), *Go to XY*,
-  *Delete*.  *Calibration sample* and *Faraday cup* are always in the list (replaced, not
-  deleted).  A position without ΔZ (from an older file, which stored H or Z) is shown red.  The
-  same list is in the Microscope window (no field size there: *Go to XY* only, *Replace* keeps the
-  ΔZ); both follow every change.
-  Saved in `%APPDATA%\easyEBL\litho.json` (`EASYEBL_LITHO_SETTINGS` overrides) with the field
-  sizes and the calibrations (not Z_cal).  Below the list: Z_cal of the schedule's field size.
+* The stage positions are edited in the microscope's **Stage** tab (see *Microscope*); the plot
+  draws them and follows every change.  Saved in `%APPDATA%\easyEBL\litho.json`
+  (`EASYEBL_LITHO_SETTINGS` overrides) with the field sizes and the calibrations.
 * **Chips**: name, the nominal stage position of the CCS origin, **Rotation** (mrad), **Scale** and
   **Shear** (mrad) – the chip's map on the stage beyond the stage axes, typed for a first alignment by
   eye: the plot, the field targets and the marker predictions follow at once (saved with the

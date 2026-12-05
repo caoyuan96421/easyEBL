@@ -823,8 +823,6 @@ class EDSWindow(QtWidgets.QMainWindow):
         m.addSeparator()
         m.addAction("Export quantification (CSV)…", self.export_quant)
         m.addAction("Save electron image…", self.save_image)
-        m.addSeparator()
-        m.addAction("Close", self.close)
         m = mb.addMenu("&Tools")
         m.addAction("Energy calibration…", self.open_calibration)
         m.addAction("Pulse processor…", self.open_processor)

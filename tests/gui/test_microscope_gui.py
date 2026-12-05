@@ -36,14 +36,29 @@ def test_microscope_window(qtbot, bundle):
     w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False)
     qtbot.addWidget(w)
     w.show()
-    qtbot.waitUntil(lambda: w.l_mag.text() == "×1k" and "20 kV" in w.l_hv.text(), timeout=3000)
+    qtbot.waitUntil(lambda: w.mag_combo.currentText() == "×1k" and w.hv_set.value() == 20.0
+                    and w.b_hv.text() == "HV OFF", timeout=3000)
+    # one setting per line; the rarer ones under Advanced (closed at first, remembered)
+    assert not w.adv.isVisibleTo(w) and not bundle.settings.column_advanced
+    w.b_adv.setChecked(True)
+    assert w.adv.isVisibleTo(w) and bundle.settings.column_advanced
+    assert not hasattr(w, "b_mag_up") and not hasattr(w, "l_hv")
     assert "CONNECTED" in w.l_link.text() and w.dro["X"].text() not in ("", "—")
     # SEM settings from the controls
     w.mag_combo.setCurrentIndex(w.mag_combo.findData(5000))
     w.mag_combo.activated.emit(w.mag_combo.currentIndex())
     w.cont.setValue(1234)
     qtbot.waitUntil(lambda: bundle.sem.magnification() == 5000 and bundle.sem.state["contrast"] == 1234, timeout=5000)
-    qtbot.waitUntil(lambda: w.l_mag.text() == "×5k", timeout=2000)
+    qtbot.waitUntil(lambda: w.mag_combo.currentText() == "×5k", timeout=2000)
+    # a magnification the SEM reports but the list lacks (unknown here) shows as its placeholder
+    bundle.link.session.simulator.sem["MAG"] = "?"
+    bundle.sem.refresh(("MAG",)).result(5)
+    qtbot.waitUntil(lambda: w.mag_combo.currentIndex() == -1 and w.mag_combo.placeholderText() == "×—",
+                    timeout=2000)
+    bundle.link.session.simulator.sem["MAG"] = "5k"
+    w.mag_combo.setCurrentIndex(w.mag_combo.findData(5000))
+    w.mag_combo.activated.emit(w.mag_combo.currentIndex())
+    qtbot.waitUntil(lambda: w.mag_combo.currentText() == "×5k", timeout=2000)
     w.hv_set.setValue(12.5)
     w.hv_set.editingFinished.emit()  # Enter: HV is on, sent
     qtbot.waitUntil(lambda: bundle.sem.state.get("hv_setpoint_kv") == 12.5, timeout=3000)
@@ -56,12 +71,12 @@ def test_microscope_window(qtbot, bundle):
     assert len(bundle.link.session.simulator.received) == n_sent + 1  # only the R FOCUS C read
     # stage: the SEM PC has it (#STAGE OFF) between moves; no enable button any more
     sim = bundle.link.session.simulator
-    assert sim.sem["STAGE"] == "OFF" and not bundle.stage.busy and w.g_jog.isEnabled()
-    assert not hasattr(w, "b_enable")
+    assert sim.sem["STAGE"] == "OFF" and not bundle.stage.busy and w.positions.b_add.isEnabled()
+    assert not hasattr(w, "b_enable") and not hasattr(w, "g_jog") and not hasattr(w, "jog")
     x0 = bundle.stage.positions["X"]
     assert w.dro["X"].text() == f"{x0:,.1f}"
-    w.jog("X", +1)  # default jog step 100 µm
-    qtbot.waitUntil(lambda: abs(bundle.stage.positions["X"] - (x0 + w.jog_um.value())) <= 0.5, timeout=10000)
+    w.move({"X": 100.0}, relative=True, confirm=False)
+    qtbot.waitUntil(lambda: abs(bundle.stage.positions["X"] - (x0 + 100.0)) <= 0.5, timeout=10000)
     qtbot.waitUntil(lambda: not bundle.stage.busy and w.motion_enabled, timeout=5000)  # S2, #STAGE OFF
     # double-click on the Y readout: move to a position
     qtbot.mouseDClick(w.dro["Y"], QtCore.Qt.LeftButton)
@@ -88,10 +103,11 @@ def test_microscope_window(qtbot, bundle):
     d.val.setValue(3000.0)
     d.accept()
     qtbot.waitUntil(lambda: bundle.stage.moving, timeout=5000)
-    qtbot.waitUntil(lambda: not w.g_jog.isEnabled(), timeout=2000)
+    qtbot.waitUntil(lambda: not w.positions.b_add.isEnabled()
+                    and not w.positions.rows["Faraday cup"]["goto"].isEnabled(), timeout=2000)
     assert w.move({"X": 10}, relative=True) is None and w.open_move_dialog("X") is None
     qtbot.waitUntil(lambda: not bundle.stage.busy and sim.sem["STAGE"] == "OFF", timeout=20000)
-    qtbot.waitUntil(lambda: w.g_jog.isEnabled(), timeout=2000)
+    qtbot.waitUntil(lambda: w.positions.b_add.isEnabled(), timeout=2000)
     # stage auto-read on / off (stored)
     w.cb_poll.setChecked(True)
     assert bundle.stage.polling and bundle.settings.stage_polling is True
@@ -104,9 +120,7 @@ def test_microscope_window(qtbot, bundle):
     assert bundle.sem.polling and bundle.settings.sem_polling is True
     w.sem_poll.setChecked(False)
     assert not bundle.sem.polling and bundle.settings.sem_polling is False
-    # raw port log
-    w._raw_tabs.setCurrentIndex(1)
-    assert "TX" in w.raw.toPlainText() and "MAG" in w.raw.toPlainText()
+    assert not hasattr(w, "raw")  # the port traffic goes to a file when the link fails
     w.close()
 
 
@@ -281,47 +295,47 @@ def test_auto_gun_alignment_button(qtbot, bundle, monkeypatch):
     w.close()
 
 
-def test_stage_positions_in_the_microscope_window(qtbot, bundle):
-    """The Lithography window's Stage Positions, in the Microscope window: the same list (shared settings); ΔZ
-    against Z_cal of a field size – the Lithography window's schedule's; none in the Microscope window (Go to XY
-    only, Replace keeps the ΔZ).  No field size selector, no WD1."""
-    from easyebl.litho.module.tabs import StagePositionsTab
+def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
+    """The stage positions, one per line: the calibration sample and the Faraday cup (Set, Goto), then
+    the user's own (Set, Goto, Rename, Delete).  X, Y only; saved at once in the shared settings."""
+    from PySide6 import QtWidgets
+
+    from easyebl.litho.module.tabs import PositionsHub
     from easyebl.litho.settings import LithoSettings
     from easyebl.microscope.gui import MicroscopeWindow
 
-    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False)
+    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False, confirm=False)
     qtbot.addWidget(w)
     shared = LithoSettings.shared()
-    pt = w.positions_tab
-    assert pt.settings is shared and not hasattr(w, "field_size") and not hasattr(w, "select_field_size")
-    litho = StagePositionsTab(shared, pt.stage_position, pt.stage_z)  # as in the Lithography window: Z_cal of its
-    # schedule's field size
-    litho.z_cal = lambda: 11000.0
-    litho.field_size = lambda: "250 µm"
-    qtbot.addWidget(litho)
-    x, y, z = (bundle.stage.positions[k] for k in ("X", "Y", "Z"))
-    litho.refresh()
-    assert "Z_cal 11000.0 µm (field size 250 µm)" in litho.l_cal.text() and "WD1" not in litho.l_cal.text()
-    pt.refresh()
-    assert "none here" in pt.l_cal.text() and pt.b_go.isHidden()
-    litho.add_current("Cup")
-    p = shared.positions()["Cup"]
-    assert (p.x, p.y) == pytest.approx((x, y)) and p.dz == pytest.approx(z - 11000.0)
-    assert pt.table.rowCount() == 3 and pt.table.item(2, 0).text() == "Cup"
-    assert LithoSettings.load(shared.path).positions()["Cup"] == p  # saved
-    moves, wds = [], []
+    pp = w.positions
+    assert pp.settings is shared
+    assert [r["label"].text() for r in pp.rows.values()] == ["Calibration Position:", "Faraday Cup:"]
+    assert set(pp.rows["Faraday cup"]) == {"label", "value", "set", "goto"}  # no Rename / Delete
+    x, y = bundle.stage.positions["X"], bundle.stage.positions["Y"]
+    hub = []
+    PositionsHub.instance().changed.connect(lambda st: hub.append(st))
+    # Set: the stage's X, Y
+    pp.rows["Faraday cup"]["set"].click()
+    assert (shared.faraday.x, shared.faraday.y) == pytest.approx((x, y)) and hub[-1] is shared
+    assert pp.rows["Faraday cup"]["value"].text() == f"({x:.1f}, {y:.1f})"
+    assert LithoSettings.load(shared.path).faraday == shared.faraday  # saved
+    # Add Custom Location: Custom1, Custom2 at the stage's X, Y, with Rename / Delete
+    pp.b_add.click()
+    pp.b_add.click()
+    assert list(pp.rows)[2:] == ["Custom1", "Custom2"] and set(pp.rows["Custom1"]) >= {"rename", "delete"}
+    pp.rename("Custom1", "Grid")
+    assert list(pp.rows)[2:] == ["Grid", "Custom2"] and pp.rows["Grid"]["label"].text() == "Grid:"
+    pp.rename("Grid", "Custom2")  # taken
+    assert "exists already" in pp.msg.text() and "Grid" in shared.positions()
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getText", lambda *a, **k: ("Spot", True))
+    pp.rows["Custom2"]["rename"].click()
+    assert "Spot" in shared.positions()
+    # Goto: X, Y only (Z and the focus stay)
+    moves = []
     w.move = lambda targets, relative=False, confirm=None: moves.append((targets, relative)) or object()
-    w._call = lambda fn, *a, what="": wds.append((fn.__name__, a))
-    pt.table.selectRow(2)
-    pt.b_go_xy.click()
-    assert moves == [({"X": p.x, "Y": p.y}, False)] and not wds  # X / Y only; the focus stays
-    pt.replace_selected(confirm=False)  # no Z_cal here: X, Y updated, ΔZ kept
-    assert shared.positions()["Cup"].dz == pytest.approx(z - 11000.0)
-    # Go to XYZ in the Lithography window: Z_cal + ΔZ, the focus stays
-    got = []
-    litho.gotoRequested.connect(lambda *a: got.append(a))
-    litho.table.selectRow(2)
-    litho.b_go.click()
-    assert got == [(p.x, p.y, pytest.approx(z), None)]
-    litho.delete_selected()
-    assert pt.table.rowCount() == 2
+    pp.rows["Spot"]["goto"].click()
+    assert moves == [({"X": pytest.approx(x), "Y": pytest.approx(y)}, False)]
+    pp.rows["Spot"]["delete"].click()
+    pp.delete("Grid")
+    assert list(pp.rows) == ["Calibration sample", "Faraday cup"]
+    assert [p.name for p in LithoSettings.load(shared.path).stage_positions] == ["Calibration sample", "Faraday cup"]

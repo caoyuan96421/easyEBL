@@ -49,12 +49,11 @@ def win(qtbot, tmp_path):
                            beam_linear=[[1.002, 0.0], [0.0, 0.999]], beam_k=1e-7, grid_at=((2000.0, 2000.0), 60.0),
                            start_z=ZC, magnification=500, wd_mm=WD0)
     settings = LithoSettings.load(str(tmp_path / "litho.json"))
-    settings.replace_position(CAL_NAME, 2000.0, 2000.0, ZC, ZC)  # the grid (Z_cal: 1000 × the nominal 11 mm)
-    settings.replace_position("Faraday cup", 4700.0, 5000.0, ZC + 20.0, ZC)  # a texture there
+    settings.set_position(CAL_NAME, 2000.0, 2000.0)  # the grid (Z_cal: 1000 × the nominal 11 mm)
+    settings.set_position("Faraday cup", 4700.0, 5000.0)  # a texture there
     w = LithoWindow(hw, settings)
     w.ask_on_close = False
     w.schedule.field_size = "250 µm"  # the schedule's field size (Z_cal 11000 µm)
-    w.tab_positions.refresh()
     w._update_status()
     qtbot.addWidget(w)
     w.show()
@@ -196,49 +195,19 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert "Demo chip" not in win.chips
 
 
-def test_stage_positions_dz_and_replace(win, qtbot):
-    from easyebl.litho.module.tabs import StagePositionsTab
+def test_the_stage_positions_are_drawn_and_follow_the_stage_tab(win, qtbot):
+    """No Stage Positions tab here (the microscope's Stage tab edits them); a change there redraws them."""
+    from easyebl.litho.module.tabs import PositionsHub
 
-    pt = win.tab_positions
-    assert [pt.table.item(r, 0).text() for r in range(pt.table.rowCount())] == [CAL_NAME, "Faraday cup"]
-    assert pt.table.item(0, 3).text() == "0 (reference)" and pt.table.item(1, 3).text() == "+20.0"
-    assert pt.l_cal.text() == "Calibration sample: Z_cal 11000.0 µm (field size 250 µm)"
-    assert not hasattr(pt, "b_record")
-    pt.table.selectRow(0)
-    assert not pt.b_del.isEnabled() and pt.b_replace.isEnabled()  # always kept
-    # a position: ΔZ against the calibration sample; Go to XYZ: Z_cal + ΔZ, the focus stays
-    win.hw.wd = 12.0
-    pt.add("Spot", 100.0, 200.0, 30.0)
-    assert LithoSettings.load(win.settings.path).positions()["Spot"] == StagePosition("Spot", 100.0, 200.0, 30.0)
-    pt.table.selectRow(2)
-    pt.b_go.click()
-    qtbot.waitUntil(lambda: win.hw.calls[-1] == ("move", 100.0, 200.0, ZC + 30.0))
-    assert not any(c[0] == "wd" for c in win.hw.calls)
-    pt.b_go_xy.click()
-    qtbot.waitUntil(lambda: win.hw.calls[-1] == ("move", 100.0, 200.0))
-    win.hw.z = ZC + 50.0
-    pt.replace_selected(confirm=False)
-    assert win.settings.positions()["Spot"].dz == 50.0 and pt.table.item(2, 3).text() == "+50.0"
-    # Replace the calibration sample: X, Y only (its Z is Z_cal); the other ΔZ stay
-    pt.table.selectRow(0)
-    win.hw.stage = win.hw.readback = np.array([2010.0, 2000.0])
-    win.hw.z = ZC + 10.0
-    pt.replace_selected(confirm=False)
-    cal = win.settings.calibration
-    assert cal.dz == 0.0 and cal.x == 2010.0 and win.settings.positions()["Spot"].dz == 50.0
-    assert win.settings.faraday.dz == 20.0
-    # a second tab on the settings follows; a position without ΔZ: Go to XYZ off; the fixed ones are not deleted
-    other = StagePositionsTab(win.settings)
-    qtbot.addWidget(other)
-    pt.add("Old", 1.0, 2.0)
-    assert other.table.rowCount() == 4 and other.table.item(3, 0).text() == "Old"
-    other.table.selectRow(3)
-    assert not other.b_go.isEnabled() and other.b_go_xy.isEnabled()
-    other.delete_selected()
-    assert pt.table.rowCount() == 3 and "Old" not in win.settings.positions()
-    other.table.selectRow(1)
-    other.delete_selected()
-    assert pt.table.rowCount() == 3
+    assert not hasattr(win, "tab_positions")
+    assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == ["Chips", "Exposure Schedule"]
+    seen = []
+    win.view.set_stage_positions = lambda ps: seen.append([p.name for p in ps])
+    win.settings.add_position("Spot", 100.0, 200.0)
+    PositionsHub.instance().changed.emit(win.settings)
+    assert seen[-1] == [CAL_NAME, "Faraday cup", "Spot"]
+    PositionsHub.instance().changed.emit(LithoSettings())  # another settings object: ignored
+    assert len(seen) == 1
 
 
 def test_editor_types_chips_and_warnings(win, demo):
@@ -520,7 +489,7 @@ def test_the_focus_by_hand_is_not_kept(win, qtbot):
     _waits(qtbot, lambda: win.beamcal_window).b_accept.click()
     assert win.wait(30)
     assert win.hw.wd == pytest.approx(11.08) and not hasattr(win.settings.calibration, "wd_mm")
-    assert "WD1" not in win.tab_positions.l_cal.text() and "WD1" not in win.l_wd.text()
+    assert "WD1" not in win.l_wd.text()
     assert s[1].config.focus_magnification == 10000
 
 
@@ -1259,11 +1228,11 @@ def _program_setup(w, mag=1000):
     wd = float(mic.sem.working_distance_mm())
     st = w.settings
     st.set_field_sizes(st.field_sizes + [FieldSize("t", mag, z / 1000.0)])  # Z_cal: the stage Z now
-    st.replace_position(CAL_NAME, x, y, z)
+    st.set_position(CAL_NAME, x, y)
     w.schedule.field_size = "t"  # the field size of the window's schedule (a field calibration's too)
     w.hw.ask_focus = lambda text: True  # step 1's focus by hand: "done"
     if "tex" not in st.positions():
-        st.add_position("tex", 300.0, 300.0, 0.0)
+        st.add_position("tex", 300.0, 300.0)
     st.set_beamcal(BeamCalibration(condition=Condition(float(mag), None, wd, "t")))
     _typed_fieldcal(st, w.axes, mag, "t")
     mic.sem.set_magnification(mag).result(30)
@@ -1285,7 +1254,7 @@ def test_litho_runs_on_the_simulated_backend(ui, qtbot, demo):
                  chips=[Chip("A", (300.0, 400.0))])  # 0.08 µC/cm² · (0.5 µm)² / 200 pA = 1 µs
     s[1].reuse = True
     s[2].skip, s[2].current_pa = True, 200.0  # the typed 200 pA
-    w.settings.replace_position("Faraday cup", x + 500.0, y, z, z)  # parked there when the run is done
+    w.settings.set_position("Faraday cup", x + 500.0, y)  # parked there when the run is done
     w.set_schedule(s)
     assert w.run(confirm=False)
     qtbot.waitUntil(lambda: w.runner is None, timeout=180000)
