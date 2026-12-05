@@ -43,7 +43,7 @@ them: the column is set the same way, and a beam calibration of the field size m
 *Measure beam current*: the stage to the Faraday cup's X / Y (Z stays), one image, the cup's
 centre found (:mod:`easyebl.litho.faraday`), the beam parked there and the picoammeter read; the
 Exposures after it calculate their dwell from that current (``dwell = dose · step² / I``).
-When a run finishes the stage goes back to the calibration sample (Z_cal; the focus stays).
+When a run finishes the stage goes to the Faraday cup (X, Y, Z_cal; the focus stays).
 While it runs the GUI locks the column (the Lithography window's ``runLock``): only brightness /
 contrast, ABC and zoom by beam stay free; focus and stigmation too while a focus by hand is asked.
 
@@ -345,6 +345,8 @@ class SimulatedHardware(LithoHardware):
         #: inside it reads *beam_current_a* (outside: nothing)
         self.cup_at = cup_at
         self.beam_current_a = float(beam_current_a)
+        #: (x, y) field µm -> the current there ÷ *beam_current_a* (None: uniform)
+        self.current_profile = None
         self.parked: list = []  # (x, y) µm of each read_beam_current
 
     def stage_axes(self) -> StageAxes:
@@ -473,7 +475,10 @@ class SimulatedHardware(LithoHardware):
         if self.cup_at is None:
             return 0.0
         q = self.beam.to_bcs(np.array([[x_um, y_um]], float)) @ np.linalg.inv(self.B).T + self.stage
-        return self.beam_current_a if bool(self._in_cup(q)[0]) else 0.0
+        if not bool(self._in_cup(q)[0]):
+            return 0.0
+        f = 1.0 if self.current_profile is None else float(self.current_profile(float(x_um), float(y_um)))
+        return self.beam_current_a * f
 
     def ask(self, text):
         self.calls.append(("ask", text))
@@ -555,7 +560,7 @@ class ScheduleRunner:
                  on_event: Callable | None = None, calibration: FieldCalResult | None = None,
                  positions: dict | None = None, stage_tolerance_um: float = 0.5, review: Callable | None = None,
                  beamcals=None, review_beam: Callable | None = None, field_sizes=None,
-                 measured_pa: float | None = None):
+                 measured_pa: float | None = None, measured_map=None):
         self.schedule = schedule
         self.hw = hardware
         self.axes = axes or hardware.stage_axes()
@@ -573,6 +578,9 @@ class ScheduleRunner:
         #: the beam current measured last (pA; kept by the window between runs): used by a run that
         #: skips the fixed steps when its Measure beam current step is not skipped
         self.measured_pa = measured_pa
+        #: the beam current map in force (Map beam current; None: no correction) and the one measured last
+        self.current_map = None
+        self.measured_map = measured_map
         self.field = None
         self.magnification = None
         self.preset = getattr(hardware, "last_preset", None)
@@ -740,17 +748,17 @@ class ScheduleRunner:
         return self.state
 
     def _park(self) -> None:
-        """After a finished run: the stage to the calibration sample (Z_cal); the focus stays.  A
-        failure is only logged."""
-        p = self.cal_position
-        if calibration_problem(p) or self.z_cal is None:
-            self.log("the stage stays: the calibration sample or the field size is not known")
+        """After a finished run: the stage to the Faraday cup (X, Y; Z to Z_cal), so the beam rests in
+        the cup; the focus stays.  A failure is only logged."""
+        p = next((q for q in self.positions.values() if getattr(q, "role", "") == "faraday"), None)
+        if p is None or p.x is None or p.y is None or self.z_cal is None:
+            self.log("the stage stays: the Faraday cup's position or the field size is not known")
             return
         try:
             self.move_stage(p.x, p.y, self.z_cal)
-            self.log(f"stage parked at {p.name!r}")
+            self.log(f"stage parked at the Faraday cup {p.name!r}")
         except Exception as e:  # noqa: BLE001 - the run is done
-            self.log(f"WARNING the stage could not go to {p.name!r}: {type(e).__name__}: {e}")
+            self.log(f"WARNING the stage could not go to the Faraday cup {p.name!r}: {type(e).__name__}: {e}")
 
     def _check_z_cal(self) -> None:
         """The stage must be at Z_cal (chip heights are WDs at that Z)."""
@@ -806,6 +814,9 @@ class ScheduleRunner:
                                     "Measure beam current and type the current there)")
             self.current_pa = float(self.measured_pa)
             self.log(f"the beam current measured last: {self.current_pa:.4g} pA")
+            if meas.map_current and self.measured_map is not None:
+                self.current_map = self.measured_map
+                self.log(f"the beam current map measured last: {self.current_map.describe()}")
         else:
             self.current_pa = float(meas.current_pa) if meas.current_pa > 0 else None
         if first.preset:
@@ -835,6 +846,7 @@ class ScheduleRunner:
             self.preset = op.preset
         if op.preset or i == 0:  # another beam: its current is not known
             self.current_pa = None
+            self.current_map = None
         if i == 0:
             fs = self._need_field_size()
             self._set_column("step 1")  # the focus by hand follows on the calibration sample (Beam calibration)
@@ -852,8 +864,8 @@ class ScheduleRunner:
     def _beam_current(self, i: int, op: BeamCurrentStep) -> str:
         """Measure beam current (see the module docstring); *skip*: the typed current."""
         from ..hal.picoammeter import format_current
-        from .faraday import FaradayCupError, find_cup_centre
 
+        self.current_map = None  # a new current: the map (if any) is measured again
         if op.skip:
             self.current_pa = float(op.current_pa) if op.current_pa > 0 else None
             self.log(f"step {i + 1}: beam current not measured: {op.current_pa:g} pA typed")
@@ -867,21 +879,7 @@ class ScheduleRunner:
         self._check()
         width = float(op.view_um) if op.view_um else float(self.hw.field_um())
         self.log(f"step {i + 1}: imaging {width:.4g} µm" + ("" if op.view_um else " (the full field)"))
-        image, pix = self.hw.capture_image(width, int(op.pixels))
-        self._emit("beam_current_image", index=i, image=image, pixel_um=pix)
-        try:
-            cx, cy = find_cup_centre(image, pix)
-        except FaradayCupError as e:  # not found automatically: the user clicks the cup's centre
-            self.log(f"step {i + 1}: the Faraday cup was not found automatically ({e}): click its centre in the "
-                     "SEM window")
-            req = MarkRequest(f"step {i + 1} Faraday cup", (0.0, 0.0), (float(p.x), float(p.y)), (0.0, 0.0), width,
-                              prompt=f"Step {i + 1}: the Faraday cup was not found automatically – click the centre "
-                                     "of its hole")
-            got = self.hw.measure_marks([req])
-            if not got:
-                raise RunAborted("Faraday cup centre not clicked") from e
-            cx, cy = (float(v) for v in got[0])
-            self.log(f"step {i + 1}: cup centre clicked at ({cx:+.2f}, {cy:+.2f}) µm in the field")
+        cx, cy = self._find_cup(i, width, int(op.pixels), (float(p.x), float(p.y)), (0.0, 0.0), "")
         self._check()
         self.log(f"step {i + 1}: cup centre at ({cx:+.2f}, {cy:+.2f}) µm in the field: beam parked, reading")
         a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
@@ -890,7 +888,82 @@ class ScheduleRunner:
         self.current_pa = a * 1e12
         self.measured_pa = self.current_pa
         self._emit("beam_current", index=i, current_pa=self.current_pa, centre_um=(cx, cy))
-        return f"{format_current(a)} (cup centre {cx:+.2f}, {cy:+.2f} µm)"
+        text = f"{format_current(a)} (cup centre {cx:+.2f}, {cy:+.2f} µm)"
+        if op.map_current:
+            m = self._map_current(i, op, (float(p.x), float(p.y)), (cx, cy), a)
+            text += f"; {m.describe()}"
+        return text
+
+    def _find_cup(self, i: int, width: float, pixels: int, cup: tuple, predicted: tuple, where: str) -> tuple:
+        """(x, y) µm of the Faraday cup's centre in an image *width* wide (the cup's stage position *cup*,
+        expected at *predicted* in the scan): found automatically, else clicked by the user (Esc aborts
+        the run)."""
+        from .faraday import FaradayCupError, find_cup_centre
+
+        image, pix = self.hw.capture_image(width, int(pixels))
+        self._emit("beam_current_image", index=i, image=image, pixel_um=pix)
+        try:
+            return find_cup_centre(image, pix)
+        except FaradayCupError as e:  # not found automatically: the user clicks the cup's centre
+            self.log(f"step {i + 1}: the Faraday cup{where} was not found automatically ({e}): click its centre in "
+                     "the SEM window")
+            req = MarkRequest(f"step {i + 1} Faraday cup{where}", (0.0, 0.0), cup, predicted, width,
+                              prompt=f"Step {i + 1}: the Faraday cup{where} was not found automatically – click the "
+                                     "centre of its hole")
+            got = self.hw.measure_marks([req])
+            if not got:
+                raise RunAborted("Faraday cup centre not clicked") from e
+            cx, cy = (float(v) for v in got[0])
+            self.log(f"step {i + 1}: cup centre clicked at ({cx:+.2f}, {cy:+.2f}) µm in the field")
+            return cx, cy
+
+    def _map_current(self, i: int, op: BeamCurrentStep, stage0: tuple, centre: tuple, a0: float):
+        """Map beam current: the stage moves the cup to an nx × ny grid of the field (through the stage →
+        beam map), a full-field image finds it at each (else a click), the current is read there; the
+        map (against the centre reading *a0*) corrects the following Exposures' dwell."""
+        from ..hal.picoammeter import format_current
+        from .currentmap import CurrentMap
+
+        field = float(self.hw.field_um())
+        b, _ = self.stage_to_beam()
+        binv = np.linalg.inv(b)
+        nx, ny = op.map_n
+        half = 0.5 * op.map_extent * field
+        xs = np.linspace(-half, half, nx)
+        ys = np.linspace(half, -half, ny)  # the top row first
+        pts, ratios, rows = [list(centre)], [1.0], []
+        self.log(f"step {i + 1}: mapping the beam current: {nx} × {ny} points over {100 * op.map_extent:g} % of the "
+                 f"{field:.4g} µm field")
+        k = 0
+        for gy in ys:
+            row = []
+            for gx in xs:
+                k += 1
+                self._check()
+                t = np.array([gx, gy])
+                st = np.asarray(stage0, float) + binv @ (np.asarray(centre, float) - t)  # the cup at t
+                self.move_stage(float(st[0]), float(st[1]))
+                cx, cy = self._find_cup(i, field, op.map_pixels, stage0, (float(gx), float(gy)),
+                                        f" (map point {k}/{nx * ny})")
+                self._check()
+                a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
+                if not a > 0:
+                    raise ScheduleError(f"map point {k}: the picoammeter reads no beam current in the Faraday cup at "
+                                        f"({cx:+.1f}, {cy:+.1f}) µm")
+                pts.append([cx, cy])
+                ratios.append(a / a0)
+                row.append(f"{100 * (a / a0 - 1):+6.1f} %")
+                self.log(f"step {i + 1}: map point {k}/{nx * ny} at ({cx:+.1f}, {cy:+.1f}) µm: {format_current(a)} "
+                         f"({100 * (a / a0 - 1):+.2f} %)")
+            rows.append(" ".join(row))
+        m = CurrentMap(np.array(pts), np.array(ratios), a0 * 1e12)
+        self.current_map = m
+        self.measured_map = m
+        self.log(f"step {i + 1}: beam current map against the centre ({format_current(a0)}), rows top to bottom:\n  "
+                 + "\n  ".join(rows))
+        self._emit("beam_current_map", index=i, current_map=m)
+        self.move_stage(*stage0)  # back to the cup at the centre
+        return m
 
     def _beam_calibrate(self, i: int, op: BeamCalibrationStep) -> str:
         from .beamcal import BeamCalError, measure_beam_calibration
@@ -1208,15 +1281,20 @@ class ScheduleRunner:
                 raise ScheduleError("no beam current: measure it (Measure beam current) or type it in a skipped "
                                     "Measure beam current step")
             params = params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, self.current_pa * 1e-12,
-                                     self.schedule.settings, settings.rate, settings.min_samples_per_point)
+                                     self.schedule.settings, settings.rate, settings.min_point_samples)
             step, dw, ns = params.area_point()
             self.log(f"step {i + 1}: {op.dose_uC_cm2:g} µC/cm² at {self.current_pa:.4g} pA: dwell "
                      f"{dw * 1e6:.4g} µs/point ({ns} samples at {settings.rate / 1e6:.4g} MS/s), point step "
                      f"{step * 1e3:.4g} nm (nominal {op.step_nm:g} nm)")
             w = step_problem(op.dose_uC_cm2, op.step_nm, self.current_pa, settings.rate,
-                             settings.min_samples_per_point, exposure_dose_factors(op, self.library, flds))
+                             settings.min_point_samples, exposure_dose_factors(op, self.library, flds))
             if w:
                 self.log(f"step {i + 1}: WARNING " + w)
+            if self.current_map is not None:
+                params.current_map = self.current_map
+                lo, hi = self.current_map.spread()
+                self.log(f"step {i + 1}: the dwell corrected point by point by the beam current map (current "
+                         f"{100 * lo:+.1f} … {100 * hi:+.1f} % of the centre's; whole samples, the point step kept)")
             self.log(f"step {i + 1}: streaming at {settings.rate / 1e6:.4g} MS/s ({1e6 / settings.rate:.3g} µs / sample)")
         n, written, skipped = len(asg.order), 0, 0
         for k_i, k in enumerate(asg.order):

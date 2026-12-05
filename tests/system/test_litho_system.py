@@ -85,7 +85,7 @@ def test_coarse_dwell_quantisation(make_manager, calibration, mode):
     point step scaled (50 → 51.6 nm) so the dose stays exact – every point the same dwell (no pattern
     of 3s and 4s that could alias with the rows), in either quantization mode."""
     m, w = setup(make_manager, calibration, beam_current_a=1e-9)
-    w.settings = VectorScanSettings(rate=500e3, quantization=mode)
+    w.settings = VectorScanSettings(rate=500e3, quantization=mode, min_samples_per_point=1)  # (default floor: 5)
     sq = rectangle(-5, -5, 5, 5)
     params = ExposureParameters(beam_current_a=1e-9, area_dose_uC_cm2=300, area_step_um=0.05)
     rep = w.write_polygon(sq, params)

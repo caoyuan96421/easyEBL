@@ -174,6 +174,7 @@ class TestFill:
 # -------------------------------------------------------------------- compiler
 def compile_runs(runs, **kw):
     kw.setdefault("quantization", "round")
+    kw.setdefault("min_samples_per_point", 1)  # the compiler's mechanics (the writer's floor is 5)
     s = VectorScanSettings(rate=100e3, settle_base_s=50e-6, settle_per_um_s=10e-6, settle_max_s=1e-3,
                            blank_lead_s=20e-6, park_um=(0, 0), park_samples=3, chunk_samples=37, **kw)
     return VectorScanCompiler(CAL, s).compile(runs)
@@ -301,6 +302,17 @@ class TestBuildRuns:
         p.sample_rate, p.min_samples = 1e6, 1
         p.beam_current_a = 100e-9  # 0.012 samples: 1 sample, the step 9× the nominal
         assert p.area_point()[2] == 1 and p.step_ratios([1.0])[0] > 2
+
+    def test_minimal_dwell(self):
+        """No point shorter than 5 samples, at any rate: a shorter dwell widens the step instead."""
+        from easyebl.litho import VectorScanSettings
+        from easyebl.litho.schedule import written_point
+
+        assert VectorScanSettings(rate=2e6).min_point_samples == 5
+        assert VectorScanSettings(rate=0.5e6).min_point_samples == 5
+        assert VectorScanSettings(rate=2e6, min_samples_per_point=1).min_point_samples == 1
+        st, dw, n = written_point(300, 20, 1000, 2e6, VectorScanSettings(rate=2e6).min_point_samples)  # 1.2 µs
+        assert n == 5 and dw == pytest.approx(2.5e-6) and st == pytest.approx(0.02 * np.sqrt(2.5 / 1.2))
 
     def test_step_problem(self):
         from easyebl.litho.schedule import step_problem, written_point

@@ -1031,6 +1031,49 @@ class OpEditor(QtWidgets.QWidget):
                                else "the Faraday cup's position is not recorded (Stage positions)")
         lab.setStyleSheet("color:#9aa" if fc is not None else "color:#f88")
         f.addRow(lab)
+        self._current_map(f)
+
+    def _current_map(self, f) -> None:
+        """The optional Map beam current group: the grid, its extent and the images' pixels."""
+        op = self.op
+        g = QtWidgets.QGroupBox("Map beam current (across the field)")
+        g.setCheckable(True)
+        g.setChecked(op.map_current)
+        g.setToolTip("the stage moves the Faraday cup to an nx × ny grid of points of the field; at each a full-field "
+                     "image finds it (or you click its centre) and the current is read there.  The following "
+                     "Exposures' dwell is corrected point by point by the current there against the centre's, in "
+                     "whole samples (the point step stays)")
+        g.toggled.connect(lambda on: self._set("map_current", bool(on)))
+        self.map_group = g
+        mf = QtWidgets.QFormLayout(g)
+        row = QtWidgets.QHBoxLayout()
+        spins = []
+        for k, name in enumerate(("x", "y")):
+            s = QtWidgets.QSpinBox()
+            s.setRange(2, 20)
+            s.setValue(op.map_n[k])
+            s.setPrefix(f"{name} ")
+            s.setKeyboardTracking(False)
+            spins.append(s)
+            row.addWidget(s)
+        self.map_nx, self.map_ny = spins
+        for s in spins:
+            s.valueChanged.connect(lambda *_: self._set("map_n", (spins[0].value(), spins[1].value())))
+        mf.addRow("Points", row)
+        ex = _spin(op.map_extent * 100.0, 10, 100, 0, " %", 5)
+        ex.setToolTip("the outer points' spacing, as a fraction of the field (100 %: at the field's edges)")
+        ex.valueChanged.connect(lambda v: self._set("map_extent", float(v) / 100.0))
+        self.map_extent = ex
+        mf.addRow("Extent", ex)
+        mp = QtWidgets.QSpinBox()
+        mp.setRange(16, 4096)
+        mp.setValue(op.map_pixels)
+        mp.setSuffix(" px")
+        mp.setKeyboardTracking(False)
+        mp.setToolTip("the full-field image the cup is found in at each point")
+        mp.valueChanged.connect(lambda v: self._set("map_pixels", int(v)))
+        mf.addRow("Image", mp)
+        f.addRow(g)
 
     def _stored_text(self) -> None:
         """What is stored for the schedule's field size (and what the step will do)."""
@@ -1438,6 +1481,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self.states: list = []
         self.new_exposure = lambda: Exposure()  # what Add → Exposure adds (the window sets the chip)
         self.output_rate = lambda: None  # () -> the DAQ's output rate the exposure streams at (the window sets it)
+        self.measured_map = lambda: None  # () -> the beam current map measured last (the window sets it)
         t = QtWidgets.QTableWidget(0, 2)
         t.setHorizontalHeaderLabels(["Step", "Dose · dwell"])
         t.verticalHeader().setVisible(False)
@@ -1611,6 +1655,12 @@ class ScheduleTab(QtWidgets.QWidget):
                 return "", "", None
             if op.active:
                 if p.beam_measured and p.beam_pa:
+                    m = self.measured_map() if op.map_current else None
+                    if m is not None:
+                        lo, hi = m.spread()
+                        return (f"{p.beam_pa:.4g} pA, map {100 * lo:+.1f}…{100 * hi:+.1f} %",
+                                f"the beam current measured; across the field: {m.describe()} (the following "
+                                "Exposures' dwell corrected by it)", None)
                     return f"{p.beam_pa:.4g} pA", "the beam current measured", None
                 return ((f"{op.current_pa:g} pA (ref.)", "the reference current until the step measures one", None)
                         if op.current_pa else ("– pA", "measured when the step runs", None))
@@ -1635,7 +1685,7 @@ class ScheduleTab(QtWidgets.QWidget):
                     None)
         # every dwell a whole number of samples, the point step scaled so the dose stays exact
         factors = sorted(f for f in {lo, hi} if f > 0)  # (× the GDS's factors: the plan warns about those)
-        pts = [written_point(d0, op.step_nm, p.beam_pa, p.rate, 1, f) for f in factors] if factors else []
+        pts = [written_point(d0, op.step_nm, p.beam_pa, p.rate, p.min_samples, f) for f in factors] if factors else []
         if not pts:
             return f"{rng(d0 * lo, d0 * hi, g, 'µC/cm²')} · 0 µs", "dose 0: nothing written", None
         dws = [x[1] * 1e6 for x in pts]
@@ -1644,7 +1694,8 @@ class ScheduleTab(QtWidgets.QWidget):
         bad = max(ratios) > STEP_WARN_RATIO or min(ratios) < 1 / STEP_WARN_RATIO
         text = (f"{rng(d0 * lo, d0 * hi, g, 'µC/cm²')} · {rng(min(dws), max(dws), g, 'µs')} · "
                 f"{rng(min(steps), max(steps), lambda v: f'{v:.3g}', 'nm')}")
-        tip = (f"dose (× the GDS datatype's factor), dwell per point – whole samples at {p.rate / 1e6:.4g} MS/s – "
+        tip = (f"dose (× the GDS datatype's factor), dwell per point – whole samples at {p.rate / 1e6:.4g} MS/s, at least {p.min_samples} "
+               f"({p.min_samples / p.rate * 1e6:.3g} µs) – "
                f"and the point step written (nominal {op.step_nm:g} nm, scaled so the dose stays exact)")
         if bad:
             tip += f"; the step is more than {STEP_WARN_RATIO:g}× off the nominal one: change the current, dose or step"

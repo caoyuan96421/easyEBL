@@ -27,7 +27,9 @@ SIZES = [FieldSize("100 µm", 1000, 15.0), FieldSize("50 µm", 2000, 15.0)]
 #: the calibration sample (Z_cal: 15000 µm – the simulator's Z – from the field sizes' nominal 15 mm)
 CALS = StagePosition("Calibration sample", 1000.0, 1000.0, role="calibration")
 Z_CAL = 15000.0
-POS = {CALS.name: CALS}
+#: the Faraday cup: the stage is parked there when a run finishes
+CUP = StagePosition("Faraday cup", 3000.0, 1000.0, role="faraday")
+POS = {CALS.name: CALS, CUP.name: CUP}
 N_FIXED = len(FIXED_STEPS)  # Column setting, Beam calibration, Measure beam current: the first steps
 
 
@@ -348,7 +350,7 @@ def test_field_sizes_and_the_magnification():
     # nominal is kept, else set to it (the focus by hand is the Beam calibration's, on the calibration sample)
     hw = SimulatedHardware(wd_mm=13.5)
     assert ScheduleRunner(_schedule(fs="50 µm"), hw, positions=POS, field_sizes=SIZES).run(stop=1) == "done"
-    assert hw.calls[:3] == [("prepare",), ("mag", 2000), ("move", 1000.0, 1000.0, 15000.0)]  # then parked
+    assert hw.calls[:3] == [("prepare",), ("mag", 2000), ("move", 3000.0, 1000.0, 15000.0)]  # then parked: the cup
     assert type(hw.calls[1][1]) is int
     hw = SimulatedHardware(wd_mm=12.5)  # 2.5 mm from the nominal 15 mm: set to it
     assert ScheduleRunner(_schedule(fs="50 µm"), hw, positions=POS, field_sizes=SIZES).run(stop=1) == "done"
@@ -871,7 +873,7 @@ def test_demo_files(demo):
     hw = SimulatedHardware(**DEMO_HW)
     assert ScheduleRunner(d, hw, **kw).run(N_FIXED) == "done" and len(hw.exposures) == 9
     # the whole schedule: the field size (×500, Z_cal 11000 µm; the WD 15 mm is more than 2 mm from the nominal
-    # 11 mm: set to it), a focus by hand, a stored beam calibration; parked at the calibration sample
+    # 11 mm: set to it), a focus by hand, a stored beam calibration; parked at the Faraday cup
     hw = SimulatedHardware(**DEMO_HW)
     d[1].reuse = True
     r = ScheduleRunner(d, hw, positions=POS, beamcals=[TRUE_BC],
@@ -881,7 +883,7 @@ def test_demo_files(demo):
     assert hw.calls[0] == ("prepare",) and hw.calls[1] == ("move", 5000.0, 5000.0, 11000.0)  # at ×500 already
     assert hw.calls[2] == ("wd", 11.0)
     assert ("move", 1000.0, 1000.0, 11000.0) in hw.calls and ("focus", 10000) in hw.calls  # the calibration sample
-    assert hw.calls[-1] == ("move", 1000.0, 1000.0, 11000.0)  # parked at Z_cal; the focus stays
+    assert hw.calls[-1] == ("move", 3000.0, 1000.0, 11000.0)  # parked at the Faraday cup, Z_cal; the focus stays
 
 
 def test_heights_and_the_plane_fit():
@@ -1023,7 +1025,15 @@ def test_a_run_starts_with_the_sem_running_and_parks_only_when_done(frac_gds):
     s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
     hw = SimulatedHardware(start=ORIGIN)
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done"
-    assert hw.calls[0] == ("prepare",) and hw.calls[-1] == ("move", 1000.0, 1000.0, 15000.0)  # parked at Z_cal
+    assert hw.calls[0] == ("prepare",) and hw.calls[-1] == ("move", 3000.0, 1000.0, 15000.0)  # at the Faraday cup
+    hw = SimulatedHardware(start=ORIGIN)  # no Faraday cup recorded: the stage stays
+    kw = _calibrated()
+    kw["positions"] = {CALS.name: CALS}
+    logs = []
+    r = ScheduleRunner(s, hw, on_event=lambda kind, d: logs.append(d.get("text", "")) if kind == "log" else None,
+                       **kw)
+    assert r.run(N_FIXED) == "done" and not any(c[0] == "move" and c[1:3] == (3000.0, 1000.0) for c in hw.calls)
+    assert any("Faraday cup's position" in m for m in logs)
     s[N_FIXED].chip = "missing"  # fails: the stage stays
     hw = SimulatedHardware(start=ORIGIN)
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "failed"

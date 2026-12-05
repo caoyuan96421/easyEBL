@@ -39,6 +39,9 @@ class ExposureParameters:
     #: line: step ∝ dwell; a dot's dose is rounded.  None: the nominal step and the exact dwell.
     sample_rate: float | None = None
     min_samples: int = 1
+    #: the beam current across the field (:class:`~easyebl.litho.currentmap.CurrentMap`): the compiled
+    #: samples corrected point by point (whole samples, the step kept); None: no correction
+    current_map: object = None
 
     def area_dwell(self, factor: float = 1.0) -> float:
         return dosemod.area_dwell_s(self.area_dose_uC_cm2, self.area_step_um, self.beam_current_a) * factor
@@ -174,9 +177,10 @@ class LithoWriter:
         check: bool = True,
     ) -> CompiledJob:
         if params.sample_rate is None:  # whole samples at the rate streamed: the step scaled
-            params = replace(params, sample_rate=self.settings.rate, min_samples=self.settings.min_samples_per_point)
+            params = replace(params, sample_rate=self.settings.rate, min_samples=self.settings.min_point_samples)
         runs = build_runs(pattern, params, transform)
-        return VectorScanCompiler(self.calibration, self.settings).compile(runs, check=check)
+        return VectorScanCompiler(self.calibration, self.settings).compile(runs, check=check,
+                                                                         current_map=params.current_map)
 
     def expose_job(
         self,

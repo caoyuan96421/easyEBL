@@ -155,6 +155,55 @@ def test_the_cup_centre():
         find_cup_centre(tiny, pix)
 
 
+def test_the_cup_among_other_features():
+    """The cup – the darkest feature, round – is found wherever it is, also with dark lines, a large dark
+    square, bright particles and a brightness gradient in view."""
+    rng = np.random.default_rng(3)
+    n, pix = 256, 1.0
+    u = (np.arange(n) + 0.5) * pix - n * pix / 2
+    x, y = np.meshgrid(u, -u)
+    for centre in ((30.0, -40.0), (-100.0, 100.0), (0.0, 0.0), (110.0, -10.0)):
+        for grad in (0.0, 0.6):
+            img = 1.0 + grad * x / (n * pix) + 0.1 * rng.standard_normal((n, n))
+            img[(np.abs(y - 50) < 3) & (np.abs(x) < 100)] = 0.25  # a dark line
+            img[(np.abs(x - 90) < 2) & (np.abs(y) < 120)] = 0.15  # a darker thin line
+            img[(np.abs(x + 70) < 25) & (np.abs(y + 60) < 25)] = 0.2  # a dark square, larger than the cup
+            img[np.hypot(x - 80, y - 80) < 6] = 2.0  # a bright particle
+            img[np.hypot(x - centre[0], y - centre[1]) <= 10.0] = 0.05
+            assert find_cup_centre(img, pix) == pytest.approx(centre, abs=0.3)
+    # a small cup in a wide field (≈ 9 px across)
+    img = 1.0 + 0.1 * rng.standard_normal((n, n))
+    img[(np.abs(x + 70) < 25) & (np.abs(y + 60) < 25)] = 0.2
+    img[np.hypot(x - 20, y - 30) <= 4.5] = 0.05
+    assert find_cup_centre(img, pix) == pytest.approx((20.0, 30.0), abs=0.5)
+
+
+def test_the_current_map_and_the_dwell_correction():
+    from easyebl.litho import VectorScanCompiler, VectorScanSettings
+    from easyebl.litho.compiler import ExposureRun
+    from easyebl.litho.currentmap import CurrentMap
+
+    g = np.linspace(-40, 40, 4)
+    gx, gy = np.meshgrid(g, g)
+    pts = np.column_stack([gx.ravel(), gy.ravel()])
+    m = CurrentMap(pts, 1.0 + 0.001 * pts[:, 0], 250.0)  # linear in x: ±4 % at ±40 µm
+    assert m.at([[20.0, 5.0], [-40.0, 40.0]]) == pytest.approx([1.02, 0.96])
+    assert m.at([[100.0, 0.0]]) == pytest.approx([1.04])  # outside: the nearest point
+    assert m.spread() == pytest.approx((-0.04, 0.04)) and m.describe() == "map -4.0 … +4.0 % (16 points)"
+    assert CurrentMap.from_dict(m.to_dict()).at([[20.0, 5.0]]) == pytest.approx([1.02])
+    # whole samples corrected by I_ref / I (the points kept); fewer than the minimum of 5 is accepted
+    run = ExposureRun(np.array([[-40.0, 0.0], [0.0, 0.0], [40.0, 0.0], [10.0, 0.0]]), np.full(4, 50e-6))
+    s = VectorScanSettings(rate=500e3)  # 50 µs: 25 samples
+    plain = VectorScanCompiler(None, s).compile([run], check=False)
+    job = VectorScanCompiler(None, s).compile([run], check=False, current_map=m)
+    assert list(plain.samples[0]) == [25, 25, 25, 25]
+    assert list(job.samples[0]) == [26, 25, 24, 25]  # 25 / 0.96 = 26.04, 25 / 1.04 = 24.04, 25 / 1.01 = 24.75
+    np.testing.assert_array_equal(job.runs[0].points_um, run.points_um)
+    few = VectorScanCompiler(None, s).compile([ExposureRun([[40.0, 0.0]], 10e-6)], check=False,
+                                              current_map=CurrentMap(pts, np.full(16, 1.3)))
+    assert list(few.samples[0]) == [4]  # 5 / 1.3 = 3.8: 4 samples, below the usual minimum
+
+
 # ====================================================================== schedule and runner
 @pytest.fixture
 def frac_gds(tmp_path):
@@ -297,6 +346,36 @@ def test_measure_beam_current_then_expose(frac_gds):
         assert r.run() == "aborted" and r.states[2] == "aborted" and not hw.exposures
     finally:
         faraday.find_cup_centre = real
+    # Map beam current: the cup moved to a 3 × 3 grid of the field (80 %), found in a full-field image at
+    # each (one not found: clicked), the current read; the Exposure's dwell corrected by the map
+    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0), beam_current_a=250e-12)
+    hw.current_profile = lambda x, y: 1.0 + 0.001 * x  # ±4 % at ±40 µm
+    calls = {"n": 0}
+
+    def sometimes(image, pix):
+        calls["n"] += 1
+        if calls["n"] == 4:  # the third map point
+            raise faraday.FaradayCupError("no hole found")
+        return real(image, pix)
+
+    faraday.find_cup_centre = sometimes
+    try:
+        s = _schedule(frac_gds)
+        s[2].map_current, s[2].map_n, s[2].map_extent = True, (3, 3), 0.8
+        events = []
+        r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
+                           calibration=CAL, on_event=lambda k, d: events.append((k, d)))
+        assert r.run() == "done", (r.states, [d.get("text") or d.get("message") for k, d in events][-6:])
+    finally:
+        faraday.find_cup_centre = real
+    m = r.measured_map
+    assert m is not None and len(m.ratio) == 10  # the centre and 9 points
+    assert len(hw.measurements) == 1 and "map point 3/9" in hw.measurements[0][0].prompt  # clicked
+    assert sorted(np.round(m.points_um[1:, 0])) == pytest.approx([-40.0] * 3 + [0.0] * 3 + [40.0] * 3, abs=1.0)
+    assert m.at([[40.0, 0.0]]) == pytest.approx([1.04], abs=0.005) and m.spread()[0] == pytest.approx(-0.04, abs=0.005)
+    assert any(k == "beam_current_map" for k, d in events)
+    assert hw.exposures[0]["params"].current_map is m
+    assert any(k == "step" and d["index"] == 2 and "map −4" in d["message"].replace("-", "−") for k, d in events)
     # no cup where the beam is parked: the step fails, nothing is written
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,

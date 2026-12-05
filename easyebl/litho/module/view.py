@@ -40,7 +40,7 @@ def _exposure_params(op, schedule, current_pa: float = 100.0, rate: float | None
 
     try:
         vs = scan_settings(getattr(schedule, "vector_settings", None), rate)
-        r, n = vs.rate, vs.min_samples_per_point
+        r, n = vs.rate, vs.min_point_samples
     except Exception:  # noqa: BLE001
         r, n = None, 1
     return params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, (current_pa or 100.0) * 1e-12,

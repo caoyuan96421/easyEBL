@@ -53,6 +53,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.sig = _RunSignals(self)
         self.sig.event.connect(self._on_event)
         self.measured_pa = None  # the beam current measured last (pA), for a run after the fixed steps
+        self.measured_map = None  # the beam current map measured last (CurrentMap; Map beam current)
         if hardware is not None and not isinstance(hardware, LithoHardware) and callable(hardware):
             hardware = hardware(self)  # a factory: (window) -> LithoHardware (uses window.bridge)
         self.hw: LithoHardware = hardware or LithoHardware()
@@ -108,6 +109,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.tab_chips.heightRequested.connect(lambda name: self.height_dialog(name))
         self.tab_schedule = ScheduleTab()
         self.tab_schedule.output_rate = lambda: self.hw.output_rate()
+        self.tab_schedule.measured_map = lambda: self.measured_map
         self.view.output_rate = self._output_rate
         self.tab_schedule.new_exposure = self._new_exposure
         ed = self.tab_schedule.editor
@@ -1280,7 +1282,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                               stage_tolerance_um=self.settings.stage_tolerance_um,
                               review=self._review_calibration, beamcals=self.settings.beamcals,
                               review_beam=self._review_beamcal, field_sizes=self.settings.field_sizes,
-                              measured_pa=self.measured_pa)
+                              measured_pa=self.measured_pa, measured_map=self.measured_map)
 
     # ---------------------------------------------------------------- calibration windows
     def _calwin(self) -> FieldCalWindow:
@@ -1587,8 +1589,13 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._replan_soon()
         elif kind == "beam_current":
             self.measured_pa = float(data["current_pa"])
+            self.measured_map = None  # (measured again, if the step maps)
             self.log(f"beam current measured: {self.measured_pa:.4g} pA (the following Exposures' dwell)")
             self.replan()  # the Exposures' dwell and beam time in the list
+        elif kind == "beam_current_map":
+            self.measured_map = data["current_map"]
+            self.log(f"beam current {self.measured_map.describe()}: the following Exposures' dwell is corrected by it")
+            self.replan()
         elif kind == "focus_request":
             self.l_run.setText(f"focus and stigmate by hand at ×{data['magnification']:,}")
         elif kind == "exposed":

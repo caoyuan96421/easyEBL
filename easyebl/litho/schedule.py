@@ -378,10 +378,22 @@ class BeamCurrentStep(Operation):
     pixels: int = 256
     settle_s: float = 0.5  # beam parked in the cup before reading
     samples: int = 5  # readings averaged
+    #: Map beam current: the cup moved by the stage to an nx × ny grid of the field (the outer points
+    #: *map_extent* of the field apart), a full-field image of *map_pixels* finds it at each (else a
+    #: click), the current read there; the following Exposures' dwell is corrected by the map
+    map_current: bool = False
+    map_n: tuple = (4, 4)
+    map_extent: float = 0.8
+    map_pixels: int = 512
 
     def __post_init__(self):
         if self.view_um is not None and not float(self.view_um) > 0:
             self.view_um = None
+        self.map_n = (int(self.map_n[0]), int(self.map_n[1]))
+        self.map_extent, self.map_pixels = float(self.map_extent), int(self.map_pixels)
+        if min(self.map_n) < 2 or not 0 < self.map_extent <= 1 or self.map_pixels < 16:
+            raise ScheduleError("the beam current map needs at least 2 × 2 points, an extent of 0–100 % of the field "
+                                "and ≥ 16 pixels")
         self.current_pa = float(self.current_pa or 0.0)
         if self.current_pa < 0:
             raise ScheduleError("the beam current cannot be negative")
@@ -396,7 +408,8 @@ class BeamCurrentStep(Operation):
     def summary(self) -> str:
         if self.skip:
             return f"skipped: {self.current_pa:g} pA" if self.current_pa else "skipped: no current set"
-        return "in the Faraday cup" + (f" (reference {self.current_pa:g} pA)" if self.current_pa else "")
+        return ("in the Faraday cup" + (f", mapped {self.map_n[0]}×{self.map_n[1]}" if self.map_current else "")
+                + (f" (reference {self.current_pa:g} pA)" if self.current_pa else ""))
 
 
 @dataclass
@@ -1083,6 +1096,7 @@ class StepPlan:
     step_um: float | None = None  # the point step written at dose factor 1 (the nominal one scaled: whole samples)
     samples: int | None = None  # the dwell at dose factor 1 in samples
     rate: float | None = None  # the DAC's sample rate planned with
+    min_samples: int = 1  # the fewest samples a point gets (5, at any rate)
 
     @property
     def target(self) -> tuple | None:  # the first field's stage target
@@ -1222,9 +1236,10 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
 
                     try:
                         vs = scan_settings(schedule.vector_settings, rate)
-                        sp.rate, n_min = vs.rate, vs.min_samples_per_point
+                        sp.rate, n_min = vs.rate, vs.min_point_samples
                     except Exception:  # noqa: BLE001
                         sp.rate, n_min = None, 1
+                    sp.min_samples = n_min
                     t0 = dosemod.area_dwell_s(op.dose_uC_cm2, op.step_nm * 1e-3, i_pa * 1e-12)
                     sp.beam_time_s = sp.points * t0  # the dose exact: the beam time of the nominal points
                     sp.dwell_s, sp.step_um = t0, op.step_nm * 1e-3

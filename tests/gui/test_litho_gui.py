@@ -134,7 +134,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert win.open_schedule(p) and win.schedule.to_dict(str(tmp_path)) == before
 
     # run the demo (a stored beam calibration): the field size, WD0; the Exposure with Global Align (confirmed) +
-    # Local markers; the stage moves in X, Y only, the focus to the chip's WD2; parked at the calibration sample
+    # Local markers; the stage moves in X, Y only, the focus to the chip's WD2; parked at the Faraday cup
     assert win.open_schedule(demo["schedule"])
     win.schedule[1].reuse = True
     win.schedule[2].skip, win.schedule[2].current_pa = True, 100.0  # no Faraday cup here: the typed current
@@ -166,22 +166,19 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert " – ≈ " in tab.row_text(3) and tab.table.columnCount() == 2
     assert tab.row_text(3, 1) == "300 µC/cm² · 12 µs · 20 nm"  # 300 µC/cm² · (20 nm)² / 100 pA: 6 samples
     assert tab.row_text(2, 1) == "100 pA"  # skipped: the typed current
-    # 1 nA: a 1.2 µs dwell – 0.6 samples at the default 500 kS/s: 1 sample (2 µs), the step scaled to keep
-    # the dose (20 nm · √(2 / 1.2)); at 2 MS/s 2.4 samples: 2 (1 µs), the step 18.3 nm
+    # 1 nA: a 1.2 µs dwell – below the minimal 5 samples: at the default 500 kS/s 5 samples (10 µs), the
+    # step scaled to keep the dose (20 nm · √(10 / 1.2) = 57.7 nm, more than 2× the nominal: a warning);
+    # at 2 MS/s 5 samples (2.5 µs), the step 28.9 nm
     win.schedule[2].current_pa = 1000.0
     win.replan()
-    assert tab.row_text(3, 1) == "300 µC/cm² · 2 µs · 25.8 nm" and "whole samples at 0.5 MS/s" in         tab.table.item(3, 1).toolTip()
-    assert win.plans[3].samples == 1 and win.plans[3].step_um == pytest.approx(0.02 * math.sqrt(2 / 1.2))
-    assert not any("more than 2×" in w for w in win.plans[3].warnings)
+    assert tab.row_text(3, 1) == "300 µC/cm² · 10 µs · 57.7 nm" and "whole samples at 0.5 MS/s, at least 5" in         tab.table.item(3, 1).toolTip() and "more than 2×" in tab.table.item(3, 1).toolTip()
+    assert win.plans[3].samples == 5 and win.plans[3].step_um == pytest.approx(0.02 * math.sqrt(10 / 1.2))
+    assert any("more than 2× off the nominal 20 nm" in w for w in win.plans[3].warnings)
     win.hw.output_rate = lambda: 2e6
     win.replan()
-    assert tab.row_text(3, 1) == "300 µC/cm² · 1 µs · 18.3 nm"
-    # 10 nA: 0.12 µs – 1 sample at 0.5 MS/s, the step 81.6 nm: more than 2× the nominal 20 nm, a warning
+    assert tab.row_text(3, 1) == "300 µC/cm² · 2.5 µs · 28.9 nm"
+    assert not any("more than 2×" in w for w in win.plans[3].warnings)
     del win.hw.output_rate
-    win.schedule[2].current_pa = 10000.0
-    win.replan()
-    assert tab.row_text(3, 1) == "300 µC/cm² · 2 µs · 81.6 nm" and "more than 2×" in tab.table.item(3, 1).toolTip()
-    assert any("more than 2× off the nominal 20 nm" in w for w in win.plans[3].warnings)
     win.schedule[2].current_pa = 100.0
     win.replan()
     win.replan()
@@ -189,7 +186,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert calls[:2] == [("prepare",), ("move", 2000.0, 2000.0, ZC)] and ("wd", 11.3) in calls  # ×500, Z_cal, WD
     assert ("focus", 10000.0) in calls  # kept; then on the calibration sample focused by hand (a stored beam cal.)
     assert all(len(c) == 3 or c[3] == ZC for c in calls if c[0] == "move") and win.hw.z == ZC  # Z stays at Z_cal
-    assert calls[-1] == ("move", 2000.0, 2000.0, ZC)  # parked: the calibration sample (the focus stays)
+    assert calls[-1] == ("move", 4700.0, 5000.0, ZC)  # parked: the Faraday cup, at Z_cal (the focus stays)
     assert len(win.hw.measurements) == 4 + 8  # the Global Align markers twice, 8 Local markers
     assert win.chips["Demo chip"].measured and win.l_global.text().startswith("Chip Demo chip: rot")
     win.replan()
@@ -1214,12 +1211,13 @@ def test_litho_runs_on_the_simulated_backend(ui, qtbot, demo):
                  chips=[Chip("A", (300.0, 400.0))])  # 0.08 µC/cm² · (0.5 µm)² / 200 pA = 1 µs
     s[1].reuse = True
     s[2].skip, s[2].current_pa = True, 200.0  # the typed 200 pA
+    w.settings.replace_position("Faraday cup", x + 500.0, y, z, z)  # parked there when the run is done
     w.set_schedule(s)
     assert w.run(confirm=False)
     qtbot.waitUntil(lambda: w.runner is None, timeout=180000)
     assert w.tab_schedule.states == ["done", "done", "skipped", "done"], w.log_box.toPlainText()
     assert mic.sem.magnification() == 900
-    assert w.hw.stage_position() == pytest.approx((x, y), abs=1.0)  # parked at the calibration sample
+    assert w.hw.stage_position() == pytest.approx((x + 500.0, y), abs=1.0)  # parked at the Faraday cup
     assert w.hw.move_dialogs >= 9 and w.hw.move_dialog is None
     # a move in progress (e.g. the user's) is waited for; Z moves too
     z0 = mic.stage.positions["Z"]
@@ -1437,10 +1435,11 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     assert tab.row_text(3, 1) == "300 µC/cm² · 12 µs · 20 nm" and tab.row_text(2, 1) == "100 pA (ref.)"  # not measured yet
     # measured (the run's event): the list and the editor show the dwell and beam time at that current
     win.sig.event.emit("beam_current", {"current_pa": 200.0, "index": 2, "centre_um": (0.0, 0.0)})
-    qtbot.waitUntil(lambda: tab.row_text(3, 1) == "300 µC/cm² · 6 µs · 20 nm")  # 300 µC/cm² · (20 nm)² / 200 pA
+    qtbot.waitUntil(lambda: tab.row_text(3, 1) == "300 µC/cm² · 10 µs · 25.8 nm")  # 300 µC/cm² · (20 nm)² / 200 pA
     assert tab.row_text(2, 1) == "200 pA" and " – ≈ " in tab.row_text(3)
     p = win.plans[3]
-    assert p.dwell_s == pytest.approx(6e-6) and p.beam_time_s == pytest.approx(p.points * 6e-6) and p.points > 0
+    # (the dwell written: 6 µs is 3 samples at 0.5 MS/s, below 5: 10 µs, the step wider; the beam time: the dose's)
+    assert p.dwell_s == pytest.approx(10e-6) and p.beam_time_s == pytest.approx(p.points * 6e-6) and p.points > 0
     tab.select(3)
     assert "dwell 6 µs/point at 200 pA" in tab.editor.readout.text() and "beam time ≈" in tab.editor.readout.text()
     win.measured_pa = None
@@ -1456,6 +1455,22 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     assert win.schedule[2].view_um == 40.0
     cw.setValue(0.0)
     assert win.schedule[2].view_um is None
+    # Map beam current: off by default; on, a 4 × 4 grid over 80 % of the field
+    mg = tab.editor.map_group
+    assert not mg.isChecked() and not win.schedule[2].map_current
+    mg.setChecked(True)
+    tab.editor.map_nx.setValue(5)
+    tab.editor.map_extent.setValue(60.0)
+    op = win.schedule[2]
+    assert op.map_current and op.map_n == (5, 4) and op.map_extent == pytest.approx(0.6) and "mapped 5×4" in op.summary()
+    assert Schedule.from_dict(win.schedule.to_dict())[2].map_n == (5, 4)
+    from easyebl.litho.currentmap import CurrentMap
+
+    win.sig.event.emit("beam_current", {"current_pa": 200.0, "index": 2, "centre_um": (0.0, 0.0)})
+    win.sig.event.emit("beam_current_map", {"index": 2, "current_map": CurrentMap([[0, 0], [40, 0]], [1.0, 0.95], 200.0)})
+    qtbot.waitUntil(lambda: tab.row_text(2, 1) == "200 pA, map -5.0…+0.0 %")
+    mg.setChecked(False)
+    win.measured_pa = win.measured_map = None
     boxes["Skip: do not measure, use the beam current below"].setChecked(True)
     assert win.schedule[2].skip and "skipped" in tab.row_text(2)
     assert not any("no beam current" in w for i, w in win.validate() if i == 3)  # the typed 100 pA

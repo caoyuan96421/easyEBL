@@ -63,7 +63,7 @@ class VectorScanSettings:
     merge_runs_within_um: float | None = None  # runs starting this close continue without blanking
     blank_between_points: bool = False
     point_settle_s: float = 0.0  # blanked settle before each point (if blank_between_points)
-    min_samples_per_point: int = 1
+    min_samples_per_point: int = 5  # no point shorter, at any rate: the writer scales the step instead
     chunk_samples: int = 65536
     park_um: tuple | None = (0.0, 0.0)  # final blanked position (None = stay)
     park_samples: int = 8
@@ -72,6 +72,11 @@ class VectorScanSettings:
     def __post_init__(self):
         if self.quantization not in ("round", "diffuse"):
             raise ValueError("quantization must be 'round' or 'diffuse'")
+
+    @property
+    def min_point_samples(self) -> int:
+        """The fewest samples a point gets (*min_samples_per_point*, at least 1)."""
+        return max(int(self.min_samples_per_point), 1)
 
     def n(self, t: float) -> int:
         return max(0, int(round(t * self.rate)))
@@ -113,7 +118,7 @@ class CompileStats:
     dose_error_rms: float = 0.0  # relative, per point (dwell-weighted)
     dose_error_max: float = 0.0  # relative, worst single point
     dose_error_total: float = 0.0  # relative error of the total exposure time
-    clamped_points: int = 0  # points whose request was below min_samples_per_point (overdosed)
+    clamped_points: int = 0  # points whose request was below min_point_samples (overdosed)
     zero_dose_points: int = 0
 
     @property
@@ -146,12 +151,19 @@ class CompileStats:
 class CompiledJob:
     """Validated, ready-to-stream vector-scan job."""
 
-    def __init__(self, runs: list, settings: VectorScanSettings, calibration: FieldCalibration, start_um):
+    def __init__(self, runs: list, settings: VectorScanSettings, calibration: FieldCalibration, start_um,
+                 current_map=None):
         self.runs = runs
         self.settings = settings
         self.calibration = calibration
         self.start_um = np.asarray(start_um, float)
         self.samples = [self._point_samples(r) for r in runs]
+        #: a :class:`~easyebl.litho.currentmap.CurrentMap`: each point's whole samples corrected by the beam
+        #: current there (after the quantisation; the points stay)
+        self.current_map = current_map
+        if current_map is not None:
+            self.samples = [current_map.correct_samples(r.points_um, ns) if len(r) else ns
+                            for r, ns in zip(runs, self.samples)]
         self.stats = self._compute_stats()
 
     # ---------------------------------------------------------------- analysis
@@ -166,14 +178,14 @@ class CompiledJob:
         s = self.settings
         pos = run.dwell_s > 0
         # clamp the *request* first so diffusion never hands a point 0 samples
-        req = np.where(pos, np.maximum(run.dwell_s * s.rate, s.min_samples_per_point), 0.0)
+        req = np.where(pos, np.maximum(run.dwell_s * s.rate, s.min_point_samples), 0.0)
         if s.quantization == "diffuse" and len(req) > 1:
             c = np.rint(np.cumsum(req))
             n = np.diff(np.concatenate([[0.0], c])).astype(np.int64)
             # rounding can still yield min-1 for a point next to a large one; enforce the floor
-            n = np.where(pos, np.maximum(n, s.min_samples_per_point), 0)
+            n = np.where(pos, np.maximum(n, s.min_point_samples), 0)
         else:
-            n = np.where(pos, np.maximum(np.rint(req).astype(np.int64), s.min_samples_per_point), 0)
+            n = np.where(pos, np.maximum(np.rint(req).astype(np.int64), s.min_point_samples), 0)
         return n
 
     def _segments(self):
@@ -220,7 +232,7 @@ class CompiledJob:
                     num += float((w * err * err).sum())
                     den += float(w.sum())
                     st.dose_error_max = max(st.dose_error_max, float(np.max(np.abs(err))))
-                    st.clamped_points += int(np.count_nonzero(req[pos] * s.rate < s.min_samples_per_point))
+                    st.clamped_points += int(np.count_nonzero(req[pos] * s.rate < s.min_point_samples))
             else:
                 st.overhead_samples += s.n(s.blank_lead_s)
                 if s.park_um is not None:
@@ -335,13 +347,14 @@ class VectorScanCompiler:
             out.append(ExposureRun(run.points_um[a:b], run.dwell_s[a:b], run.element, run.kind))
         return out
 
-    def compile(self, runs: Sequence[ExposureRun], start_um=None, check: bool = True) -> CompiledJob:
+    def compile(self, runs: Sequence[ExposureRun], start_um=None, check: bool = True,
+                current_map=None) -> CompiledJob:
         if start_um is None:
             start_um = self.settings.park_um if self.settings.park_um is not None else (0.0, 0.0)
         split = []
         for r in runs:
             split.extend(self._split(r))
-        job = CompiledJob(split, self.settings, self.calibration, start_um)
+        job = CompiledJob(split, self.settings, self.calibration, start_um, current_map)
         if check:
             job.check_field()
         return job

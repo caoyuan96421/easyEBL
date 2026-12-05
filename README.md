@@ -641,8 +641,10 @@ the beam current in force (a Measure beam current step after it gives the new on
 * **Measure beam current**: first sets the magnification back to the field size's when it differs
   (e.g. zoomed in for the focus by hand, the Beam calibration reused); the image the Faraday cup is
   found in covers the **full field** of
-  the field size by default (*image width* at its lowest: "full field"); a width can be typed –
-  useful when a small cup covers less than 0.2 % of the full field and is not found.  When the cup
+  the field size by default (*image width* at its lowest: "full field"); a width can be typed.  The
+  cup is found **wherever it is in the image, whatever else is in view**: the darkest round feature
+  (dark blobs at several levels, scored by their contrast against their surroundings, roundness and
+  compactness – lines, squares, edges and specks lose; at least ≈ 5 px across).  When the cup
   is **not found automatically**, the SEM window asks you to **click the centre of its hole** (as
   for a marker; Esc cancels the run), and the beam is parked there for the reading.  The beam
   current is set here: the **beam current** typed in the step (100 pA by default) can always be
@@ -650,6 +652,18 @@ the beam current in force (a Measure beam current step after it gives the new on
   current is the reference the following Exposures' dwell and exposure time are shown with until
   then ("(ref.)" in the list).  The current of an Exposure is the last Measure beam current step's
   before it.
+  - **Map beam current** (optional group, off by default): for large fields, where the current is not
+    uniform across the field.  After the reading at the centre the stage moves the cup to an nx × ny
+    grid of the field (default 4 × 4; *Extent*: the outer points' spacing, 80 % of the field), through
+    the field calibration's stage → beam map; at each a full-field image (*Image* px) finds the cup
+    (not found: **you click its centre**, as above) and the current is read there.  The log lists the
+    grid (rows top to bottom, against the centre); the list shows the spread (`200 pA, map −5.0…+2.1 %`).
+    The following Exposures' dwell is **corrected point by point after compiling**: the whole samples
+    from the dose, dose factor, nominal step and the centre current (the step scaled, at least 5
+    samples) become `max(1, round(n · I_centre / I(x, y)))` – whole samples, no fraction, the point step
+    and positions unchanged, fewer than 5 samples accepted.  Between the points the map is linear,
+    outside them the nearest point's.  A Column setting that changes the beam, or a new Measure beam
+    current step, drops the map; a run from a later step uses the one measured last.
 * **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a
   schedule, at the schedule's field size (its magnification and Z set first), at a chosen stage
   position with a structured feature (Z_cal + ΔZ; the focus stays): a reference image, then one at each of a 3 × 3 grid (or 5-point
@@ -754,8 +768,8 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   and Field calibration steps dropped and the magnification turned into the default field size
   with it (none if no default has it).
 * **Run** starts by putting the SEM in RUN mode on Slow scan 2 (left so afterwards), then runs
-  every step from the first.  When it finishes, the stage goes back to the calibration sample
-  (Z_cal; the focus stays); after a failure or Abort it stays.  **While a schedule runs the
+  every step from the first.  When it finishes, the stage goes to the Faraday cup (its X, Y,
+  Z_cal; the focus stays – no Faraday cup recorded: the stage stays); after a failure or Abort it stays.  **While a schedule runs the
   column is locked** in the Microscope panel and the SEM tab: HV, magnification, WD /
   focus, stigmator, beam current, presets, AGA, Auto focus / Auto stigma and the alignments; only
   brightness / contrast, ABC (Auto C/B, Auto levels) and zoom by beam (the scan width, Shift +
@@ -774,7 +788,9 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 * **Output rate**: an Exposure streams at the DAQ's top rate for the X / Y outputs (2 MS/s on the
   USB-6363; the simulator 500 kS/s), logged per Exposure.  **Every point's dwell is one constant
   whole number of samples per dose factor** – the dwell of the nominal step (dose · step² / I) rounded
-  to the nearest sample (at least one) – and **the point step is scaled so the dose stays exact**:
+  to the nearest sample, **at least 5 samples** at any rate (2.5 µs at 2 MS/s; `min_samples_per_point`
+  in `vector_settings`)
+  – and **the point step is scaled so the dose stays exact** (a shorter dwell: a wider step):
   areas step × √(rounded / exact dwell), lines step × (rounded / exact dwell); the DAC digitises the
   scaled grid.  No pattern of longer and shorter dwells that could alias with the rows (stripes).  A
   dot's dwell is rounded too (its dose within half a sample).  The nominal step is only a target: a
