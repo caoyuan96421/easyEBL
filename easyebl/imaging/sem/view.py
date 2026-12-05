@@ -191,6 +191,7 @@ class SEMImageView(QtWidgets.QWidget):
         self._pick_prompt: str | None = None  # pick mode on when not None
         self._pick_targets: list = []  # crosses (field µm)
         self._pick_centre_cross = False  # a cross at the image centre (centring pick)
+        self.marks: list = []  # (x, y field µm, label): yellow rings with a label (e.g. the Faraday cup found)
         #: Corrected View: a 2×2 map of the field (µm) to the shown coordinates (e.g. the chip's or the
         #: stage's), about the scan centre – the image drawn through it and cropped to the largest
         #: rectangle inside; None: the image as scanned
@@ -250,6 +251,11 @@ class SEMImageView(QtWidgets.QWidget):
         self._pick_targets = [tuple(map(float, t)) for t in targets]
         self._pick_centre_cross = bool(centre_cross)
         self.setCursor(QtCore.Qt.CrossCursor)
+        self.update()
+
+    def set_marks(self, marks) -> None:
+        """Rings at (x, y, label) field µm (e.g. the Faraday cup's centre found); [] clears them."""
+        self.marks = [(float(m[0]), float(m[1]), str(m[2]) if len(m) > 2 else "") for m in (marks or [])]
         self.update()
 
     def stop_pick(self) -> None:
@@ -466,6 +472,19 @@ class SEMImageView(QtWidgets.QWidget):
                         p.drawLine(QtCore.QPointF(c.x() + 4, c.y()), QtCore.QPointF(c.x() + 14, c.y()))
                         p.drawLine(QtCore.QPointF(c.x(), c.y() - 14), QtCore.QPointF(c.x(), c.y() - 4))
                         p.drawLine(QtCore.QPointF(c.x(), c.y() + 4), QtCore.QPointF(c.x(), c.y() + 14))
+                p.restore()
+            if self.marks and f is not None:
+                p.save()
+                p.setClipRect(r)
+                for x, y, label in self.marks:
+                    c = self._widget_point(x, y)
+                    for pen in (QtGui.QPen(QtGui.QColor(0, 0, 0, 170), 4), QtGui.QPen(QtGui.QColor(255, 220, 40), 2)):
+                        p.setPen(pen)
+                        p.drawEllipse(c, 12.0, 12.0)
+                        p.drawLine(QtCore.QPointF(c.x() - 5, c.y()), QtCore.QPointF(c.x() + 5, c.y()))
+                        p.drawLine(QtCore.QPointF(c.x(), c.y() - 5), QtCore.QPointF(c.x(), c.y() + 5))
+                    if label:
+                        p.drawText(QtCore.QPointF(c.x() + 15, c.y() - 15), label)
                 p.restore()
             if self._pick_centre_cross and f is not None:  # the image centre: where the mark goes
                 c = r.center()

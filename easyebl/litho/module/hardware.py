@@ -401,6 +401,25 @@ class BackendHardware(LithoHardware):
         finally:
             self.bridge._call.emit((lambda f: self._after_marks(), concurrent.futures.Future()))
 
+    def show_cup(self, xy, label=""):
+        """The Faraday cup's centre found: a ring on the SEM image (the SEM window opened; None clears it)."""
+        if self.open_sem is None:
+            return
+
+        def show(fut):
+            try:
+                sem = self.open_sem() if xy is not None else getattr(self, "_sem", None)
+                if sem is not None:
+                    self._sem = sem
+                    sem.view.set_marks([] if xy is None else [(float(xy[0]), float(xy[1]), label)])
+            finally:
+                fut.done() or fut.set_result(None)
+
+        try:
+            self.bridge.call(show)
+        except Exception:  # noqa: BLE001 - only a display
+            pass
+
     def _after_marks(self):
         try:  # stop scanning over the resist; the next scan starts from the full field
             self.engine.stop()

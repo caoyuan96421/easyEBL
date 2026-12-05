@@ -376,6 +376,34 @@ def test_measure_beam_current_then_expose(frac_gds):
     assert any(k == "beam_current_map" for k, d in events)
     assert hw.exposures[0]["params"].current_map is m
     assert any(k == "step" and d["index"] == 2 and "map −4" in d["message"].replace("-", "−") for k, d in events)
+    # the cup found is marked on the SEM image while the current is read (the centre and every map point)
+    shows = [c for c in hw.calls if c[0] == "show_cup"]
+    assert len([c for c in shows if c[1] is not None]) == 10 and shows[0][2] == "Faraday cup"
+    assert shows[-1] == ("show_cup", None, "") and any(c[2] == "map 9/9" for c in shows)
+    # Use saved beam current map: the map saved for the field size corrects the Exposures (not measured again)
+    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0), beam_current_a=250e-12)
+    s = _schedule(frac_gds)
+    s[2].use_saved_map = True
+    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
+                       calibration=CAL, current_maps={s.field_size: m})
+    assert r.run() == "done", r.states
+    assert len(hw.parked) == 1 and hw.exposures[0]["params"].current_map is m
+    s[2].skip, s[2].current_pa = True, 100.0  # skipped: the typed current, the saved map still
+    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0))
+    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
+                       calibration=CAL, current_maps={s.field_size: m})
+    assert r.run() == "done" and hw.exposures[0]["params"].current_map is m and not hw.parked
+    # none saved for the field size: the plan and the step say so
+    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0))
+    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
+                       calibration=CAL, current_maps={})
+    assert r.run() == "failed" and r.states[2] == "failed" and not hw.exposures
+    ps = plan(s, 1e5, library=PatternLibrary(), positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc,
+              current_maps={})
+    assert any("no beam current map saved" in e for e in ps[2].errors)
+    ps = plan(s, 1e5, library=PatternLibrary(), positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc,
+              current_maps={s.field_size: m})
+    assert not ps[2].errors
     # no cup where the beam is parked: the step fails, nothing is written
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,

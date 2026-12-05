@@ -120,6 +120,12 @@ class StagePosition:
 _SHARED: dict = {}
 
 
+def _current_map(d):
+    from .currentmap import CurrentMap
+
+    return CurrentMap.from_dict(d)
+
+
 @dataclass
 class LithoSettings:
     stage_positions: list = field(default_factory=list)  # [StagePosition], the two fixed ones first
@@ -129,6 +135,8 @@ class LithoSettings:
     field_sizes: list = field(default_factory=DEFAULT_FIELD_SIZES)  # [FieldSize]
     fieldcals: dict = field(default_factory=dict)  # {field size name: FieldCalResult}
     fieldcal_config: FieldCalConfig = field(default_factory=FieldCalConfig)
+    #: {field size name: CurrentMap} – the relative beam current map (Map beam current), kept for later runs
+    current_maps: dict = field(default_factory=dict)
     last_dir: str = ""
     sample_stages: dict = field(default_factory=lambda: dict(SAMPLE_STAGES))  # {name: diameter mm}
     sample_stage: str = "15mm Hitachi mount"  # the mount outlined in the Litho window ("": none)
@@ -161,6 +169,10 @@ class LithoSettings:
         if len(set(names)) != len(names):
             raise ValueError("two field sizes have the same name")
         self.field_sizes = list(sizes)
+
+    def current_map(self, name: str | None):
+        """The beam current map saved for field size *name* (None: none)."""
+        return self.current_maps.get(name) if name else None
 
     def fieldcal(self, name: str | None) -> FieldCalResult | None:
         """The field calibration of field size *name*."""
@@ -274,6 +286,7 @@ class LithoSettings:
                 "field_sizes": [f.to_dict() for f in self.field_sizes],
                 "fieldcals": {k: v.to_dict() for k, v in self.fieldcals.items()},
                 "fieldcal_config": self.fieldcal_config.to_dict(),
+                "current_maps": {k: v.to_dict() for k, v in self.current_maps.items()},
                 "last_dir": self.last_dir,
                 "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage}
 
@@ -293,6 +306,7 @@ class LithoSettings:
                 ("field_sizes", lambda v: [FieldSize.from_dict(f) for f in v] or DEFAULT_FIELD_SIZES()),
                 ("fieldcals", lambda v: {str(k): FieldCalResult.from_dict(c) for k, c in v.items()}),
                 ("fieldcal_config", FieldCalConfig.from_dict),
+                ("current_maps", lambda v: {str(k): _current_map(c) for k, c in v.items()}),
                 ("last_dir", str),
                 ("sample_stages", lambda v: {str(k): float(x) for k, x in v.items() if float(x) > 0}),
                 ("sample_stage", str)):

@@ -110,6 +110,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.tab_schedule = ScheduleTab()
         self.tab_schedule.output_rate = lambda: self.hw.output_rate()
         self.tab_schedule.measured_map = lambda: self.measured_map
+        self.tab_schedule.clearCurrentRequested.connect(self.clear_measured_current)
         self.view.output_rate = self._output_rate
         self.tab_schedule.new_exposure = self._new_exposure
         ed = self.tab_schedule.editor
@@ -562,6 +563,15 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._update_status()
         return self.plans
 
+    def clear_measured_current(self) -> None:
+        """Clear Measured Current: forget the beam current and map measured last (the saved maps stay)."""
+        if self.measured_pa is None and self.measured_map is None:
+            return
+        self.measured_pa = self.measured_map = None
+        self.tab_schedule.b_clear_current.setEnabled(False)
+        self.log("measured beam current cleared: the Exposures are planned with the typed reference current")
+        self.replan()
+
     def _output_rate(self):
         """The DAQ's output rate the exposure streams at (None: not known: the compiler's default)."""
         try:
@@ -578,7 +588,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                     calibration=self.settings.fieldcal(self.schedule.field_size),
                     preset=getattr(self.hw, "last_preset", None), positions=self.settings.positions(),
                     beamcals=self.settings.beamcals, start=start, field_sizes=self.settings.field_sizes,
-                    measured_pa=self.measured_pa, rate=self._output_rate())
+                    measured_pa=self.measured_pa, rate=self._output_rate(),
+                    current_maps=self.settings.current_maps)
 
     def warnings(self) -> list:
         return [(p.index, w) for p in (self.plans or self.replan()) for w in p.warnings]
@@ -1189,11 +1200,12 @@ class LithoWindow(QtWidgets.QMainWindow):
         if self._running():
             return None
         d = FieldSizesDialog(self.settings.field_sizes, self._field_at_1x(), self, fieldcals=self.settings.fieldcals,
-                             beamcals=self.settings.beamcals, axes=self.axes)
+                             beamcals=self.settings.beamcals, axes=self.axes, current_maps=self.settings.current_maps)
         self._sizes_dialog = d
         if not exec_:
             return d
         if d.exec() == QtWidgets.QDialog.Accepted:
+            self.settings.current_maps = d.current_maps()
             self.set_field_sizes(d.value(), d.calibrations())
         return d
 
@@ -1282,7 +1294,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                               stage_tolerance_um=self.settings.stage_tolerance_um,
                               review=self._review_calibration, beamcals=self.settings.beamcals,
                               review_beam=self._review_beamcal, field_sizes=self.settings.field_sizes,
-                              measured_pa=self.measured_pa, measured_map=self.measured_map)
+                              measured_pa=self.measured_pa, measured_map=self.measured_map,
+                              current_maps=self.settings.current_maps)
 
     # ---------------------------------------------------------------- calibration windows
     def _calwin(self) -> FieldCalWindow:
@@ -1590,11 +1603,17 @@ class LithoWindow(QtWidgets.QMainWindow):
         elif kind == "beam_current":
             self.measured_pa = float(data["current_pa"])
             self.measured_map = None  # (measured again, if the step maps)
+            self.tab_schedule.b_clear_current.setEnabled(True)
             self.log(f"beam current measured: {self.measured_pa:.4g} pA (the following Exposures' dwell)")
             self.replan()  # the Exposures' dwell and beam time in the list
         elif kind == "beam_current_map":
             self.measured_map = data["current_map"]
-            self.log(f"beam current {self.measured_map.describe()}: the following Exposures' dwell is corrected by it")
+            fs = self.schedule.field_size
+            if fs:
+                self.settings.current_maps[fs] = self.measured_map
+                self._save_settings()
+            self.log(f"beam current {self.measured_map.describe()}: the following Exposures' dwell is corrected by it"
+                     + (f"; saved for field size {fs}" if fs else ""))
             self.replan()
         elif kind == "focus_request":
             self.l_run.setText(f"focus and stigmate by hand at ×{data['magnification']:,}")

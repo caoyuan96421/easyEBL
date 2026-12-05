@@ -428,15 +428,16 @@ class FieldSizesDialog(QtWidgets.QDialog):
     :meth:`calibrations` the field and beam calibrations to store (ValueError for a bad row)."""
 
     COLS = ["Name", "Magnification", "Nominal WD (mm)", "Field (µm)", "Field cal rot (mrad)", "Beam sx", "Beam sy",
-            "Beam shear (mrad)"]
-    C_ROT, C_SX, C_SY, C_SHEAR = 4, 5, 6, 7
+            "Beam shear (mrad)", "Beam current map"]
+    C_ROT, C_SX, C_SY, C_SHEAR, C_MAP = 4, 5, 6, 7, 8
     _ORIG = QtCore.Qt.UserRole  # on the Name item: the field size's name when the dialog opened
     _BASE = QtCore.Qt.UserRole + 1  # on a calibration item: its text as stored (unchanged: kept as is)
 
     def __init__(self, sizes, field_at_1x_um: float | None = None, parent=None, fieldcals: dict | None = None,
-                 beamcals=None, axes: StageAxes | None = None):
+                 beamcals=None, axes: StageAxes | None = None, current_maps: dict | None = None):
         super().__init__(parent)
         self.setWindowTitle("Field sizes")
+        self.maps = dict(current_maps or {})  # {field size name as opened: CurrentMap} (Forget removes)
         self.k = field_at_1x_um
         self.fieldcals = dict(fieldcals or {})
         self.beamcals = list(beamcals or [])
@@ -456,10 +457,16 @@ class FieldSizesDialog(QtWidgets.QDialog):
         b_add.clicked.connect(lambda: self._add_row("new", 1000, 15.0))
         b_del = QtWidgets.QPushButton("Delete")
         b_del.clicked.connect(self._delete)
+        self.b_map = QtWidgets.QPushButton("Beam current map…")
+        self.b_map.setToolTip("the beam current across the field saved for the selected field size (Measure beam "
+                              "current → Map beam current), relative to the centre")
+        self.b_map.clicked.connect(lambda: self.show_map())
+        self.table.itemSelectionChanged.connect(self._map_button)
         h = QtWidgets.QHBoxLayout()
         h.addWidget(b_add)
         h.addWidget(b_del)
         h.addStretch(1)
+        h.addWidget(self.b_map)
         self.msg = QtWidgets.QLabel()
         self.msg.setStyleSheet("color:#f66")
         self.msg.setWordWrap(True)
@@ -473,16 +480,18 @@ class FieldSizesDialog(QtWidgets.QDialog):
         lay.addWidget(self.msg)
         lay.addWidget(self.bb)
         self._update()
-        self.resize(900, 340)
+        self.resize(1000, 340)
+        self._map_button()
 
     # ---------------------------------------------------------------- rows
     def _add_row(self, name, mag, wd, orig: str | None = None) -> None:
         self.table.blockSignals(True)
         r = self.table.rowCount()
         self.table.insertRow(r)
-        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", "", "", "", "", "")):
+        m = self.maps.get(orig) if orig else None
+        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", "", "", "", "", "", _map_text(m))):
             it = QtWidgets.QTableWidgetItem(v)
-            if c == 3:
+            if c in (3, self.C_MAP):
                 it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
             self.table.setItem(r, c, it)
         self.table.item(r, 0).setData(self._ORIG, orig)
@@ -537,6 +546,50 @@ class FieldSizesDialog(QtWidgets.QDialog):
         if r >= 0:
             self.table.removeRow(r)
             self._update()
+
+    # ---------------------------------------------------------------- beam current maps
+    def _map_of(self, r: int):
+        it = self.table.item(r, 0) if r >= 0 else None
+        orig = it.data(self._ORIG) if it is not None else None
+        return orig, (self.maps.get(orig) if orig else None)
+
+    def _map_button(self) -> None:
+        if hasattr(self, "b_map"):
+            self.b_map.setEnabled(self._map_of(_selected_row(self.table))[1] is not None)
+
+    def show_map(self, row: int | None = None, exec_: bool = True):
+        """The beam current map of the selected field size (*row*): a dialog; *Forget* drops it."""
+        r = _selected_row(self.table) if row is None else row
+        orig, m = self._map_of(r)
+        if m is None:
+            return None
+        d = CurrentMapDialog(m, self.table.item(r, 0).text(), self)
+        self._map_dialog = d
+        if not exec_:
+            return d
+        if d.exec() == CurrentMapDialog.FORGET:
+            self.forget_map(r)
+        return d
+
+    def forget_map(self, r: int) -> None:
+        orig, _ = self._map_of(r)
+        if orig:
+            self.maps.pop(orig, None)
+            self.table.blockSignals(True)
+            self.table.item(r, self.C_MAP).setText(_map_text(None))
+            self.table.blockSignals(False)
+            self._map_button()
+
+    def current_maps(self) -> dict:
+        """{field size name: CurrentMap} to store: a renamed field size keeps its map, a forgotten one is
+        dropped, a deleted field size's is kept."""
+        sizes = self.value()
+        rename = {}
+        for r in range(len(sizes)):
+            o = self.table.item(r, 0).data(self._ORIG)
+            if o:
+                rename[o] = sizes[r].name
+        return {rename.get(k, k): m for k, m in self.maps.items()}
 
     # ---------------------------------------------------------------- values
     def value(self) -> list:
@@ -654,6 +707,80 @@ class FieldSizesDialog(QtWidgets.QDialog):
             self.msg.setText(str(e))
             ok = False
         self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(ok)
+
+
+def _map_text(m) -> str:
+    if m is None:
+        return "—"
+    lo, hi = m.spread()
+    return f"{100 * lo:+.1f} … {100 * hi:+.1f} %"
+
+
+class CurrentMapDialog(QtWidgets.QDialog):
+    """A beam current map: the current across the field against the centre (%), interpolated as the
+    dwell correction uses it, the measured points marked with their values.  *Forget* closes it with
+    :attr:`FORGET`."""
+
+    FORGET = 2
+
+    def __init__(self, cmap, field_size: str = "", parent=None):
+        super().__init__(parent)
+        import numpy as np
+        import pyqtgraph as pg
+
+        self.setWindowTitle(f"Beam current map – {field_size}" if field_size else "Beam current map")
+        self.map = cmap
+        pts = cmap.points_um
+        half = 0.5 * cmap.field_um if cmap.field_um > 0 else (1.1 * float(np.max(np.abs(pts))) or 1.0)
+        n = 121
+        u = np.linspace(-half, half, n)
+        gx, gy = np.meshgrid(u, u)  # rows: y
+        z = (cmap.at(np.column_stack([gx.ravel(), gy.ravel()])) - 1.0).reshape(n, n) * 100.0
+        self.values = z
+        lo, hi = cmap.spread()
+        lo, hi = 100 * lo, 100 * hi
+        span = max(abs(lo), abs(hi), 0.1)
+        self.plot = pg.PlotWidget()
+        self.plot.setAspectLocked(True)
+        self.plot.setLabel("bottom", "scan x", "µm")
+        self.plot.setLabel("left", "scan y", "µm")
+        img = pg.ImageItem(z.T)  # ImageItem: [x, y]
+        img.setRect(QtCore.QRectF(-half, -half, 2 * half, 2 * half))
+        cm = pg.colormap.get("CET-D1")  # diverging: blue lower, red higher than the centre
+        img.setLookupTable(cm.getLookupTable(nPts=256))
+        img.setLevels((-span, span))
+        self.plot.addItem(img)
+        self.image = img
+        bar = pg.ColorBarItem(values=(-span, span), colorMap=cm, label="current vs. centre (%)", interactive=False)
+        bar.setImageItem(img, insert_in=self.plot.getPlotItem())
+        sc = pg.ScatterPlotItem(pos=pts, symbol="o", size=9, pen=pg.mkPen("k"), brush=pg.mkBrush(255, 255, 255))
+        self.plot.addItem(sc)
+        self.labels = []
+        for (x, y), r in zip(pts, cmap.ratio):
+            t = pg.TextItem(f"{100 * (r - 1):+.1f} %", color=(255, 255, 255), anchor=(0.5, 1.3))
+            t.setPos(float(x), float(y))
+            self.plot.addItem(t)
+            self.labels.append(t)
+        info = QtWidgets.QLabel(
+            f"Field size {field_size or '?'}" + (f" ({cmap.field_um:.4g} µm)" if cmap.field_um > 0 else "")
+            + f" · {len(cmap.ratio)} points · {lo:+.1f} … {hi:+.1f} % against the centre"
+            + (f" ({cmap.reference_pa:.4g} pA)" if cmap.reference_pa else "")
+            + (f" · measured {cmap.measured.replace('T', ' ')}" if cmap.measured else "")
+            + ".  The following Exposures' dwell is corrected by it: n · I_centre / I(x, y), whole samples "
+              "(between the points linear, outside them the nearest point's).")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#9aa")
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        bb.rejected.connect(self.reject)
+        forget = bb.addButton("Forget this map", QtWidgets.QDialogButtonBox.DestructiveRole)
+        forget.setToolTip("drop the saved map of this field size (stored when the Field sizes dialog is confirmed)")
+        forget.clicked.connect(lambda: self.done(self.FORGET))
+        self.b_forget = forget
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(info)
+        lay.addWidget(self.plot, 1)
+        lay.addWidget(bb)
+        self.resize(640, 600)
 
 
 class FieldCalSetupDialog(QtWidgets.QDialog):

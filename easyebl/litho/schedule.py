@@ -382,6 +382,9 @@ class BeamCurrentStep(Operation):
     #: *map_extent* of the field apart), a full-field image of *map_pixels* finds it at each (else a
     #: click), the current read there; the following Exposures' dwell is corrected by the map
     map_current: bool = False
+    #: not mapped: the map saved for the schedule's field size (from an earlier Map beam current) corrects
+    #: the following Exposures' dwell
+    use_saved_map: bool = False
     map_n: tuple = (4, 4)
     map_extent: float = 0.8
     map_pixels: int = 512
@@ -407,8 +410,10 @@ class BeamCurrentStep(Operation):
 
     def summary(self) -> str:
         if self.skip:
-            return f"skipped: {self.current_pa:g} pA" if self.current_pa else "skipped: no current set"
-        return ("in the Faraday cup" + (f", mapped {self.map_n[0]}×{self.map_n[1]}" if self.map_current else "")
+            return ((f"skipped: {self.current_pa:g} pA" if self.current_pa else "skipped: no current set")
+                    + (", the saved current map" if self.use_saved_map else ""))
+        return ("in the Faraday cup" + (f", mapped {self.map_n[0]}×{self.map_n[1]}" if self.map_current else
+                                        ", the saved current map" if self.use_saved_map else "")
                 + (f" (reference {self.current_pa:g} pA)" if self.current_pa else ""))
 
 
@@ -1131,7 +1136,8 @@ def _calibration_of(positions: dict):
 def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = None, presets=None,
          library: PatternLibrary | None = None, chips: dict | None = None, calibration=None,
          preset: str | None = None, positions: dict | None = None, beamcals=None, start: int = 0,
-         field_sizes=None, measured_pa: float | None = None, rate: float | None = None) -> list:
+         field_sizes=None, measured_pa: float | None = None, rate: float | None = None,
+         current_maps: dict | None = None) -> list:
     """Walk *schedule* without hardware.  *chips*: {chip name: measured ChipTransform} (else the
     nominal map from the chip origin; a Global Align is assumed to measure what is known);
     *calibration*: the field calibration of the schedule's field size (None: none),
@@ -1140,7 +1146,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
     *positions*: {name: StagePosition} (with the calibration sample); *field_sizes*: [FieldSize]
     (None: the defaults); *rate*: the DAC's output rate the exposure streams at (None: the
     schedule's vector-scan settings' default) – each dwell is rounded to whole samples and the point step
-    scaled; *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
+    scaled; *current_maps*: {field size: CurrentMap} saved (None: not checked); *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
     force must apply); *measured_pa*: the beam current a Measure beam current step measured (its
     Exposures' dwell and beam time; None: not measured yet).  One :class:`StepPlan` per operation."""
     from .fieldcal import Condition
@@ -1203,6 +1209,12 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                     if w:
                         sp.errors.append(w)
                         sp.warnings.append("ERROR: " + w)
+                if (op.use_saved_map and not (op.active and op.map_current) and current_maps is not None
+                        and schedule.field_size not in current_maps):
+                    e = (f"no beam current map saved for field size {schedule.field_size or '?'}: map it once "
+                         "(Map beam current)")
+                    sp.errors.append(e)
+                    sp.warnings.append("ERROR: " + e)
                 cur, measured = _current_after(op, i, cur, measured)
             elif isinstance(op, Exposure):
                 bc = find_beamcal(beams, cond)

@@ -627,6 +627,44 @@ def test_the_field_sizes_dialog(win, qtbot):
     assert LithoSettings.load(win.settings.path).field_sizes[0].magnification == 1000
 
 
+def test_the_beam_current_map_is_saved_per_field_size_and_shown(win, qtbot):
+    """A measured map is saved for the schedule's field size (litho.json, in %); Field sizes… shows it in
+    a column and as a plot (Beam current map…); Forget drops it."""
+    from easyebl.litho.currentmap import CurrentMap
+    from easyebl.litho.module.dialogs import CurrentMapDialog
+
+    fs = win.schedule.field_size
+    m = CurrentMap([[0, 0], [-80, 80], [80, 80], [-80, -80], [80, -80]], [1.0, 0.95, 1.0, 1.02, 1.04], 200.0, 200.0,
+                   "2026-12-04T10:00:00")
+    win.sig.event.emit("beam_current_map", {"index": 2, "current_map": m})
+    qtbot.waitUntil(lambda: win.settings.current_map(fs) is m)
+    saved = LithoSettings.load(win.settings.path).current_map(fs)
+    assert saved is not None and list(saved.ratio) == pytest.approx([1.0, 0.95, 1.0, 1.02, 1.04])
+    assert saved.measured == "2026-12-04T10:00:00" and saved.field_um == 200.0
+    import json
+
+    with open(win.settings.path, encoding="utf-8") as fh:
+        assert json.load(fh)["current_maps"][fs]["percent"] == pytest.approx([0.0, -5.0, 0.0, 2.0, 4.0])
+    d = win.field_sizes_dialog(exec_=False)
+    qtbot.addWidget(d)
+    r = next(i for i in range(d.table.rowCount()) if d.table.item(i, 0).text() == fs)
+    other = next(i for i in range(d.table.rowCount()) if i != r)
+    assert d.table.item(r, d.C_MAP).text() == "-5.0 … +4.0 %" and d.table.item(other, d.C_MAP).text() == "—"
+    d.table.selectRow(other)
+    assert not d.b_map.isEnabled()
+    d.table.selectRow(r)
+    assert d.b_map.isEnabled()
+    v = d.show_map(exec_=False)
+    qtbot.addWidget(v)
+    assert isinstance(v, CurrentMapDialog) and len(v.labels) == 5 and v.labels[1].toPlainText() == "-5.0 %"
+    assert v.values.shape == (121, 121) and v.values.min() == pytest.approx(-5.0, abs=0.01)
+    assert "200 pA" in v.findChildren(QtWidgets.QLabel)[0].text()
+    d.forget_map(r)
+    assert d.table.item(r, d.C_MAP).text() == "—" and fs not in d.current_maps()
+    win.settings.current_maps = d.current_maps()
+    assert win.settings.current_map(fs) is None
+
+
 def test_chip_heights_from_the_chips_tab(win, qtbot, demo):
     assert win.open_schedule(demo["schedule"])
     ct = win.tab_chips
@@ -1442,8 +1480,11 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     assert p.dwell_s == pytest.approx(10e-6) and p.beam_time_s == pytest.approx(p.points * 6e-6) and p.points > 0
     tab.select(3)
     assert "dwell 6 µs/point at 200 pA" in tab.editor.readout.text() and "beam time ≈" in tab.editor.readout.text()
-    win.measured_pa = None
-    win.replan()
+    # Clear Measured Current (top right of the step list): back to the typed reference current
+    assert tab.b_clear_current.isEnabled()
+    tab.b_clear_current.click()
+    assert win.measured_pa is None and win.measured_map is None and not tab.b_clear_current.isEnabled()
+    assert tab.row_text(2, 1) == "100 pA (ref.)" and tab.row_text(3, 1) == "300 µC/cm² · 12 µs · 20 nm"
     assert not any("no beam current" in w for i, w in win.validate() if i == 3)
     # skipped: the typed current; none → the Exposure cannot run
     tab.select(2)
@@ -1471,6 +1512,15 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     qtbot.waitUntil(lambda: tab.row_text(2, 1) == "200 pA, map -5.0…+0.0 %")
     mg.setChecked(False)
     win.measured_pa = win.measured_map = None
+    # Use saved beam current map: none saved for the field size – an error in the plan; saved – fine
+    win.settings.current_maps.pop(win.schedule.field_size, None)
+    tab.editor.use_saved_map.setChecked(True)
+    assert win.schedule[2].use_saved_map and "the saved current map" in win.schedule[2].summary()
+    assert any("no beam current map saved" in w for i, w in win.validate() if i == 2)
+    win.settings.current_maps[win.schedule.field_size] = CurrentMap([[0, 0]], [1.0])
+    assert not any("no beam current map saved" in w for i, w in win.validate() if i == 2)
+    tab.editor.use_saved_map.setChecked(False)
+    win.settings.current_maps.pop(win.schedule.field_size, None)
     boxes["Skip: do not measure, use the beam current below"].setChecked(True)
     assert win.schedule[2].skip and "skipped" in tab.row_text(2)
     assert not any("no beam current" in w for i, w in win.validate() if i == 3)  # the typed 100 pA

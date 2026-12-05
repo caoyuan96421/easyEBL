@@ -1034,8 +1034,17 @@ class OpEditor(QtWidgets.QWidget):
         self._current_map(f)
 
     def _current_map(self, f) -> None:
-        """The optional Map beam current group: the grid, its extent and the images' pixels."""
+        """Use saved beam current map, and the optional Map beam current group: the grid, its extent and
+        the images' pixels."""
         op = self.op
+        us = QtWidgets.QCheckBox("Use saved beam current map")
+        us.setChecked(op.use_saved_map)
+        us.setToolTip("the beam current map saved for the schedule's field size (measured by an earlier Map beam "
+                      "current; Calibration → Field sizes… shows it) corrects the following Exposures' dwell – also "
+                      "when the step is skipped.  Map beam current on: measured again (and saved) instead")
+        us.toggled.connect(lambda on: self._set("use_saved_map", bool(on)))
+        self.use_saved_map = us
+        f.addRow(us)
         g = QtWidgets.QGroupBox("Map beam current (across the field)")
         g.setCheckable(True)
         g.setChecked(op.map_current)
@@ -1473,6 +1482,7 @@ class ScheduleTab(QtWidgets.QWidget):
     runRequested = QtCore.Signal(int)  # from this step
     pauseRequested = QtCore.Signal(bool)
     abortRequested = QtCore.Signal()
+    clearCurrentRequested = QtCore.Signal()  # Clear Measured Current
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1524,6 +1534,13 @@ class ScheduleTab(QtWidgets.QWidget):
         bar.addStretch(1)
         self.count = QtWidgets.QLabel()
         bar.addWidget(self.count)
+        self.b_clear_current = QtWidgets.QPushButton("Clear Measured Current")
+        self.b_clear_current.setToolTip("forget the beam current (and beam current map) measured last: the Exposures "
+                                        "are planned with the typed reference current again, and a run from a later "
+                                        "step needs a new measurement (the saved maps per field size stay)")
+        self.b_clear_current.setEnabled(False)
+        self.b_clear_current.clicked.connect(self.clearCurrentRequested.emit)
+        bar.addWidget(self.b_clear_current)
 
         self.editor = OpEditor()
         self.editor.changed.connect(self._op_edited)

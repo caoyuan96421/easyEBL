@@ -663,7 +663,17 @@ the beam current in force (a Measure beam current step after it gives the new on
     samples) become `max(1, round(n · I_centre / I(x, y)))` – whole samples, no fraction, the point step
     and positions unchanged, fewer than 5 samples accepted.  Between the points the map is linear,
     outside them the nearest point's.  A Column setting that changes the beam, or a new Measure beam
-    current step, drops the map; a run from a later step uses the one measured last.
+    current step, drops the map; a run from a later step uses the one measured last.  **The map is
+    saved per field size** (litho.json: the points and the current there in % against the centre,
+    with the reference current, the field and the date); *Calibration → Field sizes…* shows its
+    spread in the *Beam current map* column, and **Beam current map…** plots it (the field coloured by
+    the interpolated current against the centre, the measured points with their %; *Forget this map*
+    drops it).
+  - **Use saved beam current map** (checkbox): without mapping again, the map saved for the schedule's
+    field size corrects the following Exposures' dwell – also when the step is skipped.  None saved: an
+    error in the plan.  With *Map beam current* on, the map is measured (and saved) instead.
+  - While the current is read – at the centre and at every map point – the cup's centre found is
+    marked on the SEM image (a yellow ring).
 * **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a
   schedule, at the schedule's field size (its magnification and Z set first), at a chosen stage
   position with a structured feature (Z_cal + ΔZ; the focus stays): a reference image, then one at each of a 3 × 3 grid (or 5-point

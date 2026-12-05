@@ -25,6 +25,8 @@ class CurrentMap:
     points_um: np.ndarray  # (N, 2) scan µm from the field centre (XCS)
     ratio: np.ndarray  # (N,) the current there ÷ the reference (the centre reading)
     reference_pa: float = 0.0  # the reference current (pA)
+    field_um: float = 0.0  # the field it was measured in (µm; 0: not known)
+    measured: str = ""  # when (ISO date and time)
     _interp: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -73,8 +75,13 @@ class CurrentMap:
         return f"map {100 * lo:+.1f} … {100 * hi:+.1f} % ({len(self.ratio)} points)"
 
     def to_dict(self) -> dict:
-        return {"points_um": self.points_um.tolist(), "ratio": self.ratio.tolist(), "reference_pa": self.reference_pa}
+        """The relative map: the points and the current there in % against the reference (saved per field
+        size in litho.json)."""
+        return {"points_um": self.points_um.tolist(), "percent": [round(100.0 * (r - 1.0), 6) for r in self.ratio],
+                "reference_pa": self.reference_pa, "field_um": self.field_um, "measured": self.measured}
 
     @classmethod
     def from_dict(cls, d: dict) -> "CurrentMap":
-        return cls(d["points_um"], d["ratio"], float(d.get("reference_pa", 0.0)))
+        ratio = ([1.0 + float(v) / 100.0 for v in d["percent"]] if "percent" in d else d["ratio"])
+        return cls(d["points_um"], ratio, float(d.get("reference_pa", 0.0)), float(d.get("field_um", 0.0)),
+                   str(d.get("measured", "")))

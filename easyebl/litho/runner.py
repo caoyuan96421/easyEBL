@@ -211,6 +211,9 @@ class LithoHardware:
         """Measured XCS position of each marker (µm, scan coordinates), or None to abort."""
         raise NotImplementedError
 
+    def show_cup(self, xy: tuple | None, label: str = "") -> None:
+        """Mark the Faraday cup's centre found at *xy* (scan µm) on the SEM image (None: clear the mark)."""
+
     def ask(self, text: str) -> bool:
         return False
 
@@ -415,6 +418,9 @@ class SimulatedHardware(LithoHardware):
         self.calls.append(("preset", name))
         self.preset = self.last_preset = name
 
+    def show_cup(self, xy, label=""):
+        self.calls.append(("show_cup", None if xy is None else (round(float(xy[0]), 3), round(float(xy[1]), 3)), label))
+
     def measure_marks(self, requests):
         out = []
         for r in requests:
@@ -560,7 +566,7 @@ class ScheduleRunner:
                  on_event: Callable | None = None, calibration: FieldCalResult | None = None,
                  positions: dict | None = None, stage_tolerance_um: float = 0.5, review: Callable | None = None,
                  beamcals=None, review_beam: Callable | None = None, field_sizes=None,
-                 measured_pa: float | None = None, measured_map=None):
+                 measured_pa: float | None = None, measured_map=None, current_maps: dict | None = None):
         self.schedule = schedule
         self.hw = hardware
         self.axes = axes or hardware.stage_axes()
@@ -581,6 +587,8 @@ class ScheduleRunner:
         #: the beam current map in force (Map beam current; None: no correction) and the one measured last
         self.current_map = None
         self.measured_map = measured_map
+        #: {field size name: CurrentMap} saved (Use saved beam current map)
+        self.current_maps = dict(current_maps or {})
         self.field = None
         self.magnification = None
         self.preset = getattr(hardware, "last_preset", None)
@@ -819,6 +827,8 @@ class ScheduleRunner:
                 self.log(f"the beam current map measured last: {self.current_map.describe()}")
         else:
             self.current_pa = float(meas.current_pa) if meas.current_pa > 0 else None
+        if self.current_map is None and meas.use_saved_map and not (meas.active and meas.map_current):
+            self._use_saved_map("the fixed steps skipped")
         if first.preset:
             self.preset = first.preset
         cond = self.condition
@@ -865,10 +875,12 @@ class ScheduleRunner:
         """Measure beam current (see the module docstring); *skip*: the typed current."""
         from ..hal.picoammeter import format_current
 
-        self.current_map = None  # a new current: the map (if any) is measured again
+        self.current_map = None  # a new current: the map (if any) is measured again, or the saved one used
         if op.skip:
             self.current_pa = float(op.current_pa) if op.current_pa > 0 else None
             self.log(f"step {i + 1}: beam current not measured: {op.current_pa:g} pA typed")
+            if op.use_saved_map:
+                self._use_saved_map(f"step {i + 1}")
             return "skipped"
         p = next((q for q in self.positions.values() if q.role == "faraday"), None)
         if p is None:
@@ -882,7 +894,9 @@ class ScheduleRunner:
         cx, cy = self._find_cup(i, width, int(op.pixels), (float(p.x), float(p.y)), (0.0, 0.0), "")
         self._check()
         self.log(f"step {i + 1}: cup centre at ({cx:+.2f}, {cy:+.2f}) µm in the field: beam parked, reading")
+        self.hw.show_cup((cx, cy), "Faraday cup")
         a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
+        self.hw.show_cup(None)
         if not a > 0:
             raise ScheduleError("the picoammeter reads no beam current in the Faraday cup")
         self.current_pa = a * 1e12
@@ -892,7 +906,21 @@ class ScheduleRunner:
         if op.map_current:
             m = self._map_current(i, op, (float(p.x), float(p.y)), (cx, cy), a)
             text += f"; {m.describe()}"
+        elif op.use_saved_map:
+            text += f"; saved {self._use_saved_map(f'step {i + 1}').describe()}"
         return text
+
+    def _use_saved_map(self, label: str):
+        """The beam current map saved for the schedule's field size corrects the following Exposures."""
+        fs = self.schedule.field_size
+        m = self.current_maps.get(fs) if fs else None
+        if m is None:
+            raise ScheduleError(f"no beam current map saved for field size {fs or '?'}: map it once (Measure beam "
+                                "current → Map beam current)")
+        self.current_map = m
+        self.log(f"{label}: the beam current map saved for field size {fs}" + (f" ({m.measured})" if m.measured else "")
+                 + f": {m.describe()}")
+        return m
 
     def _find_cup(self, i: int, width: float, pixels: int, cup: tuple, predicted: tuple, where: str) -> tuple:
         """(x, y) µm of the Faraday cup's centre in an image *width* wide (the cup's stage position *cup*,
@@ -946,7 +974,9 @@ class ScheduleRunner:
                 cx, cy = self._find_cup(i, field, op.map_pixels, stage0, (float(gx), float(gy)),
                                         f" (map point {k}/{nx * ny})")
                 self._check()
+                self.hw.show_cup((cx, cy), f"map {k}/{nx * ny}")
                 a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
+                self.hw.show_cup(None)
                 if not a > 0:
                     raise ScheduleError(f"map point {k}: the picoammeter reads no beam current in the Faraday cup at "
                                         f"({cx:+.1f}, {cy:+.1f}) µm")
@@ -956,7 +986,9 @@ class ScheduleRunner:
                 self.log(f"step {i + 1}: map point {k}/{nx * ny} at ({cx:+.1f}, {cy:+.1f}) µm: {format_current(a)} "
                          f"({100 * (a / a0 - 1):+.2f} %)")
             rows.append(" ".join(row))
-        m = CurrentMap(np.array(pts), np.array(ratios), a0 * 1e12)
+        from datetime import datetime
+
+        m = CurrentMap(np.array(pts), np.array(ratios), a0 * 1e12, field, datetime.now().isoformat(timespec="seconds"))
         self.current_map = m
         self.measured_map = m
         self.log(f"step {i + 1}: beam current map against the centre ({format_current(a0)}), rows top to bottom:\n  "
