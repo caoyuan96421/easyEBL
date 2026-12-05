@@ -924,7 +924,7 @@ class OpEditor(QtWidgets.QWidget):
             "then – when the run's chips have heights – Z moved and focused by hand again until the beam is in focus "
             "at their WD (the mean of WD2 / WD2x); the stage goes back to Z_cal afterwards.  One image of its "
             "square grid over the whole field of view, at ≤ 0.1 µm pixels (5000 × 5000 for a 500 µm field).  The "
-            "fit gives the beam's X / Y scale, shear and pincushion distortion; valid for the field size, at any WD.")
+            "fit gives the beam's X / Y scale, shear and every third-order distortion term (radial, spiral, 2-fold, 4-fold); valid for the field size, at any WD.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
         f.addRow(info)

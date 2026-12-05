@@ -428,8 +428,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
     :meth:`calibrations` the field and beam calibrations to store (ValueError for a bad row)."""
 
     COLS = ["Name", "Magnification", "Nominal WD (mm)", "Field (µm)", "Field cal rot (mrad)", "Beam sx", "Beam sy",
-            "Beam shear (mrad)", "Beam current map"]
-    C_ROT, C_SX, C_SY, C_SHEAR, C_MAP = 4, 5, 6, 7, 8
+            "Beam shear (mrad)", "Beam distortion", "Beam current map"]
+    C_ROT, C_SX, C_SY, C_SHEAR, C_DIST, C_MAP = 4, 5, 6, 7, 8, 9
     _ORIG = QtCore.Qt.UserRole  # on the Name item: the field size's name when the dialog opened
     _BASE = QtCore.Qt.UserRole + 1  # on a calibration item: its text as stored (unchanged: kept as is)
 
@@ -445,7 +445,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
         info = QtWidgets.QLabel(
             "Each field size is a magnification and a stage Z (1000 × the nominal WD); a schedule's run sets them, and "
             "the WD only when more than 2 mm from the nominal.  The calibrations are kept per field size: the "
-            "field calibration's rotation (stage ↔ beam) and the beam calibration (sx, sy, shear).  NaN: not set – "
+            "field calibration's rotation (stage ↔ beam) and the beam calibration (sx, sy, shear; its third-order "
+            "distortion is measured only – largest over the field shown).  NaN: not set – "
             "an Exposure needs both: measure them, or type them here.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
@@ -461,11 +462,16 @@ class FieldSizesDialog(QtWidgets.QDialog):
         self.b_map.setToolTip("the beam current across the field saved for the selected field size (Measure beam "
                               "current → Map beam current), relative to the centre")
         self.b_map.clicked.connect(lambda: self.show_map())
+        self.b_dist = QtWidgets.QPushButton("Beam distortion…")
+        self.b_dist.setToolTip("the selected field size's beam calibration: scale, shear, each third-order "
+                               "distortion term, the beam position error over the field and the fit residual")
+        self.b_dist.clicked.connect(lambda: self.show_distortion())
         self.table.itemSelectionChanged.connect(self._map_button)
         h = QtWidgets.QHBoxLayout()
         h.addWidget(b_add)
         h.addWidget(b_del)
         h.addStretch(1)
+        h.addWidget(self.b_dist)
         h.addWidget(self.b_map)
         self.msg = QtWidgets.QLabel()
         self.msg.setStyleSheet("color:#f66")
@@ -480,7 +486,7 @@ class FieldSizesDialog(QtWidgets.QDialog):
         lay.addWidget(self.msg)
         lay.addWidget(self.bb)
         self._update()
-        self.resize(1000, 340)
+        self.resize(1150, 340)
         self._map_button()
 
     # ---------------------------------------------------------------- rows
@@ -489,9 +495,9 @@ class FieldSizesDialog(QtWidgets.QDialog):
         r = self.table.rowCount()
         self.table.insertRow(r)
         m = self.maps.get(orig) if orig else None
-        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", "", "", "", "", "", _map_text(m))):
+        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", "", "", "", "", "", "", _map_text(m))):
             it = QtWidgets.QTableWidgetItem(v)
-            if c in (3, self.C_MAP):
+            if c in (3, self.C_DIST, self.C_MAP):
                 it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
             self.table.setItem(r, c, it)
         self.table.item(r, 0).setData(self._ORIG, orig)
@@ -533,6 +539,23 @@ class FieldSizesDialog(QtWidgets.QDialog):
             it.setText(v)
             it.setData(self._BASE, v)
             it.setToolTip(tips[c])
+        it = self.table.item(r, self.C_DIST)
+        if bc is None:
+            it.setText("—")
+            it.setToolTip("no beam calibration")
+        else:
+            f = self._field_of(r) or bc.field_um
+            it.setText(f"≤ {bc.max_distortion_um(f) * 1e3:.0f} nm" if f else ("none" if not any(bc.cubic) else "?"))
+            it.setToolTip("Third-order beam distortion at the field corner (Beam distortion… for the maps):\n"
+                          + "\n".join(f"{n}: {d * 1e3:+.1f} nm" + (f" at {a:+.0f}°" if a is not None else "")
+                                      for n, _, d, a in bc.terms(f)))
+        self._map_button()
+
+    def _field_of(self, r: int) -> float:
+        try:
+            return self.k / float(self.table.item(r, 1).text()) if self.k else 0.0
+        except (ValueError, AttributeError, ZeroDivisionError):
+            return 0.0
 
     def _changed(self, item) -> None:
         if item.column() == 1:  # another magnification: its calibrations
@@ -554,8 +577,23 @@ class FieldSizesDialog(QtWidgets.QDialog):
         return orig, (self.maps.get(orig) if orig else None)
 
     def _map_button(self) -> None:
+        r = _selected_row(self.table)
         if hasattr(self, "b_map"):
-            self.b_map.setEnabled(self._map_of(_selected_row(self.table))[1] is not None)
+            self.b_map.setEnabled(self._map_of(r)[1] is not None)
+        if hasattr(self, "b_dist"):
+            self.b_dist.setEnabled(r >= 0 and self._stored(r)[1] is not None)
+
+    def show_distortion(self, row: int | None = None, exec_: bool = True):
+        """The beam calibration stored for the selected field size (*row*): its terms and maps."""
+        r = _selected_row(self.table) if row is None else row
+        bc = self._stored(r)[1] if r >= 0 else None
+        if bc is None:
+            return None
+        d = BeamDistortionDialog(bc, self.table.item(r, 0).text(), self._field_of(r), self)
+        self._dist_dialog = d
+        if exec_:
+            d.exec()
+        return d
 
     def show_map(self, row: int | None = None, exec_: bool = True):
         """The beam current map of the selected field size (*row*): a dialog; *Forget* drops it."""
@@ -714,6 +752,42 @@ def _map_text(m) -> str:
         return "—"
     lo, hi = m.spread()
     return f"{100 * lo:+.1f} … {100 * hi:+.1f} %"
+
+
+class BeamDistortionDialog(QtWidgets.QDialog):
+    """A stored beam calibration: scales, shear, each third-order term, the beam position error over
+    the field and the fit residual (when the calibration kept it)."""
+
+    def __init__(self, cal, field_size: str = "", field_um: float = 0.0, parent=None):
+        super().__init__(parent)
+        from dataclasses import replace
+
+        from .beamcal_window import DistortionView, calibration_table
+
+        self.setWindowTitle(f"Beam distortion – {field_size}" if field_size else "Beam distortion")
+        shown = cal if (cal.field_um or not field_um) else replace(cal, field_um=float(field_um))
+        self.cal = shown
+        self.numbers = QtWidgets.QLabel(calibration_table(shown, fit=not cal.typed and bool(cal.rms_um)))
+        self.numbers.setTextFormat(QtCore.Qt.RichText)
+        self.numbers.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.numbers.setAlignment(QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
+        cond = cal.condition.describe() if getattr(cal, "condition", None) is not None else "?"
+        info = QtWidgets.QLabel(f"{cond} · field {shown.field_um:.4g} µm · " + ("typed" if cal.typed else
+                                f"measured {cal.created.replace('T', ' ')}"))
+        info.setStyleSheet("color:#9aa")
+        info.setWordWrap(True)
+        self.maps = DistortionView()
+        self.maps.set_result(shown)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        bb.rejected.connect(self.reject)
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(self.numbers)
+        top.addWidget(self.maps, 1)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(info)
+        lay.addLayout(top, 1)
+        lay.addWidget(bb)
+        self.resize(1000, 560)
 
 
 class CurrentMapDialog(QtWidgets.QDialog):

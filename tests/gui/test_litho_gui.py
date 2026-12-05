@@ -477,6 +477,8 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     bw = _waits(qtbot, lambda: win.beamcal_window)
     assert bw.isVisible() and "X scale" in bw.numbers.text() and "+2" in bw.numbers.text()
     assert bw._img.image.shape == (800, 800)  # the full image, not binned
+    assert "Spiral" in bw.numbers.text() and "4-fold" in bw.numbers.text()  # every third-order term
+    assert bw.maps.isTabEnabled(1) and bw.maps.residual_max_um is not None  # the fit residual map
     assert win.hw.z == ZC and win.beamcal() is None  # on the calibration sample; not before Accept
     assert ("move", 2000.0, 2000.0, ZC) in win.hw.calls and ("focus", 10000) in win.hw.calls
     bw.b_accept.click()
@@ -1052,6 +1054,40 @@ def test_the_field_sizes_dialog_shows_and_types_the_calibrations(win, qtbot):
     assert d.table.item(1, d.C_ROT).text() == "NaN"
     d.table.item(1, 1).setText("500")
     assert d.table.item(1, d.C_ROT).text() == "10.0000"
+
+
+def test_the_field_sizes_dialog_shows_the_beam_distortion(win, qtbot):
+    """The Beam distortion column: the largest third-order displacement over the field (the terms in the
+    tooltip); Beam distortion… shows the terms, the beam position error and the fit residual."""
+    from easyebl.litho.beamcal import BeamCalibration
+
+    s = 0.2 / (250.0 / np.sqrt(2)) ** 3  # radial 200, spiral 100 nm at the corner
+    st = win.settings
+    xy = np.array([[-50.0, -50.0], [50.0, 50.0], [0.0, 0.0]])
+    bc = BeamCalibration(sx=1.001, sy=0.999, cubic=(s, 0.5 * s, 0, 0, 0, 0, 0, 0), rms_um=0.002,
+                         condition=Condition(500.0, None, None, "250 µm"), field_um=250.0,
+                         residual_xy_um=xy, residual_um=np.full((3, 2), 0.001))
+    st.beamcals = [bc]
+    d = win.field_sizes_dialog(exec_=False)
+    qtbot.addWidget(d)
+    cell = d.table.item(1, d.C_DIST)
+    f = d._field_of(1)  # the row's field (from its magnification)
+    spiral = bc.terms(f)[1][2] * 1e3
+    assert cell.text() == f"≤ {bc.max_distortion_um(f) * 1e3:.0f} nm" and f"Spiral: {spiral:+.1f} nm" in cell.toolTip()
+    assert d.table.item(0, d.C_DIST).text() == "—"
+    d.table.selectRow(0)
+    assert not d.b_dist.isEnabled()
+    d.table.selectRow(1)
+    assert d.b_dist.isEnabled()
+    dd = d.show_distortion(exec_=False)
+    qtbot.addWidget(dd)
+    assert "Spiral" in dd.numbers.text() and "+100.0 nm" in dd.numbers.text() and "Fit rms" in dd.numbers.text()
+    assert dd.cal.field_um == 250.0  # the calibration's own field
+    assert dd.maps.isTabEnabled(1) and dd.maps.residual_max_um == pytest.approx(0.001 * np.sqrt(2))
+    # saved with the calibration
+    win._save_settings()
+    back = LithoSettings.load(st.path).beamcals[-1]
+    assert back.cubic == pytest.approx(bc.cubic) and back.residual_um.shape == (3, 2)
 
 
 def test_the_fov_is_inferred_without_a_field_calibration_at_this_magnification(win):

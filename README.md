@@ -557,7 +557,10 @@ the **focus** does the rest:
 magnification: the field calibration's **rotation** (mrad, stage ↔ beam) and the beam calibration's
 **sx, sy, shear** (mrad).  Each is **NaN** until measured (*Field calibration…*, a Beam calibration
 step) or typed there; typed or edited values are stored marked *typed*, and NaN removes one (the
-beam's three go together).  Renaming a field size keeps its calibrations.  Selecting a field size
+beam's three go together).  The **Beam distortion** column shows the largest third-order beam
+distortion over the field (each term in its tooltip; measured only, not typed), and *Beam
+distortion…* the selected field size's terms with the maps of the beam position error and the fit
+residual.  Renaming a field size keeps its calibrations.  Selecting a field size
 (its magnification, WD and Z) needs no calibration, but **an Exposure needs both**: without a field
 calibration, or a beam calibration (stored, or measured by an earlier Beam calibration step), the
 plan shows an error and the step fails before anything is written.
@@ -588,7 +591,7 @@ default 2 mm) or a Z below 0 fails before the stage moves.
 | CCS → SCS | `scs = G(ccs) = A_g·ccs + t_g` | nominal: `A_g = M` (stage mirror), `t_g` = chip origin; Global Align: 2 markers rotation + scale + shift, 3–4 affine; kept for every later Exposure on the chip |
 | field target | `s_f = G(c_f)`; `ŝ` = its read-back | |
 | FCS → BCS | `bcs = B·(A_g·fcs + G(c_f) − ŝ + δ_f)` | `B`: the field calibration's rotation (with `M`); `δ_f`: the field's Local marker (SCS) |
-| BCS → XCS | `xcs = L⁻¹·bcs·(1 − k·∣bcs∣²)`, the one-step inverse of `bcs = D(L·xcs)` | beam calibration: `L` = X / Y scale and shear, `k` pincushion |
+| BCS → XCS | `xcs = L⁻¹·D⁻¹(bcs)`, the inverse of `bcs = D(L·xcs)`, `D(q) = q + C(q)` (`D⁻¹` by 4 fixed-point steps) | beam calibration: `L` = X / Y scale and shear, `C` all third-order terms (radial, spiral, two 2-fold, 4-fold) |
 | XCS → volts | `V = xcs · 2V_fs / field` | the global field calibration (SEM window) |
 
 Marker picking runs the chain backwards with the same maps (the clicked XCS → BCS → SCS), so
@@ -627,8 +630,13 @@ the beam current in force (a Measure beam current step after it gives the new on
   *scan speed* (Fast 1 / 2, Slow 1 / 2 / 3; default Slow 1 – the editor shows about how long the
   image takes: ≈ 2 min for 5000 × 5000 at Slow 1, ≈ 8 min at Slow 3).  The grid's
   two lattice frequencies are demodulated and their phases fitted for the X / Y scale, shear and
-  pincushion `k` (the grid's rotation and shift are fitted and dropped).  A window shows the
-  image, the numbers, the fit residual and a map of the beam position error over the field;
+  **every third-order distortion term**, on equal footing: with `z = x + iy`,
+  `C(z) = c₁·z·∣z∣² + c₂·z̄·∣z∣² + c₃·z³ + c₄·z̄³` (8 numbers) – `Re c₁` radial (pincushion /
+  barrel), `Im c₁` **spiral** (a rotation growing with r²), `c₂`, `c₃` 2-fold, `c₄` 4-fold (the
+  grid's rotation and shift are fitted and dropped).  A window shows the image, the numbers (each
+  term as its displacement at the field corner), and two maps: the **beam position error** over
+  the field and the **fit residual** (measured − fitted at the fit's points: a pattern there is
+  distortion the model does not hold);
   *Accept* keeps it, saved in `litho.json`, for the **field size** (used at any WD on the chips);
   *Accept* (or *Use anyway*) and *Discard* close the window.
   Every accepted one is stored with its field size (the last one per field size and
@@ -636,8 +644,9 @@ the beam current in force (a Measure beam current step after it gives the new on
   schedule's field size instead of measuring (and measures when none is) – after the focus by
   hand on the calibration sample, which always happens; the step's line and
   editor show which one (its date and numbers).  One stored without a field size (an older file)
-  is not used.  The one-step inverse leaves an error of about 3·k²·r⁵ (≈ 40 nm at the field edge for
-  0.8 µm of distortion there).
+  is not used; one saved before the other third-order terms has its pincushion `k` as the radial
+  term.  The writing direction inverts the distortion by fixed-point iteration (4 steps: far below
+  a nanometre).
 * **Measure beam current**: first sets the magnification back to the field size's when it differs
   (e.g. zoomed in for the focus by hand, the Beam calibration reused); the image the Faraday cup is
   found in covers the **full field** of

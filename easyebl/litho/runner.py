@@ -48,7 +48,7 @@ While it runs the GUI locks the column (the Lithography window's ``runLock``): o
 contrast, ABC and zoom by beam stay free; focus and stigmation too while a focus by hand is asked.
 
 :class:`SimulatedHardware` has a hidden truth (sample rotation / stretch, the stage → beam
-rotation, the beam's scale / shear / pincushion, stage errors) and tells where each exposure
+rotation, the beam's scale / shear / third-order distortion, stage errors) and tells where each exposure
 really landed.
 """
 from __future__ import annotations
@@ -258,21 +258,28 @@ class LithoHardware:
 
 # ====================================================================== simulated
 class _TrueBeam:
-    """The simulator's hidden beam: ``bcs = D(L·xcs)``; the exact inverse by iteration."""
+    """The simulator's hidden beam: ``bcs = D(L·xcs)``, ``D(q) = q + C(q)`` (*cubic*: the 8 third-order
+    coefficients of :class:`~easyebl.litho.beamcal.BeamCalibration`; None: radial *k* only); the
+    exact inverse by iteration."""
 
-    def __init__(self, linear=None, k: float = 0.0):
+    def __init__(self, linear=None, k: float = 0.0, cubic=None):
         self.L = np.eye(2) if linear is None else np.asarray(linear, float)
-        self.k = float(k)
+        self.cubic = np.array([float(k)] + [0.0] * 7 if cubic is None else cubic, float)
+        self.k = float(self.cubic[0])
 
     def to_bcs(self, xcs):
+        from .beamcal import cubic_displacement
+
         q = np.atleast_2d(np.asarray(xcs, float)) @ self.L.T
-        return q * (1.0 + self.k * np.sum(q * q, axis=1))[:, None]
+        return q + cubic_displacement(q, self.cubic)
 
     def to_xcs(self, bcs):
+        from .beamcal import cubic_displacement
+
         b = np.atleast_2d(np.asarray(bcs, float))
         q = b.copy()
         for _ in range(30):
-            q = b / (1.0 + self.k * np.sum(q * q, axis=1))[:, None]
+            q = b - cubic_displacement(q, self.cubic)
         return q @ np.linalg.inv(self.L).T
 
 
@@ -286,8 +293,8 @@ class SimulatedHardware(LithoHardware):
       a random *stage_noise_um* error.
     * With the stage really at ``s`` a sample point at true stage position ``q`` is at
       ``bcs = B·(q − s)`` (*stage_to_beam* ``B``, default ``M``), and the beam reaches ``bcs`` from
-      ``xcs`` with ``bcs = D(L·xcs)`` (*beam_linear* ``L``, *beam_k* – what the beam calibration
-      measures).
+      ``xcs`` with ``bcs = D(L·xcs)`` (*beam_linear* ``L``, *beam_k* radial or *beam_cubic* all 8
+      third-order terms – what the beam calibration measures).
     * :meth:`capture_image` renders a random texture, or a 1 µm grid (*grid_at*: (centre, radius)
       on the stage) – both seen through the true maps.
     """
@@ -295,7 +302,7 @@ class SimulatedHardware(LithoHardware):
     def __init__(self, sample_linear=None, axes: StageAxes | None = None, field_at_1x_um: float = 100_000.0,
                  magnification: float = 1000.0, stage_noise_um: float = 0.0, mark_noise_um: float = 0.0,
                  presets=("default",), seed: int = 0, delay_s: float = 0.0, start=(0.0, 0.0), pivot=(0.0, 0.0),
-                 stage_to_beam=None, stall_um=(0.0, 0.0), beam_linear=None, beam_k: float = 0.0,
+                 stage_to_beam=None, stall_um=(0.0, 0.0), beam_linear=None, beam_k: float = 0.0, beam_cubic=None,
                  grid_at=None, grid_pitch_um: float = 1.0, grid_rotation_rad: float = 0.01,
                  wd_mm: float | None = 15.0, image_noise: float = 0.05, image_contrast: float = 1.0,
                  start_z: float = 15000.0, cup_at=None, beam_current_a: float = 200e-12):
@@ -305,7 +312,7 @@ class SimulatedHardware(LithoHardware):
         self.pivot = np.asarray(pivot, float)
         self.axes = axes or S3000_AXES
         self.B = self.axes.matrix if stage_to_beam is None else np.asarray(stage_to_beam, float)
-        self.beam = _TrueBeam(beam_linear, beam_k)
+        self.beam = _TrueBeam(beam_linear, beam_k, beam_cubic)
         self.k = float(field_at_1x_um)
         self.mag = float(magnification)
         self.stage_noise = float(stage_noise_um)

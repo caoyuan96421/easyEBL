@@ -52,7 +52,13 @@ def test_noisy_squares():
     img, px = synthetic_grid(1000, 100.0, kind="squares", noise=0.3, seed=3,
                              **{**TRUE, "rotation_rad": -0.2})
     cal = fit_grid(img, px)
-    _check(cal, TRUE["sx"], TRUE["sy"], TRUE["shear"], TRUE["k"], tol_s=5e-5, tol_sh=1e-4, tol_k=0.03)
+    # with all third-order terms free, the shear trades with the x²y-like terms under noise: the
+    # parameters scatter more, the map itself stays within a few nm
+    _check(cal, TRUE["sx"], TRUE["sy"], TRUE["shear"], TRUE["k"], tol_s=5e-5, tol_sh=3e-4, tol_k=0.03)
+    true = BeamCalibration(sx=TRUE["sx"], sy=TRUE["sy"], shear=TRUE["shear"], k=TRUE["k"])
+    u = np.linspace(-45, 45, 19)
+    x = np.column_stack([a.ravel() for a in np.meshgrid(u, u)])
+    assert np.abs(cal.to_bcs(x) - true.to_bcs(x)).max() < 0.01
     assert cal.rotation_mrad == pytest.approx(-200.0, abs=0.2)
 
 
@@ -87,20 +93,60 @@ def test_poor_fit_carries_result():
     assert e.value.result.sx == pytest.approx(1.0, abs=1e-3)
 
 
+S3 = 0.5 / 50.0 ** 3  # 0.5 µm at 50 µm
+ALL_TERMS = (S3, -0.7 * S3, 0.3 * S3, 0.2 * S3, -0.4 * S3, 0.25 * S3, 0.15 * S3, -0.3 * S3)
+
+
+@pytest.mark.parametrize("i", range(8))
+def test_each_third_order_term_alone(i):
+    """Every third-order term is fitted on equal footing: each alone (the spiral among them) is found,
+    and nothing else."""
+    c = [0.0] * 8
+    c[i] = S3
+    img, px = synthetic_grid(800, 100.0, sx=1.003, sy=0.997, shear=0.002, rotation_rad=0.3, cubic=c)
+    cal = fit_grid(img, px)
+    np.testing.assert_allclose(np.array(cal.cubic) / S3, np.array(c) / S3, atol=2e-3)
+    _check(cal, 1.003, 0.997, 0.002, c[0] or 0.0, tol_k=2e-3)
+    assert cal.rotation_mrad == pytest.approx(300.0, abs=0.05) and cal.rms_um < 0.005
+
+
+def test_all_third_order_terms_and_the_residual():
+    img, px = synthetic_grid(1000, 100.0, cubic=ALL_TERMS, **{**TRUE, "k": 0.0})
+    cal = fit_grid(img, px)
+    np.testing.assert_allclose(np.array(cal.cubic) / S3, np.array(ALL_TERMS) / S3, atol=2e-3)
+    assert cal.shear == pytest.approx(TRUE["shear"], abs=5e-5)
+    assert cal.residual_xy_um.shape == cal.residual_um.shape and len(cal.residual_um) > 100
+    rms = float(np.sqrt(np.mean(np.sum(cal.residual_um ** 2, axis=1))))
+    assert rms == pytest.approx(cal.rms_um, rel=0.2)
+    names = [t[0] for t in cal.terms()]
+    assert names[:2] == ["Radial", "Spiral"] and len(names) == 5
+    assert cal.terms()[1][2] == pytest.approx(-0.7 * S3 * (100 / math.sqrt(2)) ** 3)
+    assert cal.max_distortion_um() > abs(cal.terms()[0][2])
+
+
+def test_spiral_shows_as_residual_with_radial_only():
+    """A spiral the radial-only model could not hold: now fitted, nothing left in the residual."""
+    c = [0.0, S3] + [0.0] * 6
+    img, px = synthetic_grid(800, 100.0, cubic=c)
+    cal = fit_grid(img, px)
+    assert cal.max_um < 0.01 and cal.cubic[1] == pytest.approx(S3, rel=2e-3)
+
+
 def test_forward_inverse_round_trip():
     cal = BeamCalibration(sx=1.003, sy=0.997, shear=0.002, k=K_TEST, field_um=100.0)
     ang = np.linspace(0, 2 * np.pi, 37)
-    for r in (1.0, 10.0, 50.0):
+    full = BeamCalibration(sx=1.003, sy=0.997, shear=0.002, cubic=[4 * v for v in ALL_TERMS], field_um=100.0)
+    for r in (1.0, 10.0, 50.0, 70.0):
         x = r * np.column_stack([np.cos(ang), np.sin(ang)])
-        back = cal.to_xcs(cal.to_bcs(x))
-        err = np.linalg.norm(back - x, axis=1).max()
-        rb = np.linalg.norm(cal.to_bcs(x), axis=1).max()
-        assert err <= 3.5 * K_TEST ** 2 * rb ** 5 + 1e-12  # the one-step inverse: ≈ 3k²r⁵
+        for c in (cal, full):
+            back = c.to_xcs(c.to_bcs(x))
+            assert np.linalg.norm(back - x, axis=1).max() < 1e-4  # < 0.1 nm
     assert cal.to_bcs([0.0, 0.0]).shape == (2,)
     np.testing.assert_allclose(cal.linear_to_xcs(cal.linear_to_bcs([3.0, -4.0])), [3.0, -4.0])
     assert cal.distortion_at(50.0) == pytest.approx(0.8)
     assert cal.edge_distortion_um() == pytest.approx(K_TEST * (100 / math.sqrt(2)) ** 3)
-    assert "ppm" in cal.describe()
+    assert "ppm" in cal.describe() and "spiral" in cal.describe()
+    assert cal.cubic == (K_TEST,) + (0.0,) * 7  # k alone: the radial term
 
 
 def test_identity():
@@ -111,6 +157,7 @@ def test_identity():
     np.testing.assert_array_equal(cal.to_bcs(x), x)
     np.testing.assert_array_equal(cal.to_xcs(x), x)
     assert not BeamCalibration(k=1e-9).is_identity
+    assert not BeamCalibration(cubic=[0, 0, 0, 0, 0, 0, 0, 1e-9]).is_identity
 
 
 class _Cond:
@@ -135,6 +182,13 @@ def test_dict_round_trip():
     for f in ("sx", "sy", "shear", "k", "shift_um", "pixels", "created", "position", "name", "field_um"):
         assert getattr(back, f) == getattr(cal, f)
     assert BeamCalibration.from_dict(d).condition == {"m": 800}
+    # all terms and the residual; a calibration saved before the terms: k is radial, the id unchanged
+    full = BeamCalibration(cubic=ALL_TERMS, residual_xy_um=[[1.0, 2.0]], residual_um=[[0.001, -0.002]])
+    b2 = BeamCalibration.from_dict(json.loads(json.dumps(full.to_dict())))
+    assert b2.cubic == pytest.approx(ALL_TERMS) and b2.residual_um.tolist() == [[0.001, -0.002]]
+    old = {k: v for k, v in d.items() if k not in ("cubic", "residual_xy_um", "residual_um")}
+    b3 = BeamCalibration.from_dict(old)
+    assert b3.cubic == (2e-7,) + (0.0,) * 7 and b3.id == f"{cal.created}|1.001,0.999,0.0001,2e-07"
     cfg = BeamCalConfig(pitch_um=2.0, pixels=3000, position="cal")
     assert BeamCalConfig.from_dict(json.loads(json.dumps(cfg.to_dict()))) == cfg
 
@@ -147,7 +201,7 @@ class _FakeHw:
     def field_um(self):
         return 100.0
 
-    def capture_image(self, width_um, px, frames):
+    def capture_image(self, width_um, px, frames, speed=None):
         self.calls.append((width_um, px, frames))
         return synthetic_grid(px, width_um, **self.kw)
 
