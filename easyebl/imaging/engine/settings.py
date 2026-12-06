@@ -121,7 +121,7 @@ class EngineOptions:
     """
 
     rate: float | None = None
-    latency_s: float = 0.1
+    latency_s: float = 0.25
     max_latency_s: float = 1.0
     averaging: int = 1
     ai_range_v: float | None = None

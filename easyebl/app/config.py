@@ -44,7 +44,7 @@ class DAQSection:
     preset: str = "usb6363"  # wiring preset: "usb6363" or "default"
     config_file: str = ""  # optional DAQConfig JSON; replaces the preset
     rate: float | None = None  # sample clock (S/s); None: device maximum (500 kS/s on the simulator)
-    latency_ms: float = 100.0  # output buffer depth (setting-change latency)
+    latency_ms: float = 250.0  # output buffer depth (setting-change latency)
     ai_terminal: str | None = None  # video input mode; None: the preset's
     ai_range_v: float | None = None  # video input range (±V); None: the preset's
     invert_x: bool = False  # reverse the X deflection output
