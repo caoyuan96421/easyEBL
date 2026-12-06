@@ -1,6 +1,6 @@
 {
  "format": "easyebl-schedule",
- "version": 5,
+ "version": 7,
  "name": "dummy demo",
  "settings": {
   "fill_direction": "x",
@@ -10,120 +10,151 @@
   "max_z_change_um": 2000.0
  },
  "vector_settings": {},
- "chips": [
+ "fields": [
   {
-   "name": "Demo chip",
-   "origin": [
-    5000.0,
-    5000.0
-   ],
-   "note": "",
-   "height": {
-    "mode": "none",
-    "wd_mm": null,
-    "points": [],
-    "z_um": null
-   }
-  }
- ],
- "operations": [
-  {
-   "type": "column",
-   "label": "",
-   "enabled": true,
-   "preset": "",
-   "field_size": "250 \u00b5m",
-   "current_pa": 100.0
-  },
-  {
-   "type": "beam_calibration",
-   "label": "",
-   "enabled": true,
-   "config": {
-    "pitch_um": 1.0,
-    "pixels": 5000,
-    "frames": 1,
-    "max_rms_um": 0.05,
-    "position": "",
-    "filter_periods": 3.0,
-    "manual_focus": true,
-    "focus_magnification": 10000
+   "column": {
+    "type": "column",
+    "label": "",
+    "enabled": true,
+    "preset": "",
+    "field_size": "250 \u00b5m",
+    "set_beam": true
    },
-   "reuse": false
-  },
-  {
-   "type": "exposure",
-   "label": "no alignment",
-   "enabled": true,
-   "chip": "Demo chip",
-   "path": "multifield_demo.gds",
-   "top": "",
-   "layers": [
-    [
-     1,
-     0
-    ]
-   ],
-   "dose": {
-    "mode": "auto",
-    "property_attr": null,
-    "table": {},
-    "default": 1.0,
-    "value_scale": 1.0
+   "beam_calibration": {
+    "type": "beam_calibration",
+    "label": "",
+    "enabled": true,
+    "config": {
+     "pitch_um": 1.0,
+     "pixels": 5000,
+     "frames": 1,
+     "speed": "Slow 1",
+     "max_rms_um": 0.05,
+     "position": "",
+     "filter_periods": 3.0,
+     "focus_magnification": 10000,
+     "focus_iterations": 6
+    },
+    "reuse": false
    },
-   "offset": [
-    0.0,
-    0.0
-   ],
-   "cell_origin": false,
-   "order": "file",
-   "dwell_us": 0.5,
-   "step_nm": 20.0,
-   "global_align": false,
-   "global_markers": [],
-   "local_align": false,
-   "local_markers": [],
-   "view_um": 10.0,
-   "align_tolerance_um": 0.5
-  },
-  {
-   "type": "exposure",
-   "label": "align only",
-   "enabled": true,
-   "chip": "Demo chip",
-   "path": "",
-   "top": "",
-   "layers": null,
-   "dose": {
-    "mode": "auto",
-    "property_attr": null,
-    "table": {},
-    "default": 1.0,
-    "value_scale": 1.0
-   },
-   "offset": [
-    0.0,
-    0.0
-   ],
-   "cell_origin": false,
-   "order": "file",
-   "dwell_us": 1.0,
-   "step_nm": 20.0,
-   "global_align": true,
-   "global_markers": [
-    [
-     -45.0,
-     -45.0
+   "beam_current": {
+    "type": "beam_current",
+    "label": "",
+    "enabled": true,
+    "skip": true,
+    "current_pa": 100.0,
+    "view_um": null,
+    "pixels": 256,
+    "settle_s": 0.5,
+    "samples": 5,
+    "map_current": false,
+    "use_saved_map": false,
+    "map_n": [
+     4,
+     4
     ],
-    [
-     45.0,
-     45.0
-    ]
-   ],
-   "local_align": false,
-   "local_markers": [],
-   "view_um": 10.0,
-   "align_tolerance_um": 0.5
+    "map_extent": 0.8,
+    "map_pixels": 512
+   },
+   "chips": [
+    {
+     "name": "Demo chip",
+     "origin": [
+      5000.0,
+      5000.0
+     ],
+     "height": {
+      "mode": "constant",
+      "wd_mm": 11.0,
+      "points": [],
+      "z_um": 11000.0
+     },
+     "rotation_mrad": 0.0,
+     "scale": 1.0,
+     "shear_mrad": 0.0,
+     "exposures": [
+      {
+       "type": "exposure",
+       "label": "no alignment",
+       "enabled": true,
+       "chip": "Demo chip",
+       "path": "multifield_demo.gds",
+       "top": "",
+       "layers": [
+        1
+       ],
+       "offset": [
+        0.0,
+        0.0
+       ],
+       "cell_origin": false,
+       "dose_uC_cm2": 300.0,
+       "step_nm": 20.0,
+       "global_align": false,
+       "global_markers": [],
+       "local_align": false,
+       "local_markers": [],
+       "view_um": 10.0,
+       "align_tolerance_um": 0.5,
+       "array": false,
+       "array_n": [
+        2,
+        2
+       ],
+       "array_pitch": [
+        10.0,
+        10.0
+       ],
+       "array_dose_step": 0.1,
+       "array_same_field": true,
+       "array_centered": false
+      },
+      {
+       "type": "exposure",
+       "label": "align only",
+       "enabled": true,
+       "chip": "Demo chip",
+       "path": "",
+       "top": "",
+       "layers": null,
+       "offset": [
+        0.0,
+        0.0
+       ],
+       "cell_origin": false,
+       "dose_uC_cm2": 300.0,
+       "step_nm": 20.0,
+       "global_align": true,
+       "global_markers": [
+        [
+         -45.0,
+         -45.0
+        ],
+        [
+         45.0,
+         45.0
+        ]
+       ],
+       "local_align": false,
+       "local_markers": [],
+       "view_um": 10.0,
+       "align_tolerance_um": 0.5,
+       "array": false,
+       "array_n": [
+        2,
+        2
+       ],
+       "array_pitch": [
+        10.0,
+        10.0
+       ],
+       "array_dose_step": 0.1,
+       "array_same_field": true,
+       "array_centered": false
+      }
+     ]
+    }
+   ]
   }
  ]
 }

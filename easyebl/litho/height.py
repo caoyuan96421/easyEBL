@@ -12,9 +12,8 @@ does the rest:
 A chip height is only good at the Z it was recorded at (:attr:`ChipHeight.z_um`): recording it
 with the stage elsewhere than the field size's Z is warned about (the Height dialog).  Modes:
 
-* **constant** – one WD2 for the whole chip;
-* **map** – WD2x at ≥ 3 points;
-* **none** – the focus is left as it is.
+* **constant** – one WD2 for the whole chip (Single height);
+* **map** – WD2x at ≥ 3 points (Height map).
 """
 from __future__ import annotations
 
@@ -25,7 +24,7 @@ import numpy as np
 
 __all__ = ["fit_plane", "ChipHeight", "HEIGHT_MODES", "Z_MATCH_UM", "z_problem"]
 
-HEIGHT_MODES = ("none", "constant", "map")
+HEIGHT_MODES = ("constant", "map")
 #: a chip height recorded farther than this from the field size's Z is warned about (µm)
 Z_MATCH_UM = 1.0
 
@@ -63,10 +62,10 @@ def fit_plane(points) -> tuple[np.ndarray, float]:
 
 @dataclass
 class ChipHeight:
-    """The height of a chip as the WD in focus: *mode* none | constant (*wd_mm*, WD2) | map
-    (*points*: [(x, y, WD mm)], CCS µm – WD2x), all recorded with the stage at *z_um*."""
+    """The height of a chip as the WD in focus: *mode* constant (*wd_mm*, WD2) | map (*points*:
+    [(x, y, WD mm)], CCS µm – WD2x), all recorded with the stage at *z_um*."""
 
-    mode: str = "none"
+    mode: str = "constant"
     wd_mm: float | None = None
     points: list = field(default_factory=list)
     z_um: float | None = None
@@ -85,16 +84,14 @@ class ChipHeight:
 
     @property
     def ready(self) -> bool:
-        """The chip has a usable height (mode none: nothing to use)."""
-        return self.mode != "none" and self.problem() is None
+        """The chip has a usable height."""
+        return self.problem() is None
 
     def problem(self, z_cal: float | None = None, check_z: bool = False) -> str | None:
-        """Why the height cannot be used (None: usable, or mode none).  *check_z*: also that it was
-        recorded at the calibration Z *z_cal*."""
-        if self.mode == "none":
-            return None
+        """Why the height cannot be used (None: usable).  *check_z*: also that it was recorded at the
+        calibration Z *z_cal*."""
         if self.mode == "constant" and self.wd_mm is None:
-            return "WD2 not recorded"
+            return "no focus (WD) set"
         if self.mode == "map":
             try:
                 self.plane()
@@ -113,7 +110,7 @@ class ChipHeight:
         return []
 
     def wd_at(self, ccs) -> float | None:
-        """The WD (mm) in focus at the CCS point *ccs* (None: mode none, or not usable)."""
+        """The WD (mm) in focus at the CCS point *ccs* (None: not usable)."""
         if self.mode == "constant":
             return self.wd_mm
         if self.mode == "map":
@@ -137,7 +134,7 @@ class ChipHeight:
     def describe(self) -> str:
         at = "" if self.z_um is None else f" at Z {self.z_um:.0f} µm"
         if self.mode == "constant":
-            return "WD2 not recorded" if self.wd_mm is None else f"WD2 {self.wd_mm:.3f} mm{at}"
+            return "no focus (WD) set" if self.wd_mm is None else f"WD {self.wd_mm:.3f} mm{at}"
         if self.mode == "map":
             try:
                 (a, b, c), rms = self.plane()
@@ -145,7 +142,7 @@ class ChipHeight:
                 return f"map: {e}"
             return (f"map {len(self.points)} pts, tilt {self.tilt_mrad():.2f} mrad, rms {rms * 1e3:.1f} µm"
                     + at)
-        return "focus kept"
+        return self.mode
 
     def to_dict(self) -> dict:
         return {"mode": self.mode, "wd_mm": self.wd_mm, "points": [list(p) for p in self.points],
@@ -156,4 +153,5 @@ class ChipHeight:
         d = d or {}
         if "value_um" in d and "wd_mm" not in d:  # an older file: H = WD − Z, not convertible
             return cls()
-        return cls(str(d.get("mode", "none")), d.get("wd_mm"), d.get("points") or [], d.get("z_um"))
+        mode = str(d.get("mode", "constant"))
+        return cls(mode if mode in HEIGHT_MODES else "constant", d.get("wd_mm"), d.get("points") or [], d.get("z_um"))

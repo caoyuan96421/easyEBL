@@ -40,8 +40,17 @@ def _schedule(*ops, fs="100 µm", current_pa=100.0, measure=False, **kw) -> Sche
     if not ops or not isinstance(ops[0], ColumnSetting):
         ops.insert(0, ColumnSetting())
     ops[0].field_size = fs
-    s = Schedule(ops, **kw)
+    s = Schedule.from_ops(ops, **kw)
     s[2].skip, s[2].current_pa = not measure, current_pa
+    _focused(s)
+    return s
+
+
+def _focused(s: Schedule) -> Schedule:
+    """Every chip of *s* without a focus: in focus at WD 15 mm at Z_cal (the simulator's)."""
+    for c in s.chips:
+        if c.height.mode == "constant" and c.height.wd_mm is None:
+            c.height = ChipHeight("constant", 15.0, z_um=Z_CAL)
     return s
 
 
@@ -309,7 +318,7 @@ def test_schedule_chips_roundtrip_and_errors(tmp_path, frac_gds):
     t = Schedule.load(p)
     assert t.to_dict() == s.to_dict() and t.exposures[0].path == s.exposures[0].path
     assert t.exposures[0].layers == [(1, 0)] and t.chips == s.chips and t.exposures[0].align_tolerance_um == 0.2
-    assert t.field_size == "100 µm" and t.to_dict()["version"] == 6
+    assert t.field_size == "100 µm" and t.to_dict()["version"] == 7
     d = s.to_dict()
     for v in (2, 5):  # only the current version is read
         d["version"] = v
@@ -343,7 +352,8 @@ def test_field_sizes_and_the_magnification():
     assert any("not a magnification the SEM accepts (nearest: ×900)" in w
                for w in plan(bad, 100_000.0, field_sizes=sizes)[0].warnings)
     assert any("no field size named 'nope'" in w for w in plan(_schedule(fs="nope"), 1e5, field_sizes=SIZES)[0].warnings)
-    assert any("no field size chosen" in w for w in plan(Schedule(), 1e5, field_sizes=SIZES)[0].warnings)
+    assert any("no field size chosen" in w for w in plan(_schedule(fs=""), 1e5, field_sizes=SIZES)[0].warnings)
+    assert Schedule().field_size == "500 µm"  # a new Field setting's
     r = ScheduleRunner(bad, SimulatedHardware(), positions=POS, field_sizes=sizes)
     assert r.run() == "failed" and r.states[0] == "failed"
     # the first Column setting: the field size's magnification (a whole number); a WD within 2 mm of the
@@ -359,7 +369,7 @@ def test_field_sizes_and_the_magnification():
 
 def test_plan_fields_targets_and_warnings(frac_gds):
     s = _schedule(chips=[Chip("A", ORIGIN)])
-    s.add(Exposure(chip="A", path=frac_gds), Exposure(chip="nope", path=frac_gds),
+    s.add(Exposure(chip="A", path=frac_gds),
           Exposure(chip="A", path=frac_gds, offset=(0.0, 0.0), global_align=True,
                    global_markers=[(-30.0, -30.0), (30.0, 30.0)]))
     ps = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)
@@ -370,13 +380,15 @@ def test_plan_fields_targets_and_warnings(frac_gds):
     assert any(e.startswith("no field calibration for field size 100 µm") for e in p.errors)
     assert not any("no beam calibration" in e for e in p.errors)  # the schedule's Beam calibration step measures it
     s1 = Schedule.from_dict(s.to_dict())
-    s1.operations.pop(1)
+    s1.fields[0].beamcal.enabled = False  # the Field setting's Beam calibration skipped
     p1 = plan(s1, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)
-    assert any(e.startswith("no beam calibration for 100 µm") for e in p1[2].errors)
-    assert all(f.wd is None for f in p.fields) and any("has no height: the focus is kept" in w for w in p.warnings)
+    assert any(e.startswith("no beam calibration for 100 µm") for e in p1[3].errors)
+    assert all(f.wd == 15.0 for f in p.fields)
+    s1.chips[0].height = ChipHeight("constant")  # no focus set: a warning
+    p1 = plan(s1, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)
+    assert any("chip A: no focus (WD) set" in w for w in p1[3].warnings)
     assert any("no calibration sample" in w for w in ps[0].warnings)
-    assert any("no chip named 'nope'" in w for w in ps[4].warnings) and not ps[4].fields
-    assert ps[5].fields[0].is_global and ps[5].fields[0].name.startswith("F1")
+    assert ps[4].fields[0].is_global and ps[4].fields[0].name.startswith("F1")
     # the 50 µm field (×2000): F2 (40 × 80) does not fit
     s.field_size = "50 µm"
     p = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)[3]
@@ -397,14 +409,21 @@ def test_plan_fields_targets_and_warnings(frac_gds):
 
 
 def test_plan_calibrations_by_field_size(frac_gds):
-    s = _schedule(Exposure(chip="A", path=frac_gds), ColumnSetting(preset="other"), Exposure(chip="A", path=frac_gds),
-                  chips=[Chip("A", ORIGIN)])
+    # three Field settings: 100 µm, 100 µm with another beam preset, 50 µm – each with a chip
+    s = _focused(_schedule(Exposure(chip="A", path=frac_gds), ColumnSetting(preset="other", field_size="100 µm"),
+                           Exposure(chip="B", path=frac_gds), ColumnSetting(field_size="50 µm"),
+                           Exposure(chip="C", path=frac_gds), chips=[Chip("A", ORIGIN)]))
+    assert [len(f.chips) for f in s.fields] == [1, 1, 1] and [type(o) for o in s].count(ColumnSetting) == 3
+    assert s.field_of(7).field_size == "100 µm" and s.field_of("C").field_size == "50 µm"
+    assert s.run_start(5) == 4 and s.run_start(7) == 7
     bc = BeamCalibration(sx=1.001, condition=Condition(1000, None, 15.0, "100 µm"))
     cal = _calibrated(bc)["calibration"]
-    ps = plan(s, 1e5, S3000_AXES, library=PatternLibrary(), beamcals=[bc], positions=POS, calibration=cal,
-              field_sizes=SIZES)
-    assert ps[3].calibrated and ps[3].beamcal is bc
-    assert ps[5].calibrated and ps[5].beamcal is bc  # another beam preset: the same calibrations (per field size)
+    ps = plan(s, 1e5, S3000_AXES, library=PatternLibrary(), beamcals=[bc], positions=POS,
+              calibrations={"100 µm": cal}, field_sizes=SIZES)
+    assert ps[3].calibrated and ps[3].beamcal is bc and ps[3].field_um == 100.0
+    assert ps[7].calibrated and ps[7].beamcal is bc  # another beam preset: the same calibrations (per field size)
+    assert ps[11].field_um == 50.0 and not ps[11].calibrated  # 50 µm: its own field size, not calibrated
+    assert any(e.startswith("no field calibration for field size 50 µm") for e in ps[11].errors)
     assert find_beamcal([bc], Condition(1000, "anything", 12.0, "100 µm")) is bc  # any preset, any WD
     assert find_beamcal([bc], Condition(1000, None, 15.0, "other size")) is None
     old = BeamCalibration(condition=Condition(1000, None, 15.0))  # stored without a field size (an older file)
@@ -549,11 +568,11 @@ def test_runner_out_of_field_abort_errors_and_stage_check(frac_gds):
     assert r.run(N_FIXED) == "failed" and r.states[N_FIXED] == "failed"
     assert runner(SimulatedHardware(start=ORIGIN, stall_um=(2.0, 0.5)), stage_tolerance_um=3.0).run(N_FIXED) == "done"
     with pytest.raises(StageError):
-        ScheduleRunner(s, SimulatedHardware(stall_um=(1.0, 0.0))).move_stage(0.0, 0.0)
-    e.chip = "missing"
+        ScheduleRunner(s, SimulatedHardware(stall_um=(1.5, 0.0))).move_stage(0.0, 0.0)  # tolerance 1 µm per axis
+    h, s.chips[0].height = s.chips[0].height, ChipHeight("constant")  # no focus set on the chip
     r = runner(SimulatedHardware(start=ORIGIN))
     assert r.run(N_FIXED) == "failed" and r.states[N_FIXED] == "failed"
-    e.chip = "A"
+    s.chips[0].height = h
     e.global_align, e.global_markers = True, [(0.0, 0.0), (120.0, 0.0)]  # not in one field
     assert runner(SimulatedHardware(start=ORIGIN)).run(N_FIXED) == "failed"
     e.global_align = False
@@ -604,7 +623,7 @@ def test_the_field_calibration_outside_a_schedule():
     tex = StagePosition("tex", 3000.0, 3000.0)
     pos = dict(POS, tex=tex)
     cfg = FieldCalConfig(position="tex", settle_s=0.0)
-    s = Schedule([ColumnSetting(field_size="100 µm")])
+    s = Schedule.from_ops([ColumnSetting(field_size="100 µm")])
     b = _rot(0.5) @ S3000_AXES.matrix
     seen, events = [], []
     hw = SimulatedHardware(stage_to_beam=b, wd_mm=14.0)
@@ -900,24 +919,24 @@ def test_heights_and_the_plane_fit():
         fit_plane([(0, 0, 1), (1, 0, 1)])
     with pytest.raises(ValueError, match="one line"):
         fit_plane([(0, 0, 1), (1, 1, 2), (2, 2, 3)])
-    none = ChipHeight()
-    assert none.wd_at((0, 0)) is None and not none.ready and none.problem() is None and none.describe() == "focus kept"
-    const = ChipHeight("constant")
-    assert not const.ready and "not recorded" in const.problem() and const.wd_at((0, 0)) is None
+    const = ChipHeight()  # Single height, no focus set yet (there is no "keep the focus")
+    assert const.mode == "constant" and not const.ready and "no focus (WD) set" in const.problem()
+    assert const.wd_at((0, 0)) is None and const.describe() == "no focus (WD) set"
     const.wd_mm, const.z_um = 11.25, 11000.0
     assert const.ready and const.wd_at((1e4, -1e4)) == 11.25 and const.tilt_mrad() is None
     assert const.problem(11000.5, check_z=True) is None  # within 1 µm
     assert "not at the field size's Z" in const.problem(11010.0, check_z=True)
     assert "the schedule has no field size" in const.problem(None, check_z=True)
-    assert "WD2 11.250 mm at Z 11000" in const.describe()
+    assert "WD 11.250 mm at Z 11000" in const.describe()
     m = ChipHeight("map", points=[(0, 0, 11.0), (1000, 0, 11.01), (0, 1000, 10.99)], z_um=11000.0)
     assert m.ready and m.wd_at((1200.0, 0.0)) == pytest.approx(11.012)
     assert m.tilt_mrad() == pytest.approx(math.hypot(10.0, 10.0))  # 10 µm of WD over 1 mm in x and in y
     assert ChipHeight.from_dict(m.to_dict()) == m and "3 pts" in m.describe() and m.wds() == [11.0, 11.01, 10.99]
     assert "at least 3" in ChipHeight("map", points=[(0, 0, 1)]).problem()
-    with pytest.raises(ValueError):
-        ChipHeight("tilted")
-    assert ChipHeight.from_dict({"mode": "constant", "value_um": 3000.0}).mode == "none"  # an older file's H
+    for bad in ("tilted", "none"):
+        with pytest.raises(ValueError):
+            ChipHeight(bad)
+    assert ChipHeight.from_dict({"mode": "none"}) == ChipHeight()
     chip = Chip("A", ORIGIN, height=m)
     assert chip.wd_at((0.0, 0.0)) == pytest.approx(11.0) and Chip("B").wd_at((0, 0)) is None
     assert Chip.from_dict(chip.to_dict()) == chip
@@ -926,13 +945,15 @@ def test_heights_and_the_plane_fit():
 
 def test_the_fixed_first_steps(tmp_path):
     s = Schedule()
-    assert [type(o) for o in s] == list(FIXED_STEPS) and s.field_size == ""
+    assert [type(o) for o in s] == list(FIXED_STEPS) and s.field_size == "500 µm" and len(s.fields) == 1
     s.add(Exposure(chip="A"), Exposure(chip="B"))
-    assert [s.can_delete(i) for i in range(5)] == [False, False, False, True, True]
-    assert s.can_move(3, 4) and not s.can_move(3, 2) and not s.can_move(0, 1)
-    assert Schedule.is_fixed(2) and not Schedule.is_fixed(3)
-    off = Schedule([ColumnSetting(enabled=False), BeamCalibrationStep(enabled=False), BeamCurrentStep(enabled=False)])
-    assert all(o.enabled for o in off)  # the fixed steps always run (Measure beam current: skippable)
+    assert [s.is_fixed(i) for i in range(5)] == [True, True, True, False, False]
+    assert [c.name for c in s.fields[0].chips] == ["A", "B"] and s.field_of(4) is s.fields[0]
+    off = Schedule.from_ops([ColumnSetting(enabled=False), BeamCalibrationStep(enabled=False),
+                             BeamCurrentStep(enabled=False)])
+    # the field size is always set (Beam setting: set_beam), the current step skipped by .skip; the Beam
+    # calibration by .enabled
+    assert off[0].enabled and off[2].enabled and not off[1].enabled
     assert s[2].current_pa == 100.0 and not s[2].skip  # measured by default; 100 pA the reference
     assert s[2].view_um is None and Schedule.from_dict(s.to_dict())[2].view_um is None  # the full field
     s.field_size = "250 µm"
@@ -968,7 +989,7 @@ def test_the_focus_follows_each_chip_and_z_stays(frac_gds):
     log = []
     r = ScheduleRunner(s, hw, **_calibrated(), on_event=lambda k, d: log.append(str(d.get("message", ""))))
     assert r.run(N_FIXED) == "failed" and not hw.exposures
-    assert not any(c[0] == "move" for c in hw.calls) and any("not recorded" in t for t in log), log
+    assert not any(c[0] == "move" for c in hw.calls) and any("no focus (WD) set" in t for t in log), log
     # recorded at another Z than Z_cal: no check at run time (the Height dialog warned when it was recorded)
     s.chips[0].height = ChipHeight("constant", wd_mm=15.3, z_um=15100.0)
     hw = SimulatedHardware(start=ORIGIN)
@@ -986,6 +1007,7 @@ def test_the_focus_follows_each_chip_and_z_stays(frac_gds):
 
 def test_the_field_size_and_run_from_k(frac_gds):
     s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s.chips[0].height = ChipHeight("constant", 15.2, z_um=Z_CAL)  # (not the nominal 15 mm)
     log = []
 
     def on(kind, d):
@@ -997,13 +1019,13 @@ def test_the_field_size_and_run_from_k(frac_gds):
     log.clear()
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(s, hw, **dict(_calibrated(), beamcals=[]), on_event=on)
-    assert r.run(N_FIXED) == "failed" and not hw.exposures and hw.calls == [("prepare",)]
+    assert r.run(N_FIXED) == "failed" and not hw.exposures and hw.calls == [("prepare",), ("error", -1, "")]
     assert any("no beam calibration" in t for t in log), log
     # … the column set to the field size: its ×, its Z (X / Y stay); the WD kept within 2 mm of the nominal
     hw = SimulatedHardware(start=ORIGIN, magnification=2000, start_z=14000.0, wd_mm=13.0)
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done" and hw.exposures
     assert hw.calls[1:3] == [("mag", 1000), ("move", ORIGIN[0], ORIGIN[1], 15000.0)]
-    assert not any(c[0] == "wd" for c in hw.calls) and not any(c[0] == "focus" for c in hw.calls)
+    assert ("wd", 15.0) not in hw.calls and not any(c[0] == "focus" for c in hw.calls)  # (15.2: the chip's)
     hw = SimulatedHardware(start=ORIGIN, wd_mm=17.5)  # 2.5 mm off: set to the nominal
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done"
     assert hw.calls[1] == ("wd", 15.0)
@@ -1019,13 +1041,18 @@ def test_the_field_size_and_run_from_k(frac_gds):
     r = ScheduleRunner(s, hw, **_runnable(s))
     assert r.run(1) == "done" and ("focus", 10000) in hw.calls  # the stored beam calibration: still focused
     assert r.states == ["done", "done", "skipped", "done"]
-    # later Column settings change the beam only
-    s.add(ColumnSetting(preset="default"), BeamCurrentStep(skip=True, current_pa=50.0),
-          Exposure(chip="A", path=frac_gds))
+    # a second Field setting (the same field size, another beam; its Beam calibration skipped: the stored one)
+    s.add(ColumnSetting(preset="default", field_size="100 µm"), BeamCalibrationStep(enabled=False),
+          BeamCurrentStep(skip=True, current_pa=50.0), Exposure(chip="B", path=frac_gds))
+    _focused(s)
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(s, hw, **_calibrated())
-    assert r.run(N_FIXED) == "done" and ("preset", "default") in hw.calls and r.current_pa == 50.0
-    assert [c for c in hw.calls if c[0] == "mag"] == []
+    assert r.run(N_FIXED) == "done" and ("preset", "default") in hw.calls and r.current_pa == 50.0, r.states
+    assert r.states[N_FIXED + 2] == "skipped" and [c for c in hw.calls if c[0] == "mag"] == []
+    # its Beam setting off: the beam kept
+    s.fields[1].column.set_beam = False
+    hw = SimulatedHardware(start=ORIGIN)
+    assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done" and not any(c[0] == "preset" for c in hw.calls)
 
 
 def test_a_run_starts_with_the_sem_running_and_parks_only_when_done(frac_gds):
@@ -1041,10 +1068,142 @@ def test_a_run_starts_with_the_sem_running_and_parks_only_when_done(frac_gds):
                        **kw)
     assert r.run(N_FIXED) == "done" and not any(c[0] == "move" and c[1:3] == (3000.0, 1000.0) for c in hw.calls)
     assert any("Faraday cup's position" in m for m in logs)
-    s[N_FIXED].chip = "missing"  # fails: the stage stays
+    s.chips[0].height = ChipHeight("constant")  # no focus set: fails (the user aborts), the stage stays
     hw = SimulatedHardware(start=ORIGIN)
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "failed"
-    assert hw.calls == [("prepare",)]
+    assert hw.calls == [("prepare",), ("error", N_FIXED, "")]
+
+
+def _frac_run(frac_gds, **hw_kw):
+    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    hw = SimulatedHardware(start=ORIGIN, **hw_kw)
+    logs = []
+    r = ScheduleRunner(s, hw, on_event=lambda kind, d: logs.append(d.get("text", d.get("message", "")))
+                       if kind in ("log", "step") else None, **_calibrated())
+    return s, hw, r, logs  # the log lines and the steps' messages
+
+
+def test_an_error_in_a_field_asks_and_retries_only_that_field(frac_gds):
+    """An error in a field: the user decides.  Retry repeats only that field (the others are not written
+    twice); Ignore leaves it and goes on; Abort fails the run."""
+    _, hw, r, _ = _frac_run(frac_gds)
+    assert r.run(N_FIXED) == "done"
+    n = len(hw.exposures)
+    assert n >= 2
+    _, hw, r, logs = _frac_run(frac_gds)
+    hw.fail["move"] = [None, StageError("the stage did not reach the target")]  # the 2nd field's move
+    hw.error_answers = ["retry"]
+    assert r.run(N_FIXED) == "done" and r.states[N_FIXED] == "done"
+    assert len(hw.exposures) == n  # every field once
+    (e,) = hw.errors
+    assert e.index == N_FIXED and e.where.startswith("field ") and f"(2/{n})" in e.where and not e.written
+    assert e.choices == ("retry", "ignore", "abort") and "StageError" in e.error and e.link is None
+    assert any("ERROR StageError" in m and "waiting for you" in m for m in logs)
+    # Ignore: that field is left, the run goes on
+    _, hw, r, logs = _frac_run(frac_gds)
+    hw.fail["move"] = [None, StageError("stuck")]
+    hw.error_answers = ["ignore"]
+    assert r.run(N_FIXED) == "done" and len(hw.exposures) == n - 1 and len(r.ignored) == 1
+    assert any("1 failed (ignored)" in m for m in logs) and any("1 error(s) ignored" in m for m in logs)
+    # Abort (the default answer): failed, as before
+    _, hw, r, _ = _frac_run(frac_gds)
+    hw.fail["move"] = [None, StageError("stuck")]
+    assert r.run(N_FIXED) == "failed" and r.states[N_FIXED] == "failed" and len(hw.exposures) == 1
+
+
+def test_an_error_after_the_writing_began_says_so(frac_gds):
+    _, hw, r, _ = _frac_run(frac_gds)
+    assert r.run(N_FIXED) == "done"
+    n = len(hw.exposures)
+    _, hw, r, _ = _frac_run(frac_gds)
+    hw.fail["expose_after"] = [RuntimeError("the DAQ stopped")]
+    hw.error_answers = ["retry"]
+    assert r.run(N_FIXED) == "done"
+    assert hw.errors[0].written and "MAY BE ALREADY WRITTEN" in hw.errors[0].text()
+    assert len(hw.exposures) == n + 1  # the field written again, as asked
+    _, hw, r, _ = _frac_run(frac_gds)
+    hw.fail["expose"] = [RuntimeError("the DAQ is busy")]  # refused before writing: nothing written
+    hw.error_answers = ["retry"]
+    assert r.run(N_FIXED) == "done" and not hw.errors[0].written and len(hw.exposures) == n
+
+
+def test_a_step_error_retry_after_a_fix_or_ignore(frac_gds):
+    s, hw, r, _ = _frac_run(frac_gds)
+    h, s.chips[0].height = s.chips[0].height, ChipHeight("constant")  # no focus set on the chip
+
+    def fix(report):
+        s.chips[0].height = h  # the user fixes it, then Retry
+        return "retry"
+
+    hw.error_answers = [fix]
+    assert r.run(N_FIXED) == "done" and len(hw.errors) == 1 and hw.exposures
+    s.chips[0].height = ChipHeight("constant")
+    _, hw2, _, _ = _frac_run(frac_gds)
+    hw2.error_answers = ["ignore"]
+    r2 = ScheduleRunner(s, hw2, **_calibrated())
+    assert r2.run(N_FIXED) == "done" and r2.states[N_FIXED] == "failed" and not hw2.exposures
+    assert len(r2.ignored) == 1
+    s.chips[0].height = h
+
+
+def test_an_uncertain_link_pauses_the_run_and_retry_resyncs(frac_gds):
+    """The link went uncertain (a stage reply timed out): caught before the run / the next step or
+    field, Retry resynchronises (again when it fails), Abort stops."""
+    _, hw, r, logs = _frac_run(frac_gds)
+    hw.link_state = "uncertain (no response to '#00R3' within 2 s)"
+    hw.resync_fails = 1
+    hw.error_answers = ["retry", "retry"]
+    assert r.run(N_FIXED) == "done" and hw.exposures
+    assert [c for c in hw.calls if c[0] == "resync"] == [("resync",), ("resync",)]
+    e = hw.errors[0]
+    assert e.index == -1 and e.choices == ("retry", "abort") and e.link.startswith("uncertain")
+    assert "Retry resynchronises the link" in e.text()
+    assert any("could not be resynchronised" in m for m in logs) and any("resynchronised: stage at" in m for m in logs)
+
+    class _Stalls(SimulatedHardware):  # the link goes uncertain at the 2nd field's move
+        moves = 0
+
+        def move_stage(self, x, y, z=None):
+            self.moves += 1
+            if self.moves == 2:
+                self.link_state = "uncertain (no response to '#00R3')"
+                raise RuntimeError("ConnectionUncertain: no response to '#00R3'")
+            super().move_stage(x, y, z)
+
+    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    hw = _Stalls(start=ORIGIN)
+    hw.error_answers = ["retry"]
+    assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done"
+    assert hw.errors[0].link and ("resync",) in hw.calls
+    hw = _Stalls(start=ORIGIN)  # abort
+    assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "failed"
+
+
+def test_the_park_at_the_faraday_cup_asks_retry_or_ignore(frac_gds):
+    _, hw, r, _ = _frac_run(frac_gds)
+    assert r.run(N_FIXED) == "done"
+    moves = sum(c[0] == "move" for c in hw.calls)
+    _, hw, r, logs = _frac_run(frac_gds)
+    hw.fail["move"] = [None] * (moves - 1) + [StageError("stuck")]
+    hw.error_answers = ["abort"]  # not offered: taken as Ignore
+    assert r.run(N_FIXED) == "done" and hw.errors[-1].choices == ("retry", "ignore")
+    assert any("not parked at the Faraday cup" in m for m in logs)
+    _, hw, r, _ = _frac_run(frac_gds)
+    hw.fail["move"] = [None] * (moves - 1) + [StageError("stuck")]
+    hw.error_answers = ["retry"]
+    assert r.run(N_FIXED) == "done" and hw.calls[-1] == ("move", 3000.0, 1000.0, 15000.0)
+
+
+def test_abort_while_an_error_waits(frac_gds):
+    _, hw, r, _ = _frac_run(frac_gds)
+    hw.fail["move"] = [StageError("stuck")]
+
+    def abort(report):
+        r.abort()  # the run's Abort while the question is open
+        return "retry"
+
+    hw.error_answers = [abort]
+    assert r.run(N_FIXED) == "failed" and not hw.exposures
 
 
 def test_global_align_in_a_dummy_field_0(demo):

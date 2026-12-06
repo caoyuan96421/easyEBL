@@ -26,8 +26,15 @@ every cubic term of both components, 8 coefficients (1/µm²).  With ``z = q_x +
 * ``c₄``: the **4-fold** term (square-symmetric).
 
 Only ``c₁`` is the same in any rotated frame; the others are along the scan axes.  :attr:`cubic`
-stores ``(Re c₁, Im c₁, Re c₂, Im c₂, Re c₃, Im c₃, Re c₄, Im c₄)``.  The writing direction inverts
-``D`` by fixed-point iteration (``q ← b − C(q)``, until it moves less than 10⁻⁷ µm, at most 30
+stores ``(Re c₁, Im c₁, Re c₂, Im c₂, Re c₃, Im c₃, Re c₄, Im c₄)``.
+
+``Q`` is the **second order** along the scan axes (an even error a symmetric deflection would not
+have – amplifier non-linearity, a lag that bends the line), 6 coefficients (1/µm)::
+
+    Q(q) = (e₁·x² + e₂·x·y + e₃·y²,  f₁·x² + f₂·x·y + f₃·y²)
+
+stored in :attr:`BeamCalibration.quad` as ``(e₁, e₂, e₃, f₁, f₂, f₃)``.  So ``D(q) = q + Q(q) +
+C(q)``.  The writing direction inverts ``D`` by fixed-point iteration (``q ← b − Q(q) − C(q)``, until it moves less than 10⁻⁷ µm, at most 30
 steps: the error shrinks by ≈ 3|c|r² per step, a few steps for a percent of distortion)::
 
     xcs = L⁻¹ · D⁻¹(b)
@@ -46,11 +53,16 @@ modulo the lattice).
    Gaussian low-pass of ``filter_periods`` periods and subsampling on a coarse grid (done as two
    small matrix products per row chunk, float32/complex64), giving the lattice phase there;
 3. least-squares fit of ``Φ_i/2π = e_iᵀ·R(−θ)·D(L·x)/pitch + c_i`` – θ, sx, sy, shear, all 8
-   third-order coefficients (scaled alike by the image half-diagonal) and the two offsets – started
+   third-order and 6 second-order coefficients (scaled alike by the image half-diagonal) and the two
+   offsets – started
    from the coarse lattice ``W = R(−θ)·L`` (QR);
 4. two more passes with the fitted (non-linear) model as carrier: the remaining phase is then
    small and flat, so the low-pass does not bias it (a chirped carrier would bias the scale by
    ≈ 4·k·σ²) and no unwrapping is needed.
+
+The first *skip_left_um* (20 µm) from the image's left edge are left out of the fit and of
+everything reported (rms, worst residual, the residual map): every line starts there right after
+the flyback, while the deflection is still settling – an error of the image, not of the beam.
 
 The fit's residual at each point (measured − fitted, µm in BCS) is kept with the result
 (:attr:`BeamCalibration.residual_xy_um` / :attr:`~BeamCalibration.residual_um`).
@@ -65,11 +77,12 @@ from typing import Callable
 import numpy as np
 
 __all__ = ["BeamCalError", "BeamCalibration", "BeamCalConfig", "fit_grid", "synthetic_grid",
-           "measure_beam_calibration", "cubic_displacement", "CUBIC_TERMS"]
+           "measure_beam_calibration", "cubic_displacement", "quad_displacement", "CUBIC_TERMS",
+           "QUAD_TERMS"]
 
 _FFT_CROP = 2048  # px: the central part used for the coarse lattice
 _PEAK_SNR = 12.0  # fundamental / median spectrum in the search annulus
-_SQUARE_TOL = 0.05  # |g2| / |g1| within ±5 %
+_SQUARE_TOL = 0.25  # |g2| / |g1| within ±25 % (as far as the peak search looks: 0.75 … 1.33 × the pitch)
 _ORTHO_TOL = 0.08  # rad: angle between g1 and g2 within 90° ± this
 _REFINE_PASSES = 2
 _INVERSE_STEPS = 30
@@ -84,6 +97,20 @@ CUBIC_TERMS = (
     ("2-fold z³", "anisotropic stretch ∝ r²", (4, 5)),
     ("4-fold z̄³", "square-symmetric", (6, 7)),
 )
+
+
+#: the second-order terms, in the order of :attr:`BeamCalibration.quad`
+QUAD_TERMS = ("Δx ∝ x²", "Δx ∝ x·y", "Δx ∝ y²", "Δy ∝ x²", "Δy ∝ x·y", "Δy ∝ y²")
+
+
+def quad_displacement(q, quad) -> np.ndarray:
+    """``Q(q)``: the second-order displacement (µm) at *q* (…, 2) µm for the 6 coefficients *quad*
+    (1/µm, see the module docstring)."""
+    q = np.asarray(q, float)
+    e = np.asarray(quad, float)
+    x, y = q[..., 0], q[..., 1]
+    xx, xy, yy = x * x, x * y, y * y
+    return np.stack([e[0] * xx + e[1] * xy + e[2] * yy, e[3] * xx + e[4] * xy + e[5] * yy], axis=-1)
 
 
 def cubic_displacement(q, cubic) -> np.ndarray:
@@ -113,15 +140,18 @@ def _now() -> str:
 
 @dataclass
 class BeamCalibration:
-    """``bcs = D(L·xcs)`` with ``L = [[sx, shear], [0, sy]]``, ``D(q) = q + C(q)`` (all third-order
-    terms, :attr:`cubic`; ``k`` is its radial part – given alone, as in calibrations saved before the
-    other terms, it is the whole distortion)."""
+    """``bcs = D(L·xcs)`` with ``L = [[sx, shear], [0, sy]]``, ``D(q) = q + Q(q) + C(q)`` (the
+    second-order terms, :attr:`quad` – zeros in calibrations saved before them; all third-order terms,
+    :attr:`cubic`; ``k`` is its radial part – given alone, as in calibrations saved before the other
+    terms, it is the whole third order)."""
 
     sx: float = 1.0
     sy: float = 1.0
     shear: float = 0.0
     k: float = 0.0  # 1/µm²: the radial term (= cubic[0])
     cubic: tuple | None = None  # (Re c1, Im c1, Re c2, Im c2, Re c3, Im c3, Re c4, Im c4), 1/µm² (None: k only)
+    quad: tuple | None = None  # second order (e1, e2, e3, f1, f2, f3), 1/µm (None: zeros)
+    skip_left_um: float = 0.0  # the strip at the image's left edge left out of the fit
     # info
     rotation_mrad: float = 0.0  # grid rotation (nuisance, modulo 90°)
     shift_um: tuple = (0.0, 0.0)  # grid shift in BCS (nuisance, modulo the lattice)
@@ -148,6 +178,8 @@ class BeamCalibration:
             c += [0.0] * (8 - len(c))
         self.cubic = tuple(c)
         self.k = c[0]
+        e = [float(v) for v in (self.quad or ())][:6]
+        self.quad = tuple(e + [0.0] * (6 - len(e)))
         for name in ("residual_xy_um", "residual_um"):
             v = getattr(self, name)
             if v is not None:
@@ -164,6 +196,8 @@ class BeamCalibration:
         s = f"{self.created}|{self.sx:.9g},{self.sy:.9g},{self.shear:.9g},{self.k:.6g}"
         if any(self.cubic[1:]):
             s += "," + ",".join(f"{v:.6g}" for v in self.cubic[1:])
+        if any(self.quad):
+            s += "|q" + ",".join(f"{v:.6g}" for v in self.quad)
         return s
 
     @classmethod
@@ -172,23 +206,34 @@ class BeamCalibration:
 
     @property
     def is_identity(self) -> bool:
-        return self.sx == 1.0 and self.sy == 1.0 and self.shear == 0.0 and not any(self.cubic)
+        return (self.sx == 1.0 and self.sy == 1.0 and self.shear == 0.0 and not any(self.cubic)
+                and not any(self.quad))
+
+    @property
+    def _distorted(self) -> bool:
+        return any(self.cubic) or any(self.quad)
+
+    def _displacement(self, q) -> np.ndarray:
+        """``Q(q) + C(q)`` (µm)."""
+        d = cubic_displacement(q, self.cubic)
+        return d + quad_displacement(q, self.quad) if any(self.quad) else d
 
     def to_bcs(self, xcs) -> np.ndarray:
         """Exact forward map, (2,) or (N, 2) µm."""
         x = np.asarray(xcs, float)
         q = x @ self.L.T
-        if not any(self.cubic):
+        if not self._distorted:
             return q
-        return q + cubic_displacement(q, self.cubic)
+        return q + self._displacement(q)
 
     def to_xcs(self, bcs) -> np.ndarray:
-        """Inverse: ``L⁻¹·D⁻¹(b)``, ``D⁻¹`` by fixed-point iteration ``q ← b − C(q)``, (2,) or (N, 2) µm."""
+        """Inverse: ``L⁻¹·D⁻¹(b)``, ``D⁻¹`` by fixed-point iteration ``q ← b − Q(q) − C(q)``, (2,) or
+        (N, 2) µm."""
         b = np.asarray(bcs, float)
         q = b
-        if any(self.cubic):
+        if self._distorted:
             for _ in range(_INVERSE_STEPS):
-                nq = b - cubic_displacement(q, self.cubic)
+                nq = b - self._displacement(q)
                 done = not nq.size or float(np.max(np.abs(nq - q))) < _INVERSE_TOL_UM
                 q = nq
                 if done:
@@ -196,9 +241,9 @@ class BeamCalibration:
         return q @ np.linalg.inv(self.L).T
 
     def distortion(self, xcs) -> np.ndarray:
-        """The third-order part only: ``C(L·xcs)`` (µm), (2,) or (N, 2)."""
+        """The distortion only: ``Q(L·xcs) + C(L·xcs)`` (µm), (2,) or (N, 2)."""
         q = np.asarray(xcs, float) @ self.L.T
-        return cubic_displacement(q, self.cubic)
+        return self._displacement(q)
 
     def linear_to_bcs(self, v) -> np.ndarray:
         """``L·v`` only (shift vectors)."""
@@ -219,10 +264,10 @@ class BeamCalibration:
         return float(self.distortion_at(self.field_um / math.sqrt(2.0)))
 
     def max_distortion_um(self, field_um: float | None = None) -> float:
-        """The largest third-order displacement over the field (*field_um* square, default the
-        calibration's), µm (0 without a field)."""
+        """The largest distortion (second and third order) over the field (*field_um* square, default
+        the calibration's), µm (0 without a field)."""
         f = float(self.field_um if field_um is None else field_um)
-        if f <= 0 or not any(self.cubic):
+        if f <= 0 or not self._distorted:
             return 0.0
         u = np.linspace(-f / 2, f / 2, 41)
         gx, gy = np.meshgrid(u, u)
@@ -244,6 +289,13 @@ class BeamCalibration:
                 out.append((name, note, math.hypot(re, im) * r3, math.degrees(math.atan2(im, re))))
         return out
 
+    def quad_terms(self, field_um: float | None = None) -> list:
+        """[(name, displacement µm at the field's edge)] of each second-order term (:data:`QUAD_TERMS`; the
+        edge: half the field from the centre – x·y at the corner)."""
+        f = float(self.field_um if field_um is None else field_um)
+        h2 = (f / 2.0) ** 2 if f > 0 else 1.0
+        return [(n, v * h2) for n, v in zip(QUAD_TERMS, self.quad)]
+
     def describe(self) -> str:
         if self.is_identity and not self.typed:
             return "identity (no beam calibration)"
@@ -251,8 +303,10 @@ class BeamCalibration:
                 f"shear {self.shear * 1e3:+.3f} mrad, ")
         if self.field_um:
             t = self.terms()
-            text += (f"third order ≤ {self.max_distortion_um() * 1e3:.0f} nm (radial {t[0][2] * 1e3:+.0f}, "
-                     f"spiral {t[1][2] * 1e3:+.0f} nm at the corner)")
+            q2 = max((abs(d) for _, d in self.quad_terms()), default=0.0)
+            text += (f"distortion ≤ {self.max_distortion_um() * 1e3:.0f} nm (radial {t[0][2] * 1e3:+.0f}, "
+                     f"spiral {t[1][2] * 1e3:+.0f} nm at the corner"
+                     + (f"; second order ≤ {q2 * 1e3:.0f} nm at the edge" if q2 else "") + ")")
         else:
             text += f"k {self.k:.3g} µm⁻²" + (", other third-order terms" if any(self.cubic[1:]) else "")
         if self.typed:
@@ -267,6 +321,7 @@ class BeamCalibration:
         d["shift_um"] = [float(v) for v in self.shift_um]
         d["pixels"] = [int(v) for v in self.pixels]
         d["cubic"] = [float(v) for v in self.cubic]
+        d["quad"] = [float(v) for v in self.quad]
         for key in ("residual_xy_um", "residual_um"):
             v = d[key]
             d[key] = None if v is None else np.round(np.asarray(v, float), 5).tolist()
@@ -307,6 +362,9 @@ class BeamCalConfig:
     #: stigmate by hand (always); at most *focus_iterations* tries to bring the focus to the chips' WD
     focus_magnification: int = 10000
     focus_iterations: int = 6
+    #: the strip at the image's left edge left out of the fit (each line starts there, the deflection
+    #: still settling after the flyback)
+    skip_left_um: float = 20.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -339,9 +397,11 @@ def _pixel_pair(pixel_um) -> tuple[float, float]:
     return px, py
 
 
-# fit parameters: θ, sx, sy, shear, the 8 third-order coefficients × r0², the 2 offsets (cycles)
+# fit parameters: θ, sx, sy, shear, the 8 third-order coefficients × r0², the 2 offsets (cycles), the 6
+# second-order coefficients × r0
 _P_CUBIC = slice(4, 12)
 _P_OFFSET = slice(12, 14)
+_P_QUAD = slice(14, 20)
 
 
 def _model_cycles(params, x, y, pitch: float, r0: float):
@@ -355,6 +415,10 @@ def _model_cycles(params, x, y, pitch: float, r0: float):
     r2 = (zn * znc).real
     d = ((complex(p[0], p[1]) * zn + complex(p[2], p[3]) * znc) * r2 + complex(p[4], p[5]) * zn ** 3
          + complex(p[6], p[7]) * znc ** 3)
+    e = params[_P_QUAD]
+    xn, yn = zn.real, zn.imag
+    xx, xy, yy = xn * xn, xn * yn, yn * yn
+    d = d + (e[0] * xx + e[1] * xy + e[2] * yy) + 1j * (e[3] * xx + e[4] * xy + e[5] * yy)
     u = (z + d * r0) * complex(math.cos(th), -math.sin(th))
     return u.real / pitch + params[12], u.imag / pitch + params[13]
 
@@ -505,9 +569,10 @@ def _fit(params0, xs, ys, meas, keep, pitch, r0):
 # ====================================================================== fit
 def fit_grid(img, pixel_um, pitch_um: float = 1.0, max_rms_um: float = 0.05,
              on_progress: Callable[[float, str], None] | None = None,
-             filter_periods: float = 3.0) -> BeamCalibration:
+             filter_periods: float = 3.0, skip_left_um: float = 0.0) -> BeamCalibration:
     """Fit the beam calibration to an image of a square grid of pitch *pitch_um* (see the module
-    docstring for the conventions).  *pixel_um*: scalar or (px, py).  ``on_progress(fraction,
+    docstring for the conventions); the points within *skip_left_um* of the image's left edge are left
+    out.  *pixel_um*: scalar or (px, py).  ``on_progress(fraction,
     text)`` reports the stages.  Raises :class:`BeamCalError` (with the result when the fit was
     refused for its residual)."""
     progress = on_progress or (lambda f, t: None)
@@ -540,12 +605,16 @@ def fit_grid(img, pixel_um, pitch_um: float = 1.0, max_rms_um: float = 0.05,
     xs = np.broadcast_to(((cols_s - (nx - 1) / 2.0) * px)[None, :], (rows_s.size, cols_s.size))
     ys = np.broadcast_to((((ny - 1) / 2.0 - rows_s) * py)[:, None], (rows_s.size, cols_s.size))
     mean = float(np.mean(img, dtype=np.float64))
+    left = -nx / 2.0 * px  # the image's left edge (XCS)
+    in_fit = xs >= left + max(0.0, float(skip_left_um))  # the left strip left out
+    if in_fit.sum() < 64:
+        raise BeamCalError(f"nothing left to fit beyond the left {skip_left_um:g} µm")
 
     w0 = pitch * np.array([g1, g2])  # rows: the fundamentals → W = R(−θ)·L
     q, u = np.linalg.qr(w0)
     sgn = np.sign(np.diag(u))
     q, u = q * sgn[None, :], u * sgn[:, None]
-    params = np.zeros(14)
+    params = np.zeros(_P_QUAD.stop)
     params[0] = -math.atan2(q[1, 0], q[0, 0])
     params[1:4] = u[0, 0], u[1, 1], u[0, 1]
     npass = 1 + _REFINE_PASSES
@@ -555,7 +624,7 @@ def fit_grid(img, pixel_um, pitch_um: float = 1.0, max_rms_um: float = 0.05,
         progress(0.05 + 0.9 * k / npass, f"demodulation {k + 1}/{npass}")
         s = _demodulate(img, mean, params, pitch, r0, px, py, gr, gc, rows_s, sig_r)
         amp = np.abs(s).min(axis=0)
-        keep = amp > 0.3 * np.median(amp)
+        keep = (amp > 0.3 * np.median(amp[in_fit])) & in_fit
         phase = np.angle(s)
         if k == 0:
             phase = np.stack([_unwrap2d(p) for p in phase])
@@ -573,7 +642,7 @@ def fit_grid(img, pixel_um, pitch_um: float = 1.0, max_rms_um: float = 0.05,
     shift = -pitch * (rot @ c)
     e = np.hypot(resid[0], resid[1]) * pitch
     rms = float(np.sqrt(np.mean(e ** 2)))
-    area = (rows_s.size * step_r * cols_s.size * step_c) / float(nx * ny)
+    area = (rows_s.size * step_r * int(in_fit[0].sum()) * step_c) / float(nx * ny)
     # residual (measured − fitted) back in BCS: R(θ)·(−r)·pitch
     th = float(params[0])
     rot_fit = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
@@ -586,10 +655,11 @@ def fit_grid(img, pixel_um, pitch_um: float = 1.0, max_rms_um: float = 0.05,
                           cubic=tuple(float(v) for v in params[_P_CUBIC] / r0 ** 2), rotation_mrad=theta * 1e3,
                           shift_um=(float(shift[0]), float(shift[1])), rms_um=rms, max_um=float(e.max()),
                           pitch_um=pitch, field_um=float(nx * px), pixels=(int(nx), int(ny)),
-                          used=float(min(1.0, area) * len(fx) / rows_s.size / cols_s.size),
+                          used=float(min(1.0, area) * len(fx) / int(in_fit.sum())),
+                          quad=tuple(float(v) for v in params[_P_QUAD] / r0), skip_left_um=float(skip_left_um),
                           residual_xy_um=res_xy, residual_um=res_bcs)
     progress(1.0, "done")
-    if not np.isfinite([out.sx, out.sy, out.shear, *out.cubic]).all() or out.sx <= 0 or out.sy <= 0:
+    if not np.isfinite([out.sx, out.sy, out.shear, *out.cubic, *out.quad]).all() or out.sx <= 0 or out.sy <= 0:
         raise BeamCalError("the fit did not converge", out)
     if rms > max_rms_um:
         raise BeamCalError(f"the grid does not fit well (rms {rms * 1e3:.0f} nm > {max_rms_um * 1e3:.0f} nm)", out)
@@ -600,10 +670,12 @@ def fit_grid(img, pixel_um, pitch_um: float = 1.0, max_rms_um: float = 0.05,
 def synthetic_grid(n_px: int, field_um: float, pitch_um: float = 1.0, sx: float = 1.0, sy: float = 1.0,
                    shear: float = 0.0, k: float = 0.0, rotation_rad: float = 0.0, shift_um=(0.0, 0.0),
                    line_width_um: float = 0.2, noise: float = 0.0, seed: int = 0, kind: str = "lines",
-                   cubic=None) -> tuple[np.ndarray, tuple[float, float]]:
+                   cubic=None, quad=None, warp=None) -> tuple[np.ndarray, tuple[float, float]]:
     """An ``n_px × n_px`` image of a square grid over *field_um* (XCS) as the scanner records it:
     each pixel's XCS → ``bcs = D(L·xcs)`` → grid frame ``u = R(−rotation)·(bcs − shift)``
-    (*cubic*: all 8 third-order coefficients, see :class:`BeamCalibration`; None: *k* only).
+    (*cubic*: all 8 third-order coefficients, see :class:`BeamCalibration`; None: *k* only; *quad*: the 6
+    second-order ones; *warp*: an extra ``(N, 2) xcs → (N, 2) µm`` displacement added to the XCS first,
+    e.g. a scan that has not settled at the line start).
 
     ``kind="lines"``: bright lines of *line_width_um* centred at ``u_x = n·pitch`` and
     ``u_y = m·pitch``; ``"squares"``: bright squares of side ``pitch − line_width_um`` between
@@ -616,7 +688,7 @@ def synthetic_grid(n_px: int, field_um: float, pitch_um: float = 1.0, sx: float 
     n = int(n_px)
     px = float(field_um) / n
     blur = 0.7 * px
-    cal = BeamCalibration(sx=sx, sy=sy, shear=shear, k=k, cubic=cubic)
+    cal = BeamCalibration(sx=sx, sy=sy, shear=shear, k=k, cubic=cubic, quad=quad)
     ct, st = math.cos(rotation_rad), math.sin(rotation_rad)
     s0, s1 = float(shift_um[0]), float(shift_um[1])
     xs = (np.arange(n) - (n - 1) / 2.0) * px
@@ -633,6 +705,8 @@ def synthetic_grid(n_px: int, field_um: float, pitch_um: float = 1.0, sx: float 
         r1 = min(n, r0 + chunk)
         y = ((n - 1) / 2.0 - np.arange(r0, r1))[:, None] * px
         pts = np.stack(np.broadcast_arrays(xs[None, :], y), axis=-1)
+        if warp is not None:
+            pts = pts + np.asarray(warp(pts.reshape(-1, 2)), float).reshape(pts.shape)
         b = cal.to_bcs(pts)
         d0, d1 = b[..., 0] - s0, b[..., 1] - s1
         a, b = line(ct * d0 + st * d1), line(-st * d0 + ct * d1)
@@ -664,7 +738,8 @@ def measure_beam_calibration(hw, config: BeamCalConfig, condition, log: Callable
         on_image(img, pixel)
     check()
     try:
-        out = fit_grid(img, pixel, config.pitch_um, config.max_rms_um, filter_periods=config.filter_periods)
+        out = fit_grid(img, pixel, config.pitch_um, config.max_rms_um, filter_periods=config.filter_periods,
+                       skip_left_um=config.skip_left_um)
     except BeamCalError as e:
         if e.result is not None:
             e.result.condition = condition

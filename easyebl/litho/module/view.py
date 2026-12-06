@@ -967,12 +967,13 @@ class StageView(pg.PlotWidget):
     def picking(self) -> bool:
         return self._pick is not None
 
-    def start_pick(self, scs, ccs, kinds, to_ccs, text: str) -> None:
+    def start_pick(self, scs, ccs, kinds, to_ccs, text: str, free: bool = False) -> None:
         """Pick mode: a click near one of the targets *scs* (SCS, N × 2; their CCS *ccs*) emits
-        ``markerPicked`` with its CCS; Shift-click the clicked point itself (``to_ccs``: SCS → CCS);
-        Esc / right click ``pickCancelled``.  *text* is shown in a banner."""
+        ``markerPicked`` with its CCS; Shift-click (*free*: any click away from a target) the clicked
+        point itself (``to_ccs``: SCS → CCS); Esc / right click ``pickCancelled``.  *text* is shown in
+        a banner."""
         self._pick = {"scs": np.asarray(scs, float).reshape(-1, 2), "ccs": np.asarray(ccs, float).reshape(-1, 2),
-                      "kinds": list(kinds), "to_ccs": to_ccs}
+                      "kinds": list(kinds), "to_ccs": to_ccs, "free": bool(free)}
         self.set_pick_text(text)
         self.setCursor(QtCore.Qt.CrossCursor)
         self.setFocus()
@@ -1019,9 +1020,9 @@ class StageView(pg.PlotWidget):
             c = np.asarray(self._pick["to_ccs"]((x, y)), float)
         else:
             k = self.nearest_target(x, y)
-            if k is None:
+            if k is None and not self._pick.get("free"):
                 return False
-            c = self._pick["ccs"][k]
+            c = self._pick["ccs"][k] if k is not None else np.asarray(self._pick["to_ccs"]((x, y)), float)
         self.markerPicked.emit(float(c[0]), float(c[1]))
         return True
 

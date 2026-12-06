@@ -1,23 +1,19 @@
-"""The exposure schedule (no Qt): chips, and Column setting / Beam calibration / Exposure steps.
+"""The exposure schedule (no Qt): Field settings, each with its chips and their Exposures.
 
-* **Field size** – one per schedule (in its first Column setting): a magnification and a nominal
-  WD (:class:`~easyebl.litho.settings.FieldSize`); the run sets it (the magnification, the stage Z
-  ``Z_cal`` = 1000 × the nominal WD).
-* **Focus** – the stage Z stays at ``Z_cal``; the focus (WD) does the rest: the user focuses at
-  the start, ``WD2`` (or a plane through ``WD2x``) on a chip (:mod:`easyebl.litho.height`),
-  recorded with the stage at ``Z_cal``.
-* **Chip** – a sample with its own chip coordinates (CCS, :mod:`easyebl.litho.coords`): a name,
-  the stage position of the CCS origin (nominal, through the stage axes) and its height.  A Global
-  Align measures where the chip really is (CCS → SCS, affine); that holds for every later
-  Exposure on the chip.
-* Every schedule starts with two fixed steps (not deleted, moved or disabled):
-  **Column setting** (``column``) – the field size (sets the magnification and the stage Z; the
-  WD only when more than 2 mm from the nominal; then a focus by hand), the beam preset of the microscope module (or keep as is), an optional nominal beam
-  current (for the dose readout); **Beam calibration** (``beam_calibration``) – the grid image on
-  the calibration sample (:mod:`easyebl.litho.beamcal`).  Later Column settings change the beam
-  preset / current only.  The field calibration (stage ↔ beam rotation) is not a step: one is
-  kept per field size (Field calibration dialog) and used automatically.
-* **Exposure** (``exposure``) – a whole GDS file on a chip.  Its origin is the CCS origin + an
+* **Field setting** – a field size (a magnification and a nominal WD,
+  :class:`~easyebl.litho.settings.FieldSize`; the run sets the magnification and the stage Z
+  ``Z_cal`` = 1000 × the nominal WD; the WD only when more than 2 mm from the nominal) and three
+  steps, each of which can be skipped: **Beam setting** (a beam preset of the microscope module),
+  **Beam calibration** (the grid image on the calibration sample, :mod:`easyebl.litho.beamcal`)
+  and **Measure beam current** (the Faraday cup; skipped: a typed current).  The field calibration
+  (stage ↔ beam rotation) is not a step: one is kept per field size and used automatically.
+* **Focus** – the stage Z stays at ``Z_cal``; the focus (WD) does the rest: one WD on a chip, or a
+  plane through WDs at ≥ 3 points (:mod:`easyebl.litho.height`), recorded with the stage at ``Z_cal``.
+* **Chip** – a sample with its own chip coordinates (CCS, :mod:`easyebl.litho.coords`) in a Field
+  setting: a name (unique in the schedule), the stage position of the CCS origin (nominal, through
+  the stage axes), its height and its Exposures.  A Global Align measures where the chip really is
+  (CCS → SCS, affine); that holds for every later Exposure on the chip.
+* **Exposure** (``exposure``) – a whole GDS file on its chip.  Its origin is the CCS origin + an
   offset (no rotation).  Each cell of the top level is one *field*: its centre (the cell's
   bounding-box centre, or its origin) is the field centre, its coordinates relative to that are
   FCS.  Markers are CCS points (= GDS top-level coordinates + offset):
@@ -30,10 +26,9 @@
 
   An Exposure without a GDS file aligns only (one field at the Global Align markers).
 
-Saved as JSON (``format: easyebl-schedule``, version 5; versions 3 and 4 are read: their WD,
-heights and Field calibration steps are dropped, the magnification becomes the field size with
-it).  :func:`plan` walks a schedule without hardware: fields, stage targets, maps and warnings per
-step.
+The runner and the planner walk :attr:`Schedule.operations`: per Field setting its three steps,
+then its chips' Exposures.  Saved as JSON (``format: easyebl-schedule``, version 7 only).
+:func:`plan` walks a schedule without hardware: fields, stage targets, maps and warnings per step.
 """
 from __future__ import annotations
 
@@ -60,11 +55,11 @@ __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep
            "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration",
            "exposure_dose_factors", "written_point", "step_problem", "field_pattern",
            "clip_to_field", "MAGNIFICATIONS", "nearest_magnification", "op_from_dict", "find_beamcal",
-           "FIXED_STEPS", "field_size_of", "calibration_problem", "beam_current_for",
+           "FIXED_STEPS", "FieldSetting", "DEFAULT_FIELD_SIZE", "field_size_of", "calibration_problem", "beam_current_for",
            "faraday_problem"]
 
 SCHEDULE_FORMAT = "easyebl-schedule"
-SCHEDULE_VERSION = 6
+SCHEDULE_VERSION = 7
 KEEP_AS_IS = ""  # the column setting's preset: keep the beam as it is
 #: the magnifications the S-3000 accepts (manual section 8)
 MAGNIFICATIONS: tuple = ALLOWED_MAGNIFICATIONS
@@ -230,16 +225,18 @@ class Chip:
 
     name: str = "Chip 1"
     origin: tuple = (0.0, 0.0)
-    note: str = ""
     height: ChipHeight = field(default_factory=ChipHeight)
     rotation_mrad: float = 0.0
     scale: float = 1.0
     shear_mrad: float = 0.0
+    exposures: list = field(default_factory=list)  # [Exposure], written in this order
 
     def __post_init__(self):
         self.origin = _xy(self.origin)
         if isinstance(self.height, dict):
             self.height = ChipHeight.from_dict(self.height)
+        for e in self.exposures:
+            e.chip = self.name
         self.rotation_mrad, self.scale, self.shear_mrad = (float(self.rotation_mrad), float(self.scale),
                                                            float(self.shear_mrad))
         if not self.scale > 0:
@@ -255,18 +252,20 @@ class Chip:
         return ChipTransform(self.correction() @ np.linalg.inv(axes.matrix), np.asarray(self.origin, float))
 
     def wd_at(self, ccs) -> float | None:
-        """The WD (mm) in focus at CCS *ccs* with the stage at Z_cal (None: the focus is kept)."""
+        """The WD (mm) in focus at CCS *ccs* with the stage at Z_cal (None: not set / not usable)."""
         return self.height.wd_at(ccs)
 
-    def to_dict(self) -> dict:
-        return {"name": self.name, "origin": list(self.origin), "note": self.note, "height": self.height.to_dict(),
-                "rotation_mrad": self.rotation_mrad, "scale": self.scale, "shear_mrad": self.shear_mrad}
+    def to_dict(self, base_dir: str | None = None) -> dict:
+        return {"name": self.name, "origin": list(self.origin), "height": self.height.to_dict(),
+                "rotation_mrad": self.rotation_mrad, "scale": self.scale, "shear_mrad": self.shear_mrad,
+                "exposures": [e.to_dict(base_dir) for e in self.exposures]}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Chip":
-        return cls(str(d.get("name", "Chip 1")), d.get("origin", (0.0, 0.0)), str(d.get("note", "")),
+    def from_dict(cls, d: dict, base_dir: str | None = None) -> "Chip":
+        return cls(str(d.get("name", "Chip 1")), d.get("origin", (0.0, 0.0)),
                    ChipHeight.from_dict(d.get("height")), float(d.get("rotation_mrad", 0.0)),
-                   float(d.get("scale", 1.0)), float(d.get("shear_mrad", 0.0)))
+                   float(d.get("scale", 1.0)), float(d.get("shear_mrad", 0.0)),
+                   [op_from_dict(e, base_dir) for e in d.get("exposures", [])])
 
 
 # ====================================================================== operations
@@ -297,16 +296,27 @@ class Operation:
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
+#: the field size a new Field setting starts with
+DEFAULT_FIELD_SIZE = "500 µm"
+
+
 @dataclass
 class ColumnSetting(Operation):
+    """A Field setting's first step: the field size (the magnification, the stage Z ``Z_cal``) and –
+    *set_beam* – the beam preset."""
+
     TYPE: ClassVar[str] = "column"
-    TITLE: ClassVar[str] = "Column setting"
+    TITLE: ClassVar[str] = "Field setting"
     preset: str = KEEP_AS_IS  # beam preset name; "" keeps the beam as it is
-    field_size: str = ""  # FieldSize name (the first Column setting only: the schedule's)
+    field_size: str = DEFAULT_FIELD_SIZE  # FieldSize name
+    set_beam: bool = True  # Beam setting on: the preset recalled (off: the beam kept as it is)
+
+    def beam(self) -> str:
+        """The preset recalled ("" : the beam kept as it is)."""
+        return self.preset if self.set_beam else KEEP_AS_IS
 
     def summary(self) -> str:
-        return (f"field {self.field_size or '?'}, " if self.field_size or not self.preset else "") \
-            + f"beam {repr(self.preset) if self.preset else 'kept as is'}"
+        return f"{self.field_size or '?'}, beam {repr(self.beam()) if self.beam() else 'kept as is'}"
 
 
 def field_size_of(name: str, field_sizes=None):
@@ -368,10 +378,10 @@ class BeamCurrentStep(Operation):
     The following Exposures calculate their dwell from that current.  *current_pa* is always typed:
     the reference current the following Exposures' dwell and exposure time are planned with until the
     step has measured one (at run time the measured current is used); *skip*: not measured – the typed
-    current is used.  A Column setting that changes the beam forgets the current in force."""
+    current is used.  A Field setting (another field size and beam) forgets the current in force."""
 
     TYPE: ClassVar[str] = "beam_current"
-    TITLE: ClassVar[str] = "Measure beam current"
+    TITLE: ClassVar[str] = "Beam current measurement"
     skip: bool = False
     current_pa: float = 100.0  # the typed (reference) beam current, pA; 0: not set
     view_um: float | None = None  # width of the image the cup is found in (None: the full field)
@@ -495,7 +505,7 @@ class Exposure(Operation):
         arr = ""
         if self.array and not self.alignment_only:
             arr = f", array {self.array_n[0]}×{self.array_n[1]}" + ("" if self.array_same_field else " fields")
-        return (f"{what} on {self.chip or '?'}" + (f" [{', '.join(al)}]" if al else "") + arr
+        return (what + (f" [{', '.join(al)}]" if al else "") + arr
                 + ("" if self.alignment_only else f", {self.dose_uC_cm2:g} µC/cm²"))
 
     def to_dict(self, base_dir: str | None = None) -> dict:
@@ -524,8 +534,62 @@ class Exposure(Operation):
 
 
 OP_TYPES: dict = {c.TYPE: c for c in (ColumnSetting, BeamCalibrationStep, BeamCurrentStep, Exposure)}
-#: the first steps of every schedule, in this order (not deleted, moved or disabled)
+#: the steps of every Field setting, in this order (before its chips' Exposures)
 FIXED_STEPS: tuple = (ColumnSetting, BeamCalibrationStep, BeamCurrentStep)
+
+
+@dataclass
+class FieldSetting:
+    """One field size of a schedule: its steps – the field size and beam preset (*column*), the beam
+    calibration and the beam current measurement (each may be skipped) – then its chips' Exposures."""
+
+    column: ColumnSetting = field(default_factory=ColumnSetting)
+    beamcal: BeamCalibrationStep = field(default_factory=BeamCalibrationStep)
+    current: BeamCurrentStep = field(default_factory=BeamCurrentStep)
+    chips: list = field(default_factory=list)  # [Chip]
+
+    def __post_init__(self):
+        self.column.enabled = True  # (Beam setting on / off: column.set_beam)
+        self.current.enabled = True  # (measured or not: current.skip)
+
+    @property
+    def field_size(self) -> str:
+        return self.column.field_size
+
+    @field_size.setter
+    def field_size(self, name: str) -> None:
+        self.column.field_size = str(name)
+
+    @property
+    def steps(self) -> list:
+        return [self.column, self.beamcal, self.current]
+
+    @property
+    def exposures(self) -> list:
+        return [e for c in self.chips for e in c.exposures]
+
+    @property
+    def operations(self) -> list:
+        for c in self.chips:
+            for e in c.exposures:
+                e.chip = c.name
+        return self.steps + self.exposures
+
+    def to_dict(self, base_dir: str | None = None) -> dict:
+        return {"column": self.column.to_dict(base_dir), "beam_calibration": self.beamcal.to_dict(base_dir),
+                "beam_current": self.current.to_dict(base_dir),
+                "chips": [c.to_dict(base_dir) for c in self.chips]}
+
+    @classmethod
+    def from_dict(cls, d: dict, base_dir: str | None = None) -> "FieldSetting":
+        def op(key, kind):
+            o = op_from_dict(d[key], base_dir) if d.get(key) else kind()
+            if not isinstance(o, kind):
+                raise ScheduleError(f"a field setting's {key} is a {type(o).__name__}")
+            return o
+
+        return cls(op("column", ColumnSetting), op("beam_calibration", BeamCalibrationStep),
+                   op("beam_current", BeamCurrentStep), [Chip.from_dict(c, base_dir) for c in d.get("chips", [])])
 
 
 def op_from_dict(d: dict, base_dir: str | None = None) -> Operation:
@@ -540,7 +604,7 @@ def dose_readout(dose_uC_cm2: float, step_nm: float, current_pa: float | None, m
     if measured and not (current_pa and current_pa > 0):
         return "dwell from the measured beam current (Measure beam current, at run time)"
     if not current_pa or current_pa <= 0:
-        return "beam current 0 pA (Column setting): no dwell – the Exposure cannot run"
+        return "beam current 0 pA: no dwell – the Exposure cannot run"
     st, i = step_nm * 1e-3, current_pa * 1e-12
     dw = dosemod.area_dwell_s(dose_uC_cm2, st, i)
     return (f"dwell {dw * 1e6:.4g} µs/point at {current_pa:g} pA (≙ {dosemod.line_dose_pC_cm(dw, st, i):.4g} pC/cm, "
@@ -549,25 +613,22 @@ def dose_readout(dose_uC_cm2: float, step_nm: float, current_pa: float | None, m
 
 
 def _current_after(o, k: int, cur: float, measured: bool) -> tuple:
-    """(current_pa, measured) after step *o* (index *k*): a Column setting that changes the beam (or
-    the first) forgets it; a Measure beam current step measures it (known at run time only) or, when
-    skipped, sets its typed current."""
+    """(current_pa, measured) after step *o*: a Field setting (another field size and beam) forgets
+    it; a Measure beam current step measures it (known at run time only) or, when skipped, sets its
+    typed current."""
     if isinstance(o, ColumnSetting):
-        if o.preset or k == 0:
-            return 0.0, False
-    elif isinstance(o, BeamCurrentStep):
+        return 0.0, False
+    if isinstance(o, BeamCurrentStep):
         return (float(o.current_pa), o.active)
     return cur, measured
 
 
 def beam_current_for(schedule, index: int) -> tuple:
-    """(current_pa, measured) in force for step *index* – the last Measure beam current step's: its
-    typed current (when it measures: the reference until the measured one is known, *measured*);
-    0 pA after a Column setting that changes the beam."""
+    """(current_pa, measured) in force for step *index* – its Field setting's Measure beam current
+    step's: its typed current (when it measures: the reference until the measured one is known,
+    *measured*)."""
     cur, measured = 0.0, False
     for k, o in enumerate(schedule.operations[:index]):
-        if not o.enabled and not schedule.is_fixed(k):
-            continue
         cur, measured = _current_after(o, k, cur, measured)
     return cur, measured
 
@@ -847,32 +908,49 @@ class ScheduleSettings:
     max_z_change_um: float = 2000.0  # a stage Z move (to a stage position) larger than this fails
 
 
-@dataclass
 class Schedule:
-    operations: list = field(default_factory=list)
-    name: str = ""
-    settings: ScheduleSettings = field(default_factory=ScheduleSettings)
-    vector_settings: dict = field(default_factory=dict)  # VectorScanSettings overrides
-    chips: list = field(default_factory=list)  # [Chip]
-    path: str = field(default="", compare=False)
+    """Field settings (each: a field size, its beam steps, its chips with their Exposures), run in
+    order.  :attr:`operations` is the flat list of steps the runner and the planner walk: per Field
+    setting its three steps, then its chips' Exposures (chip by chip)."""
 
-    def __post_init__(self):
-        for k, cls in enumerate(FIXED_STEPS):
-            if len(self.operations) <= k or not isinstance(self.operations[k], cls):
-                self.operations.insert(k, cls())
-            self.operations[k].enabled = True
+    def __init__(self, fields_: list | None = None, name: str = "", settings: ScheduleSettings | None = None,
+                 vector_settings: dict | None = None, path: str = ""):
+        self.fields: list = list(fields_) if fields_ else [FieldSetting()]
+        self.name = name
+        self.settings = settings or ScheduleSettings()
+        self.vector_settings = dict(vector_settings or {})  # VectorScanSettings overrides
+        self.path = path
 
+    def __eq__(self, other) -> bool:
+        return isinstance(other, Schedule) and self.to_dict() == other.to_dict()
+
+    @classmethod
+    def from_ops(cls, ops=(), chips=(), **kw) -> "Schedule":
+        """A schedule from a flat list of steps (scripts, tests): see :meth:`add`; *chips*: the chips
+        of the first Field setting (their Exposures are added by name)."""
+        ops = list(ops)
+        first = FieldSetting(ops.pop(0)) if ops and isinstance(ops[0], ColumnSetting) else FieldSetting()
+        first.chips = list(chips)
+        s = cls([first], **kw)
+        s.add(*ops)
+        return s
+
+    # ---------------------------------------------------------------- the steps
     @property
     def field_size(self) -> str:
-        """The schedule's field size (its first Column setting's)."""
-        return self.operations[0].field_size
+        """The first Field setting's field size."""
+        return self.fields[0].field_size
 
     @field_size.setter
     def field_size(self, name: str) -> None:
-        self.operations[0].field_size = str(name)
+        self.fields[0].field_size = name
+
+    @property
+    def operations(self) -> list:
+        return [o for f in self.fields for o in f.operations]
 
     def __len__(self) -> int:
-        return len(self.operations)
+        return sum(3 + len(f.exposures) for f in self.fields)
 
     def __iter__(self):
         return iter(self.operations)
@@ -880,25 +958,81 @@ class Schedule:
     def __getitem__(self, i):
         return self.operations[i]
 
+    def index(self, op) -> int:
+        """The step index of *op* (-1: not in the schedule)."""
+        return next((k for k, o in enumerate(self.operations) if o is op), -1)
+
     def add(self, *ops) -> "Schedule":
-        self.operations.extend(ops)
+        """Append steps: a Field setting step (ColumnSetting) starts a new Field setting; a Beam calibration / Measure beam
+        current step replaces the last Field setting's; an Exposure goes to the end of the chip named by
+        its ``chip`` (created in the last Field setting when there is none)."""
+        for op in ops:
+            last = self.fields[-1]
+            if isinstance(op, ColumnSetting):
+                self.fields.append(FieldSetting(op))
+            elif isinstance(op, BeamCalibrationStep):
+                last.beamcal = op
+            elif isinstance(op, BeamCurrentStep):
+                last.current = op
+                op.enabled = True
+            elif isinstance(op, Exposure):
+                c = self.chip(op.chip) or self.add_chip(op.chip or "", fs=last)
+                c.exposures.append(op)
+                op.chip = c.name
+            else:
+                raise ScheduleError(f"not a step: {op!r}")
         return self
 
     @staticmethod
-    def is_fixed(i: int) -> bool:
-        """Step *i* is one of the fixed first steps (Column setting, Beam / Field calibration)."""
-        return 0 <= i < len(FIXED_STEPS)
+    def is_fixed_op(op) -> bool:
+        return isinstance(op, FIXED_STEPS)
 
-    def can_delete(self, i: int) -> bool:
-        return len(FIXED_STEPS) <= i < len(self.operations)
-
-    def can_move(self, i: int, j: int) -> bool:
-        n = len(FIXED_STEPS)
-        return n <= i < len(self.operations) and n <= j < len(self.operations)
+    def is_fixed(self, i: int) -> bool:
+        """Step *i* is one of a Field setting's steps (not an Exposure)."""
+        ops = self.operations
+        return 0 <= i < len(ops) and isinstance(ops[i], FIXED_STEPS)
 
     @property
     def exposures(self) -> list:
-        return [o for o in self.operations if isinstance(o, Exposure)]
+        return [e for f in self.fields for e in f.exposures]
+
+    @property
+    def chips(self) -> list:
+        """Every chip, Field setting by Field setting."""
+        return [c for f in self.fields for c in f.chips]
+
+    def field_of(self, x) -> FieldSetting | None:
+        """The Field setting of step index *x*, of an operation, or of the chip named *x*."""
+        if isinstance(x, int):
+            n = 0
+            for f in self.fields:
+                m = 3 + len(f.exposures)
+                if n <= x < n + m:
+                    return f
+                n += m
+            return None
+        if isinstance(x, str):
+            return next((f for f in self.fields if any(c.name == x for c in f.chips)), None)
+        return next((f for f in self.fields if any(o is x for o in f.steps) or any(e is x for e in f.exposures)),
+                    None)
+
+    def field_start(self, f: FieldSetting) -> int:
+        """The step index of Field setting *f*'s first step."""
+        n = 0
+        for g in self.fields:
+            if g is f:
+                return n
+            n += 3 + len(g.exposures)
+        return -1
+
+    def run_start(self, i: int) -> int:
+        """Where a run "from step *i*" starts: a Field setting's step – its first step (the whole Field
+        setting); an Exposure – itself (its Field setting's steps assumed in force)."""
+        f = self.field_of(max(0, int(i)))
+        if f is None:
+            return 0
+        s0 = self.field_start(f)
+        return s0 if i < s0 + len(FIXED_STEPS) else int(i)
 
     # ---------------------------------------------------------------- chips
     def chip(self, name: str) -> Chip | None:
@@ -911,13 +1045,20 @@ class Schedule:
             k += 1
         return f"{base} {k}"
 
-    def add_chip(self, name: str = "", origin=(0.0, 0.0), note: str = "") -> Chip:
+    def add_chip(self, name: str = "", origin=(0.0, 0.0), fs: FieldSetting | None = None,
+                 height: ChipHeight | None = None, at: int | None = None) -> Chip:
+        """A new chip in Field setting *fs* (None: the last), at position *at* (None: the end)."""
         name = (name or self.unique_chip_name()).strip()
         if self.chip(name) is not None:
             raise ScheduleError(f"a chip named {name!r} exists already")
-        c = Chip(name, origin, note)
-        self.chips.append(c)
+        c = Chip(name, origin, height or ChipHeight())
+        f = fs if fs is not None else self.fields[-1]
+        f.chips.insert(len(f.chips) if at is None else int(at), c)
         return c
+
+    def delete_chip(self, name: str) -> None:
+        for f in self.fields:
+            f.chips = [c for c in f.chips if c.name != name]
 
     def rename_chip(self, old: str, new: str) -> None:
         new = new.strip()
@@ -929,9 +1070,8 @@ class Schedule:
         if c is None:
             raise ScheduleError(f"no chip {old!r}")
         c.name = new
-        for e in self.exposures:
-            if e.chip == old:
-                e.chip = new
+        for e in c.exposures:
+            e.chip = new
 
     def shift_chip(self, name: str, dx: float, dy: float) -> None:
         c = self.chip(name)
@@ -943,8 +1083,7 @@ class Schedule:
     def to_dict(self, base_dir: str | None = None) -> dict:
         return {"format": SCHEDULE_FORMAT, "version": SCHEDULE_VERSION, "name": self.name,
                 "settings": asdict(self.settings), "vector_settings": dict(self.vector_settings),
-                "chips": [c.to_dict() for c in self.chips],
-                "operations": [o.to_dict(base_dir) for o in self.operations]}
+                "fields": [f.to_dict(base_dir) for f in self.fields]}
 
     @classmethod
     def from_dict(cls, d: dict, base_dir: str | None = None) -> "Schedule":
@@ -956,9 +1095,8 @@ class Schedule:
                                 f"{SCHEDULE_VERSION} only)")
         known = {f.name for f in fields(ScheduleSettings)}
         st = ScheduleSettings(**{k: v for k, v in (d.get("settings") or {}).items() if k in known})
-        ops = [op_from_dict(o, base_dir) for o in d.get("operations", [])]
-        return cls(ops, d.get("name", ""), st, dict(d.get("vector_settings") or {}),
-                   [Chip.from_dict(c) for c in d.get("chips", [])])
+        return cls([FieldSetting.from_dict(f, base_dir) for f in d.get("fields", [])], d.get("name", ""), st,
+                   dict(d.get("vector_settings") or {}))
 
     def save(self, path: str | None = None) -> str:
         path = path or self.path
@@ -1135,65 +1273,67 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
          library: PatternLibrary | None = None, chips: dict | None = None, calibration=None,
          preset: str | None = None, positions: dict | None = None, beamcals=None, start: int = 0,
          field_sizes=None, measured_pa: float | None = None, rate: float | None = None,
-         current_maps: dict | None = None) -> list:
+         current_maps: dict | None = None, calibrations: dict | None = None) -> list:
     """Walk *schedule* without hardware.  *chips*: {chip name: measured ChipTransform} (else the
     nominal map from the chip origin; a Global Align is assumed to measure what is known);
-    *calibration*: the field calibration of the schedule's field size (None: none),
-    *beamcals*: the stored beam calibrations; *field_at_1x_um*: the global field calibration
-    (field = K / mag); *preset*: the beam preset in force before the schedule (None: not known);
-    *positions*: {name: StagePosition} (with the calibration sample); *field_sizes*: [FieldSize]
-    (None: the defaults); *rate*: the DAC's output rate the exposure streams at (None: the
-    schedule's vector-scan settings' default) – each dwell is rounded to whole samples and the point step
-    scaled; *current_maps*: {field size: CurrentMap} saved (None: not checked); *start*: a run from that step (≥ the fixed steps: they are skipped, the calibrations in
-    force must apply); *measured_pa*: the beam current a Measure beam current step measured (its
-    Exposures' dwell and beam time; None: not measured yet).  One :class:`StepPlan` per operation."""
+    *calibrations*: {field size name: field calibration} (or *calibration*: one for every field
+    size; None: none), *beamcals*: the stored beam calibrations; *field_at_1x_um*: the global field
+    calibration (field = K / mag); *preset*: the beam preset in force before the schedule (None: not
+    known); *positions*: {name: StagePosition} (with the calibration sample); *field_sizes*:
+    [FieldSize] (None: the defaults); *rate*: the DAC's output rate the exposure streams at (None:
+    the schedule's vector-scan settings' default) – each dwell is rounded to whole samples and the
+    point step scaled; *current_maps*: {field size: CurrentMap} saved (None: not checked); *start*: a
+    run from that step (:meth:`Schedule.run_start`: from an Exposure its Field setting's steps are
+    not run – the column, calibrations and current in force are assumed as it says);
+    *measured_pa*: the beam current a Measure beam current step measured (its Exposures' dwell and
+    beam time; None: not measured yet).  One :class:`StepPlan` per operation."""
     from .fieldcal import Condition
 
     axes = axes or S3000_AXES
     library = library or PatternLibrary()
     positions = positions or {}
     chips = {k: v.copy() for k, v in (chips or {}).items()}
-    fs = field_size_of(schedule.field_size, field_sizes)
-    mag = fs.magnification if fs is not None else None
-    field_um = float(field_at_1x_um) / (mag or 1000)
+    start = schedule.run_start(start) if start else 0
     cal_pos = _calibration_of(positions)
     cur, measured = 0.0, False
     beams = list(beamcals or [])
     beam_measured: list = []  # conditions a Beam calibration step of the schedule measures
-    skip = start if start >= len(FIXED_STEPS) else 0
-    if skip:  # the fixed steps are not run: the column stays as it is (assumed as the schedule says)
-        preset = schedule[0].preset or preset
-        cur, measured = _current_after(schedule[len(FIXED_STEPS) - 1], len(FIXED_STEPS) - 1, 0.0, False)
+    fs = fs_name = mag = cal = None
+    field_um = float(field_at_1x_um) / 1000
     out = []
     for i, op in enumerate(schedule.operations):
+        if isinstance(op, ColumnSetting):  # a Field setting: its field size from here on
+            fs_name = op.field_size
+            fs = field_size_of(fs_name, field_sizes)
+            mag = fs.magnification if fs is not None else None
+            field_um = float(field_at_1x_um) / (mag or 1000)
+            cal = calibrations.get(fs_name) if calibrations is not None else calibration
         sp = StepPlan(i, field_um, cur, measured=measured)
         out.append(sp)
-        if i < skip:
+        if i < start:  # not run: the Field setting's steps assumed in force
+            if isinstance(op, ColumnSetting):
+                preset = op.beam() or preset
+            cur, measured = _current_after(op, i, cur, measured)
             continue
-        if not op.enabled and not schedule.is_fixed(i):
+        if not op.enabled and not isinstance(op, (ColumnSetting, BeamCurrentStep)):
             continue
         try:
             cond = Condition(mag, preset, None, fs.name if fs is not None else None)
             if isinstance(op, ColumnSetting):
-                preset = op.preset or preset
-                if presets is not None and op.preset and op.preset not in presets:
+                preset = op.beam() or preset
+                if presets is not None and op.beam() and op.beam() not in presets:
                     sp.warnings.append(f"no beam preset named {op.preset!r} in the microscope module")
                 cur, measured = _current_after(op, i, cur, measured)
-                cond = Condition(mag, preset, None, fs.name if fs is not None else None)
-                if i == 0:
-                    if not schedule.field_size:
-                        sp.warnings.append("no field size chosen")
-                    elif fs is None:
-                        sp.warnings.append(f"no field size named {schedule.field_size!r} (Field sizes…)")
-                    else:
-                        if fs.magnification not in MAGNIFICATIONS:
-                            sp.warnings.append(f"field size {fs.name}: ×{fs.magnification:g} is not a magnification "
-                                               f"the SEM accepts (nearest: ×{nearest_magnification(fs.magnification)})")
-                    w = calibration_problem(cal_pos)
-                    if w:
-                        sp.warnings.append(w)
-                elif find_beamcal(beams, cond) is None and not any(c.matches(cond, False) for c in beam_measured):
-                    sp.warnings.append(f"no beam calibration for {cond.describe()} (an Exposure needs one)")
+                if not fs_name:
+                    sp.warnings.append("no field size chosen")
+                elif fs is None:
+                    sp.warnings.append(f"no field size named {fs_name!r} (Field sizes…)")
+                elif fs.magnification not in MAGNIFICATIONS:
+                    sp.warnings.append(f"field size {fs.name}: ×{fs.magnification:g} is not a magnification "
+                                       f"the SEM accepts (nearest: ×{nearest_magnification(fs.magnification)})")
+                w = calibration_problem(cal_pos)
+                if w:
+                    sp.warnings.append(w)
             elif isinstance(op, BeamCalibrationStep):
                 w = calibration_problem(cal_pos)
                 if w and not (op.reuse and find_beamcal(beams, cond) is not None):
@@ -1208,26 +1348,26 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                         sp.errors.append(w)
                         sp.warnings.append("ERROR: " + w)
                 if (op.use_saved_map and not (op.active and op.map_current) and current_maps is not None
-                        and schedule.field_size not in current_maps):
-                    e = (f"no beam current map saved for field size {schedule.field_size or '?'}: map it once "
+                        and fs_name not in current_maps):
+                    e = (f"no beam current map saved for field size {fs_name or '?'}: map it once "
                          "(Map beam current)")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 cur, measured = _current_after(op, i, cur, measured)
             elif isinstance(op, Exposure):
                 bc = find_beamcal(beams, cond)
-                ok = calibration is not None and calibration.valid_for(cond)
-                b = calibration.stage_to_beam if ok else None
+                ok = cal is not None and cal.valid_for(cond)
+                b = cal.stage_to_beam if ok else None
                 bmat = stage_rotation(b, axes) if b is not None else axes.matrix
                 sp.calibrated, sp.beamcal, sp.condition, sp.stage_to_beam = ok, bc, cond, bmat
                 if not ok:
-                    e = (f"no field calibration for field size {schedule.field_size or '?'}: measure it "
+                    e = (f"no field calibration for field size {fs_name or '?'}: measure it "
                          "(Calibration → Field calibration…) or type its rotation (Field sizes…)")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 if bc is None and not any(c.matches(cond, False) for c in beam_measured):
-                    e = (f"no beam calibration for {cond.describe()}: add a Beam calibration step or type it "
-                         "(Field sizes…)")
+                    e = (f"no beam calibration for {cond.describe()}: turn on its Field setting's Beam calibration "
+                         "or type it (Field sizes…)")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 if op.array and not op.alignment_only and op.array_dose_factors()[0] < 0:
@@ -1235,8 +1375,8 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 if not op.alignment_only and not measured and not cur > 0:
-                    e = ("no beam current: measure it (Measure beam current) or type it in a skipped Measure "
-                         "beam current step")
+                    e = ("no beam current: measure it (its Field setting's Beam current measurement) or type it "
+                         "there")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 _plan_exposure(sp, op, schedule, chips, axes, bmat, bc, field_um, library, i)
@@ -1272,13 +1412,11 @@ def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, 
                    library, i) -> None:
     chip = schedule.chip(op.chip)
     if chip is None:
-        sp.warnings.append(f"no chip named {op.chip!r} (Chips tab)" if op.chip else "no chip chosen")
+        sp.warnings.append(f"no chip named {op.chip!r}" if op.chip else "no chip")
         return
     g = chips.get(chip.name) or chip.nominal(axes)
     sp.chip = g
-    if chip.height.mode == "none":
-        sp.warnings.append(f"chip {chip.name} has no height: the focus is kept (Chips → Height…)")
-    elif chip.height.problem():
+    if chip.height.problem():
         sp.warnings.append(f"chip {chip.name}: {chip.height.problem()}")
     flds = exposure_fields(op, library)
     if not flds:

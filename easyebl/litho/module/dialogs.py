@@ -545,10 +545,13 @@ class FieldSizesDialog(QtWidgets.QDialog):
             it.setToolTip("no beam calibration")
         else:
             f = self._field_of(r) or bc.field_um
-            it.setText(f"≤ {bc.max_distortion_um(f) * 1e3:.0f} nm" if f else ("none" if not any(bc.cubic) else "?"))
+            it.setText(f"≤ {bc.max_distortion_um(f) * 1e3:.0f} nm" if f else ("none" if bc.is_identity else "?"))
             it.setToolTip("Third-order beam distortion at the field corner (Beam distortion… for the maps):\n"
                           + "\n".join(f"{n}: {d * 1e3:+.1f} nm" + (f" at {a:+.0f}°" if a is not None else "")
-                                      for n, _, d, a in bc.terms(f)))
+                                      for n, _, d, a in bc.terms(f))
+                          + ("\nSecond order at the edge:\n" + "\n".join(f"{n}: {d * 1e3:+.1f} nm"
+                                                                       for n, d in bc.quad_terms(f))
+                             if any(bc.quad) else ""))
         self._map_button()
 
     def _field_of(self, r: int) -> float:

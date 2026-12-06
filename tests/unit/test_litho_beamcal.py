@@ -58,7 +58,9 @@ def test_noisy_squares():
     true = BeamCalibration(sx=TRUE["sx"], sy=TRUE["sy"], shear=TRUE["shear"], k=TRUE["k"])
     u = np.linspace(-45, 45, 19)
     x = np.column_stack([a.ravel() for a in np.meshgrid(u, u)])
-    assert np.abs(cal.to_bcs(x) - true.to_bcs(x)).max() < 0.01
+    # (±45 µm lies outside the points fitted – ±38 µm –: with the second order free too, the corners
+    # scatter a little more)
+    assert np.abs(cal.to_bcs(x) - true.to_bcs(x)).max() < 0.015
     assert cal.rotation_mrad == pytest.approx(-200.0, abs=0.2)
 
 
@@ -120,7 +122,7 @@ def test_all_third_order_terms_and_the_residual():
     assert rms == pytest.approx(cal.rms_um, rel=0.2)
     names = [t[0] for t in cal.terms()]
     assert names[:2] == ["Radial", "Spiral"] and len(names) == 5
-    assert cal.terms()[1][2] == pytest.approx(-0.7 * S3 * (100 / math.sqrt(2)) ** 3)
+    assert cal.terms()[1][2] == pytest.approx(-0.7 * S3 * (100 / math.sqrt(2)) ** 3, abs=0.005)
     assert cal.max_distortion_um() > abs(cal.terms()[0][2])
 
 
@@ -225,3 +227,53 @@ def test_measure_aborts_via_check():
 
     with pytest.raises(RuntimeError):
         measure_beam_calibration(_FakeHw(), BeamCalConfig(pixels=500), None, log=None, check=stop)
+
+
+def test_second_order_terms_and_the_left_edge_left_out():
+    """The second order (Δx, Δy ∝ x², x·y, y²) is fitted with the rest; the left 20 µm of the image (each line
+    starts there, the deflection still settling) is left out of the fit and the residuals."""
+    from easyebl.litho.beamcal import QUAD_TERMS, quad_displacement
+
+    f, h = 100.0, 50.0
+    quad = [-0.3 / h ** 2, 0.0, -0.04 / h ** 2, 0.0, -0.1 / h ** 2, 0.03 / h ** 2]  # nm at the edge: −300 … +30
+    lin = dict(sx=1.002, sy=0.998, shear=0.01, k=0.2 / h ** 3)
+    true = BeamCalibration(**lin, quad=quad, field_um=f)
+    assert quad_displacement([[h, h]], quad)[0] == pytest.approx([-0.3 - 0.04, -0.1 + 0.03])
+    u = np.linspace(-h + 20.0, h, 41)
+    g = np.column_stack([a.ravel() for a in np.meshgrid(u, np.linspace(-h, h, 41))])
+
+    def worst(cal):
+        return float(np.max(np.hypot(*(cal.to_bcs(g) - true.to_bcs(g)).T)))
+
+    img, px = synthetic_grid(1500, f, **lin, quad=quad, noise=0.05, seed=2)
+    cal = fit_grid(img, px)
+    assert [n for n, _ in cal.quad_terms()] == list(QUAD_TERMS)
+    assert [d for _, d in cal.quad_terms()] == pytest.approx([d for _, d in true.quad_terms()], abs=0.003)
+    assert worst(cal) < 0.003 and cal.rms_um < 0.001 and "second order" in cal.describe()
+    assert np.abs(cal.to_bcs(cal.to_xcs(g)) - g).max() < 1e-6  # the writing direction: the exact inverse
+    back = BeamCalibration.from_dict(json.loads(json.dumps(cal.to_dict())))
+    assert back.quad == pytest.approx(cal.quad) and back.id == cal.id and np.allclose(back.to_bcs(g), cal.to_bcs(g))
+    assert BeamCalibration.from_dict({"sx": 1.0}).quad == (0.0,) * 6  # saved before the second order
+
+    # a line start that has not settled (the beam 2 µm behind at the left edge, settling over ≈ 2 µm)
+    def lag(p):
+        d = np.zeros_like(p)
+        d[:, 0] = -2.0 * np.exp(-(p[:, 0] + h) / 2.0)
+        return d
+
+    img, px = synthetic_grid(1500, f, **lin, quad=quad, noise=0.05, seed=2, warp=lag)
+    bent = fit_grid(img, px, skip_left_um=0.0)
+    cal = fit_grid(img, px, skip_left_um=20.0)
+    assert worst(bent) > 0.004 and worst(cal) < 0.003 and cal.rms_um < 0.001 < bent.max_um
+    assert cal.skip_left_um == 20.0 and cal.residual_xy_um[:, 0].min() >= -h + 20.0
+    assert cal.used < bent.used
+    assert BeamCalConfig().skip_left_um == 20.0
+
+
+def test_a_lattice_stretched_by_several_percent_is_fitted():
+    """At low magnification the scan can be off by more than 5 % in one axis: still a grid, fitted."""
+    img, px = synthetic_grid(1000, 100.0, sx=1.0, sy=0.94, rotation_rad=0.2)
+    cal = fit_grid(img, px)
+    _check(cal, 1.0, 0.94, 0.0, 0.0)
+    img, px = synthetic_grid(1000, 100.0, sx=0.88, sy=1.0)
+    _check(fit_grid(img, px), 0.88, 1.0, 0.0, 0.0)

@@ -447,11 +447,14 @@ S-3000. On top of it:
   on the instrument.
 * **Who drives the stage.** The **SEM PC** has it between requests (`#STAGE OFF`: its trackball
   works).  Each position read sends `#STAGE ON`, the query and `#STAGE OFF`.  A **move** is one
-  exclusive job on the port: `#STAGE ON`, the legs (backlash clearing included), the wait until
-  every axis has stopped, the wait until every commanded axis *reads* within tolerance of its
-  setpoint (X / Y / Z 0.5 µm, R / T 0.01°: X / Y keep correcting on their encoders for seconds
-  after reporting stopped – up to 30 s, then the move fails; Z / R / T do not correct, so one left
-  off fails at once), `S2` (motors free – the worm gears hold the stage)
+  exclusive job on the port, the same for every move in easyEBL: `#STAGE ON`, **one read** of
+  the commanded axes (an axis already within 1 µm – R / T 0.01° – is not moved; none left: no
+  move), the legs (backlash clearing included), each waiting for the controllers to report
+  **stopped** – no position reads meanwhile – then the positions: X / Y are read until they are
+  **within 1 µm** of the target (one reading inside is enough; they keep correcting on their
+  encoders for seconds after reporting stopped – up to 30 s, then the move fails); Z / R / T do not
+  correct: their one reading after stopped must be within 1 µm / 0.01°.  The move ends with that
+  last reading – nothing reads the stage again afterwards.  Then `S2` (motors free – the worm gears hold the stage)
   and `#STAGE OFF` – also when it fails or is stopped.  Meanwhile SEM settings wait in line and go
   out after the move, the background reads pause, and a second move is refused (`StageBusy`);
   only STOP gets through.  Subsystems that move the stage on their own show the modal wait dialog
@@ -543,22 +546,25 @@ the **focus** does the rest:
 
 1. **Field size** (*Calibration → Field sizes…*: name, magnification, nominal WD; to start with
    100 µm ×1200 WD 7 mm, 250 µm ×500 WD 11 mm, 500 µm ×250 WD 24 mm).  There is no field size
-   "selected" anywhere: outside a schedule the magnification is just the magnification.  A
-   schedule has one (its first Column setting); **its run sets it**: step 1 sets the magnification
-   and moves the stage Z to **Z_cal = 1000 × the nominal WD** (µm; X / Y stay; not limited by
+   "selected" anywhere: outside a schedule the magnification is just the magnification.  Each
+   **Field setting** of a schedule has one (chosen in its row of the schedule tree; 500 µm for a new
+   one); **the run sets it** at each Field setting: the magnification, and the stage Z to
+   **Z_cal = 1000 × the nominal WD** (µm; X / Y stay; not limited by
    *largest Z move*).  The WD is kept when it is within **2 mm** of the nominal WD, else set to the
    nominal.  Then the Beam calibration step takes the stage to the **calibration sample** and waits
    while you **focus and stigmate by hand** (*Continue* / *Abort*; do not move Z) – also when it uses
-   a stored calibration.  When the magnification or Z will change, *Run* asks first.  A run from a
-   later step sets the column the same way (no focus prompt) before it skips the fixed steps.
-2. **Z_cal** needs no recording: it comes from the schedule's field size.  Stage positions are
+   a stored calibration.  When the magnification or Z will change, *Run* asks first.  A run from an
+   Exposure sets the column the same way (no focus prompt) before it skips its Field setting's steps.
+2. **Z_cal** needs no recording: it comes from the Field setting's field size.  Stage positions are
    X, Y only; *Goto* (Stage tab) moves X, Y, and the lithography's own moves to a position
    (calibration sample, field calibration, Faraday cup) go to its X, Y at Z_cal.
-3. **WD2**: go to the chip, focus on the corner / first alignment mark with the stage at Z_cal, and
-   record it in the chip's *Height…* dialog – one WD2 for the chip, or WD2x at ≥ 3 points for a
-   plane (a least-squares plane in chip coordinates; each field's WD from it at its centre).
-   Recording it with the stage at another Z than the field size's is warned about (the one Z
-   check); it is recorded anyway.
+3. **The chip's focus** (WD2): go to the chip, focus on the corner / first alignment mark with the
+   stage at Z_cal, and record it in the chip's **Focus** group (select the chip in the schedule
+   tree): **Single height** – one WD for the chip (*Set* takes the WD in focus now; a new chip starts
+   at its field size's nominal WD) – or **Height map** – WDs at ≥ 3 points for a plane (a
+   least-squares plane in chip coordinates; each field's WD from it at its centre).  There is no
+   "keep the focus" mode.  Recording it with the stage at another Z than the field size's is warned
+   about (the one Z check); it is recorded anyway.
 
 **Calibrations per field size.**  *Field sizes…* also shows each field size's calibrations at its
 magnification: the field calibration's **rotation** (mrad, stage ↔ beam) and the beam calibration's
@@ -577,7 +583,7 @@ the magnification the column is at; otherwise it is dashed, labelled *FoV (infer
 the field calibration of the closest magnification (the stage axes when there is none).
 
 During a run the stage moves in X and Y only; after it reaches a field centre the focus is set to
-the chip's WD there (WD2, or the plane).  A Z move larger than *largest Z move* (Schedule settings,
+the chip's WD there (WD2, or the plane).  A Z move larger than *largest Z move* (*Schedule settings…* next to *Clear Measured Current*,
 default 2 mm) or a Z below 0 fails before the stage moves.
 
 ### Coordinates
@@ -596,7 +602,7 @@ default 2 mm) or a Z below 0 fails before the stage moves.
 | CCS → SCS | `scs = G(ccs) = A_g·ccs + t_g` | nominal: `A_g = M` (stage mirror), `t_g` = chip origin; Global Align: 2 markers rotation + scale + shift, 3–4 affine; kept for every later Exposure on the chip |
 | field target | `s_f = G(c_f)`; `ŝ` = its read-back | |
 | FCS → BCS | `bcs = B·(A_g·fcs + G(c_f) − ŝ + δ_f)` | `B`: the field calibration's rotation (with `M`); `δ_f`: the field's Local marker (SCS) |
-| BCS → XCS | `xcs = L⁻¹·D⁻¹(bcs)`, the inverse of `bcs = D(L·xcs)`, `D(q) = q + C(q)` (`D⁻¹` by 4 fixed-point steps) | beam calibration: `L` = X / Y scale and shear, `C` all third-order terms (radial, spiral, two 2-fold, 4-fold) |
+| BCS → XCS | `xcs = L⁻¹·D⁻¹(bcs)`, the inverse of `bcs = D(L·xcs)`, `D(q) = q + C(q)` (`D⁻¹` by 4 fixed-point steps) | beam calibration: `L` = X / Y scale and shear, `C` all third-order terms (radial, spiral, two 2-fold, 4-fold) and the second order `Q` (`D(q) = q + Q(q) + C(q)`) |
 | XCS → volts | `V = xcs · 2V_fs / field` | the global field calibration (SEM window) |
 
 Marker picking runs the chain backwards with the same maps (the clicked XCS → BCS → SCS), so
@@ -611,11 +617,13 @@ The stage mirror is a hardware setting: *Hardware → Configure… → Devices �
 
 ### Calibrations
 
-Every schedule starts with two steps that cannot be deleted, moved or disabled: **Column
-setting** (the schedule's field size – the magnification and Z –, beam preset)
-and **Beam calibration**.  *Calibration → Run the fixed steps only* (Ctrl+K)
-runs just these two.  Later Column settings change the beam preset only – another preset forgets
-the beam current in force (a Measure beam current step after it gives the new one).
+Every **Field setting** has three steps, each shown as a group when the Field setting is
+selected, each with its own check box to skip it: **Beam setting** (a beam preset; off: the beam
+kept as it is), **Beam calibration** (off: the calibration stored for the field size is used) and
+**Beam current measurement** (off: the typed current is used).  Its field size is set first (the
+magnification and Z).  *Calibration → Run the selected Field setting's steps only* (Ctrl+K) runs
+just these.  A new Field setting forgets the beam current in force (its own measurement gives the
+new one).
 
 * **Beam calibration**: the stage goes to the calibration sample (its X, Y, Z_cal); the focus
   stays.  The focus is always confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
@@ -638,8 +646,13 @@ the beam current in force (a Measure beam current step after it gives the new on
   **every third-order distortion term**, on equal footing: with `z = x + iy`,
   `C(z) = c₁·z·∣z∣² + c₂·z̄·∣z∣² + c₃·z³ + c₄·z̄³` (8 numbers) – `Re c₁` radial (pincushion /
   barrel), `Im c₁` **spiral** (a rotation growing with r²), `c₂`, `c₃` 2-fold, `c₄` 4-fold (the
-  grid's rotation and shift are fitted and dropped).  A window shows the image, the numbers (each
-  term as its displacement at the field corner), and two maps: the **beam position error** over
+  grid's rotation and shift are fitted and dropped) – and the **second order** along the scan axes
+  (`Δx = e₁x² + e₂xy + e₃y²`, `Δy = f₁x² + f₂xy + f₃y²`: an even error a symmetric deflection would
+  not have, e.g. amplifier non-linearity).  The first **20 µm from the image's left edge** (*Skip the
+  left edge*) are left out of the fit and of everything reported: every line starts there right after
+  the flyback, while the deflection is still settling.  A window shows the image, the numbers (each
+  third-order term as its displacement at the field corner, each second-order term at the edge), and
+  two maps: the **beam position error** over
   the field and the **fit residual** (measured − fitted at the fit's points: a pattern there is
   distortion the model does not hold);
   *Accept* keeps it, saved in `litho.json`, for the **field size** (used at any WD on the chips);
@@ -664,8 +677,7 @@ the beam current in force (a Measure beam current step after it gives the new on
   current is set here: the **beam current** typed in the step (100 pA by default) can always be
   edited.  *Skip* uses it at run time; not skipped, the step measures one at run time and the typed
   current is the reference the following Exposures' dwell and exposure time are shown with until
-  then ("(ref.)" in the list).  The current of an Exposure is the last Measure beam current step's
-  before it.
+  then ("(ref.)" in the list).  The current of an Exposure is its Field setting's.
   - **Map beam current** (optional group, off by default): for large fields, where the current is not
     uniform across the field.  After the reading at the centre the stage moves the cup to an nx × ny
     grid of the field (default 4 × 4; *Extent*: the outer points' spacing, 80 % of the field), through
@@ -676,15 +688,15 @@ the beam current in force (a Measure beam current step after it gives the new on
     from the dose, dose factor, nominal step and the centre current (the step scaled, at least 5
     samples) become `max(1, round(n · I_centre / I(x, y)))` – whole samples, no fraction, the point step
     and positions unchanged, fewer than 5 samples accepted.  Between the points the map is linear,
-    outside them the nearest point's.  A Column setting that changes the beam, or a new Measure beam
-    current step, drops the map; a run from a later step uses the one measured last.  **The map is
+    outside them the nearest point's.  A new Field setting drops the map; a run from an Exposure uses
+    the one measured last.  **The map is
     saved per field size** (litho.json: the points and the current there in % against the centre,
     with the reference current, the field and the date); *Calibration → Field sizes…* shows its
     spread in the *Beam current map* column, and **Beam current map…** plots it (the field coloured by
     the interpolated current against the centre, the measured points with their %; *Forget this map*
     drops it).
-  - **Use saved beam current map** (checkbox): without mapping again, the map saved for the schedule's
-    field size corrects the following Exposures' dwell – also when the step is skipped.  None saved: an
+  - **Use saved beam current map** (checkbox): without mapping again, the map saved for the Field
+    setting's field size corrects the following Exposures' dwell – also when the current is not measured.  None saved: an
     error in the plan.  With *Map beam current* on, the map is measured (and saved) instead.
   - While the current is read – at the centre and at every map point – the cup's centre found is
     marked on the SEM image (a yellow ring).
@@ -709,7 +721,9 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 
 - X and Y always end travelling in + by at least the *X/Y approach* distance (default 50 µm;
   Stage tab, beside Auto-read), to clear the backlash.  Every move then waits until each moved axis
-  reads within tolerance of its setpoint (X / Y / Z 0.5 µm, R / T 0.01°).
+  reads within 1 µm of its setpoint (R / T 0.01°); the lithography checks that same last reading
+  against its *stage tolerance* (default 1 µm, per axis) – no second read – and the field
+  calibration fits the stage shifts the moves really ended at.
 - Every stage move of the lithography (schedule, calibrations, *Go to*) shows the modal *Stage
   moving* dialog (live positions, STOP); a move already in progress is waited for first, and
   Abort stops the stage.
@@ -721,22 +735,41 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 * The stage positions are edited in the microscope's **Stage** tab (see *Microscope*); the plot
   draws them and follows every change.  Saved in `%APPDATA%\easyEBL\litho.json`
   (`EASYEBL_LITHO_SETTINGS` overrides) with the field sizes and the calibrations.
-* **Chips**: name, the nominal stage position of the CCS origin, **Rotation** (mrad), **Scale** and
-  **Shear** (mrad) – the chip's map on the stage beyond the stage axes, typed for a first alignment by
-  eye: the plot, the field targets and the marker predictions follow at once (saved with the
-  schedule); after a Global Align they show the measured map in green, and editing one (confirmed)
-  replaces it, starting from the measured values –, the alignment, the height, a note; *Add chip* (at the stage), *Origin = stage*, *Move…* (a reference point – the origin,
-  the first field centre, the pattern centre, *Selected marker* (any Global or Local marker of the
-  chip, from a dropdown) or *Select on screen* – to the
-  stage, a click or a typed position; *Select on screen* closes the dialog for a click on the stage
-  plot that snaps to the nearest corner or centre of the chip's polygons, as marker picking does
-  (Shift-click: the point itself; Esc: back), then opens it again with that point), *Reset alignment*, *Height…* (focus kept, one WD2 or a WD2x map: *Record
-  here* at Z_cal, *Go to* a point – Z_cal and its WD; the WD range over the chip's fields).
-* **Exposure Schedule**, three step types:
-  - *Column setting*: the field size (the first one: the schedule's), a beam preset of the
-    microscope module (or *Keep as is*).
-  - *Beam calibration*: on the calibration sample, with its settings.
-  - *Exposure*: a chip and a whole GDS file (top cell, layers, offset of the GDS origin in CCS); choosing the
+* **The schedule tree** (the side panel; there is no Chips tab):
+
+  ```
+  Field setting [500 µm ▾]        100 pA (ref.)
+    Chip 1                        WD 24.000 mm
+      1. Exposure …               300 µC/cm² · 12 µs · 20 nm
+      2. Exposure …
+    Chip 2
+      3. Exposure …
+  Field setting [100 µm ▾]
+    …
+  ```
+
+  *Add* ▾: **Field setting** (with its three steps), **Chip** (in the selected Field setting, its
+  origin at the stage, in focus at the field size's nominal WD) and **Exposure** (on the selected
+  chip).  *Dup*, *Del* (a Field setting or a chip with its contents, asked first; never the last
+  Field setting), ▲ / ▼ (a chip or an Exposure at the edge moves on to the neighbouring Field setting
+  / chip).  Chip names are unique in the schedule.  Selecting a row shows its settings below:
+* **Chip**: **Placement** – name, origin (the nominal stage position of the CCS origin; *= Stage*),
+  **Rotation** (mrad), **Scale** and **Shear** (mrad) – the chip's map on the stage beyond the stage
+  axes, typed for a first alignment by eye: the plot, the field targets and the marker predictions
+  follow at once (saved with the schedule); after a Global Align they show the measured map in green,
+  and editing one (confirmed) replaces it, starting from the measured values –, the alignment
+  (*Reset*), then *Add*, *Delete* and *Move pattern…* (a reference point – the origin, the first field
+  centre, the pattern centre, *Selected marker* (any Global or Local marker of the chip, from a
+  dropdown) or *Select on screen* – to the stage, a click or a typed position; *Select on screen*
+  closes the dialog for a click on the stage plot that snaps to the nearest corner or centre of the
+  chip's polygons, as marker picking does (Shift-click: the point itself; Esc: back), then opens it
+  again with that point).  **Focus** – *Single height* (*Focus (WD)* and *Set*) or *Height map* (the
+  X / Y / WD table; *Record here* at Z_cal – the selected point's WD again when the stage is at it,
+  else a new point –, *Click & Select* (a click on the plot adds a point there at the WD in focus
+  now; a field centre snaps), *Go to* a point – Z_cal and its WD – and *Delete*); the WD range over
+  the chip's fields.
+* **Field setting**: its three steps' groups (see *Calibrations*).
+* **Exposure**: a whole GDS file on its chip (top cell, layers, offset of the GDS origin in CCS); choosing the
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
     Each top-level cell (the references placed by the top cell, array elements included) is one
     field; its centre is the cell's bounding-box centre, or (checkbox) the cell's origin.
@@ -780,26 +813,36 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   *Validate* (and Run) warns about: patterns outside the field of view, markers in no field or
   two in one, Global markers not in one field, unknown chips, beam presets or field sizes, missing
   beam or field calibrations, chips without a usable height.  A run is refused (with the reasons)
-  without a field size or a calibration sample, or with a chip height not recorded.  Schedules are JSON files (`*.ebls.json`,
-  version 5: the field size, the Beam calibration settings, the chips' heights) with the chips;
-  GDS paths are stored relative to the file.  Version 3 and 4 files open with their WD, heights
-  and Field calibration steps dropped and the magnification turned into the default field size
-  with it (none if no default has it).
+  without a field size or a calibration sample, or with a chip without a focus.  Schedules are JSON files
+  (`*.ebls.json`, version 7 only: the Field settings with their steps, chips – heights included – and
+  Exposures); GDS paths are stored relative to the file.
 * **Run** starts by putting the SEM in RUN mode on Slow scan 2 (left so afterwards), then runs
   every step from the first.  When it finishes, the stage goes to the Faraday cup (its X, Y,
-  Z_cal; the focus stays – no Faraday cup recorded: the stage stays); after a failure or Abort it stays.  **While a schedule runs the
+  Z_cal; the focus stays – no Faraday cup recorded: the stage stays); after a failure or Abort it stays.
+  **An error never ends a run by itself**: the run pauses (the step ⚠, magenta) and asks –
+  *Retry* (the step again; in an Exposure only the **field** that failed, so the fields already
+  written are not written twice – when the error came while the field was being written the question
+  says that part of it may be written, and Retry writes all of it again), *Ignore and continue* (the
+  step / field marked failed, the run goes on; the run ends *done (N errors ignored)*, each listed in
+  the log) or *Abort the run*.  The checks at the start offer Retry / Abort, the park at the Faraday
+  cup Retry / Ignore; the run's Abort answers an open question with Abort.  A **microscope link
+  that went uncertain** (a reply timed out – e.g. while idle reads ran) is caught before the run,
+  every step and every field: *Resync and retry* resynchronises it (nothing is sent again: check the
+  stage and the SEM first) and reads the stage back; the question names the link failure log.  While
+  an image is taken (beam calibration, Faraday cup) and while a field is written, the background SEM /
+  stage reads are held (nothing moves then).  **While a schedule runs the
   column is locked** in the Microscope panel and the SEM tab: HV, magnification, WD /
   focus, stigmator, beam current, presets, AGA, Auto focus / Auto stigma and the alignments; only
   brightness / contrast, ABC (Auto C/B, Auto levels) and zoom by beam (the scan width, Shift +
   wheel) stay free.  While the run asks for a focus by hand, focus and stigmation are free.
-  **Run from selected** skips the
-  fixed steps and starts at the selected step – only when the column is at the field size's
-  magnification, the stage at Z_cal and a beam calibration of the field size is stored;
-  otherwise it is refused with the reason.
-* **The schedule table** has two columns: the step (with an Exposure's estimated **beam time**:
+  **Run from selected**: from a Field setting – all of it; from a chip or an Exposure – its Field
+  setting's steps skipped (the column set to its field size), only when a beam calibration of the
+  field size is stored; otherwise it is refused with the reason.
+* **The schedule tree** has two columns: **Step** (with an Exposure's estimated **beam time**:
   every field's exposure points – area / step² of a polygon, length / step of a line, 1 of a dot –
   × their dose factor × the dwell; exposure only: no stage moves, alignment, settling or flyback)
-  and **Dose · dwell · step**: an Exposure's dose, dwell per point and point step as written (an
+  and **Parameters**: a Field setting's beam current (measured, the reference typed, or `–`), a
+  chip's focus, an Exposure's dose, dwell per point and point step as written (an
   array: the range over its copies, e.g. `300–450 µC/cm² · 12–18 µs · 20 nm`).  Until the beam
   current is known the dose is the nominal one and the dwell `–`.  A step more than 2× off the
   nominal one is shown in orange, with a warning in the plan and the run log.
@@ -837,7 +880,7 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 * **Demo files**: `python -m easyebl.litho.demo` writes them to `examples/litho/`:
   `multifield_demo.gds` (3 × 3 fields of 80 µm on a 100 µm pitch; layer 1 the pattern, its dose in
   the datatype – 1000, the rings 1200 –, layer 2 alignment crosses at (±45, ±45) µm), `multifield_demo.ebls.json` (field size 250 µm, chip at
-  stage (5000, 5000) µm, the fixed steps – record the calibration sample –, one
+  stage (5000, 5000) µm, the Field setting's steps – record the calibration sample –, one
   Exposure of layer 1 with Global Align in the first field and a Local marker in every other) and
   `dummy_demo.ebls.json` (the GDS without alignment, then an alignment-only Exposure).
 

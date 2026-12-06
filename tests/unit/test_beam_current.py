@@ -237,7 +237,10 @@ CAL = _nominal_fieldcal()  # an Exposure needs a field calibration (the nominal 
 
 
 def _schedule(gds, current=0.0, skip=False):
-    s = Schedule([ColumnSetting(field_size="100 µm")], chips=[Chip("A", ORIGIN)])
+    from easyebl.litho.height import ChipHeight
+
+    s = Schedule.from_ops([ColumnSetting(field_size="100 µm")],
+                          chips=[Chip("A", ORIGIN, ChipHeight("constant", 15.0, z_um=15000.0))])
     s[1].reuse = True
     s[2].skip, s[2].current_pa = skip, current
     s.add(Exposure(chip="A", path=gds, layers=[(1, 0)], dose_uC_cm2=300.0, step_nm=20.0))
@@ -254,18 +257,17 @@ def test_dose_to_dwell():
 
 
 def test_which_current_applies():
-    s = Schedule([ColumnSetting(), BeamCalibrationStep(), BeamCurrentStep(current_pa=50.0)])
-    s.add(Exposure(chip="A"), ColumnSetting(preset="hi"), Exposure(chip="A"),
-          ColumnSetting(), BeamCurrentStep(skip=True, current_pa=80.0), Exposure(chip="A"))
-    assert beam_current_for(s, 3) == (50.0, True)  # measured: the typed 50 pA is the reference
-    assert beam_current_for(s, 5) == (0.0, False)  # another beam preset: no current
+    # two Field settings (steps 0–2 + chip A's two Exposures, steps 5–7 + chip B's Exposure)
+    s = Schedule.from_ops([ColumnSetting(), BeamCalibrationStep(), BeamCurrentStep(current_pa=50.0)])
+    s.add(Exposure(chip="A"), Exposure(chip="A"), ColumnSetting(preset="hi"),
+          BeamCurrentStep(skip=True, current_pa=80.0), Exposure(chip="B"))
+    assert beam_current_for(s, 3) == beam_current_for(s, 4) == (50.0, True)  # measured: 50 pA the reference
+    assert beam_current_for(s, 6) == (0.0, False)  # another Field setting: no current until its step
     assert beam_current_for(s, 8) == (80.0, False)  # a skipped step: its typed current
     s[2].skip = True
     assert beam_current_for(s, 3) == (50.0, False)
-    s[7].enabled = False
-    assert beam_current_for(s, 8) == (0.0, False)  # the beam changed at step 5, nothing after
-    s[4].preset = ""
-    assert beam_current_for(s, 8) == (50.0, False)  # a kept beam keeps the current in force
+    s[7].skip, s[7].current_pa = False, 0.0
+    assert beam_current_for(s, 8) == (0.0, True)  # measured at run time, no reference typed
 
 
 def test_plan_errors_without_a_current(frac_gds):

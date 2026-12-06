@@ -266,7 +266,9 @@ class BackendHardware(LithoHardware):
         except StageBusy as e:
             raise RuntimeError(f"stage busy: {e}") from e
         self.bridge.call(lambda done: self._show_move(st, fut, f"lithography: to {where}", done), on_cancel=st.stop)
-        fut.result(st.move_timeout_s + 30)  # the final positions, or the move's error
+        final = fut.result(st.move_timeout_s + 30)  # the positions the move ended with, or its error
+        x_, y_ = (final or {}).get("X"), (final or {}).get("Y")
+        return None if x_ is None or y_ is None else (float(x_), float(y_))
 
     def _wait_not_busy(self, st, timeout: float | None = None):
         if not st.busy:
@@ -322,12 +324,92 @@ class BackendHardware(LithoHardware):
             w = fit
         else:
             self.status(f"imaging {w:.4g} µm at {n} px")
-        f = self.engine.capture(frames=int(frames), width_um=w, speed=speed, **geo)
-        c = self.engine.config
-        per_frame = self.engine.frame_time_s() * n * n / max(1, c.nx * c.ny)  # this capture's pixels
-        frame = f.result(max(60.0, 4 * frames * per_frame + 30.0))
-        self.engine.stop()
+        with self._reads_held():  # nothing moves while the image is taken: no background SEM / stage reads
+            f = self.engine.capture(frames=int(frames), width_um=w, speed=speed, **geo)
+            c = self.engine.config
+            per_frame = self.engine.frame_time_s() * n * n / max(1, c.nx * c.ny)  # this capture's pixels
+            frame = f.result(max(60.0, 4 * frames * per_frame + 30.0))
+            self.engine.stop()
         return frame.image, tuple(frame.config.pixel_size_um)
+
+    def _link(self):
+        return getattr(self.bundle, "link", None) if self.bundle is not None else None
+
+    def _reads_held(self):
+        """The microscope's background reads held (a context manager; nothing without a link)."""
+        import contextlib
+
+        link = self._link()
+        poller = getattr(link, "_poller", None) if link is not None else None
+        return poller.held() if poller is not None else contextlib.nullcontext()
+
+    # ---------------------------------------------------------------- errors during a run
+    def link_problem(self):
+        link = self._link()
+        if link is None or link.state in ("connected", "closed"):
+            return None
+        return f"{link.state}" + (f" ({link.error})" if link.error else "")
+
+    def link_log(self):
+        link = self._link()
+        logs = getattr(link, "saved_logs", None) if link is not None else None
+        return logs[-1] if logs else None
+
+    def resync_link(self):
+        """Resynchronise the link (nothing resent) and read the stage's X, Y and Z back."""
+        link = self._link()
+        if link is None:
+            return ""
+        link.resync()
+        st = self.stage
+        if st is None:
+            return "resynchronised"
+        st.refresh(("X", "Y", "Z")).result(30)
+        p = st.positions
+        return (f"stage reads X {p.get('X', float('nan')):.1f}, Y {p.get('Y', float('nan')):.1f}, "
+                f"Z {p.get('Z', float('nan')):.1f} µm")
+
+    def ask_error(self, report):
+        """Retry / Ignore / Abort (of ``report.choices``) for an error during a run; window-modal, the run
+        waits.  The run's Abort answers it with Abort."""
+        self.status("an error: waiting for you (Retry / Ignore / Abort)")
+
+        def show(fut):
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Critical, "Lithography – error during the run",
+                                        report.text(), parent=self.parent)
+            buttons = {}
+            if "retry" in report.choices:
+                buttons["retry"] = box.addButton("Resync and retry" if report.link else "Retry",
+                                                 QtWidgets.QMessageBox.AcceptRole)
+            if "ignore" in report.choices:
+                buttons["ignore"] = box.addButton("Ignore and continue", QtWidgets.QMessageBox.DestructiveRole)
+            if "abort" in report.choices:
+                buttons["abort"] = box.addButton("Abort the run", QtWidgets.QMessageBox.RejectRole)
+            if "retry" in buttons and not report.written:
+                box.setDefaultButton(buttons["retry"])
+            elif "abort" in buttons:
+                box.setDefaultButton(buttons["abort"])
+            self.error_box = box
+
+            def done(*_):
+                self.error_box = None
+                c = box.clickedButton()
+                ans = next((k for k, b in buttons.items() if b is c), None)
+                if ans is None:  # closed (Esc): the safe answer
+                    ans = "abort" if "abort" in buttons else "ignore"
+                if not fut.done():
+                    fut.set_result(ans)
+
+            box.finished.connect(done)
+            box.open()  # window-modal, without a nested event loop
+
+        def cancel():
+            box = getattr(self, "error_box", None)
+            if box is not None:
+                box.reject()
+
+        self.error_box = None
+        return self.bridge.call(show, on_cancel=cancel) or "abort"
 
     def field_um(self):
         return float(self.engine.calibration.field_size_um)
@@ -549,15 +631,20 @@ class BackendHardware(LithoHardware):
     def expose(self, pattern, params, transform, settings):
         from ..writer import LithoWriter
 
-        self.engine.stop()
-        self.engine.wait_idle(5.0)
-        w = LithoWriter(self.handle, self.engine.calibration, settings)
-        job = w.compile(pattern, params, transform)  # before the lease: compiling does not hold the DAQ
+        try:
+            self.engine.stop()
+            self.engine.wait_idle(5.0)
+            w = LithoWriter(self.handle, self.engine.calibration, settings)
+            job = w.compile(pattern, params, transform)  # before the lease: compiling does not hold the DAQ
+        except Exception as e:
+            e.nothing_written = True  # (the run's question says so)
+            raise
         # The DAQ reserved for the exposure (the imaging engine cannot scan over the resist meanwhile)
         # and the SEM on external scan for it (the HAL blanks the beam before switching; the previous
         # scan source comes back when the lease ends, also on failure).  The writer refuses to stream
         # if the SEM is not on external scan.
-        with self.handle.exclusive("lithography exposure", timeout=30.0, external_control=True):
+        with self._reads_held(), self.handle.exclusive("lithography exposure", timeout=30.0,
+                                                        external_control=True):
             self.status(f"exposing {len(pattern)} element(s)")
             return w.expose_job(job, progress=self.progress)
 

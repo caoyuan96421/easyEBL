@@ -117,7 +117,7 @@ def _current_map(d):
 class LithoSettings:
     stage_positions: list = field(default_factory=list)  # [StagePosition], the two fixed ones first
     #: a schedule step fails when the stage reads back farther than this from its target (µm)
-    stage_tolerance_um: float = 0.5
+    stage_tolerance_um: float = 1.0
     beamcals: list = field(default_factory=list)  # [BeamCalibration], one per condition (field size, magnification)
     field_sizes: list = field(default_factory=DEFAULT_FIELD_SIZES)  # [FieldSize]
     fieldcals: dict = field(default_factory=dict)  # {field size name: FieldCalResult}

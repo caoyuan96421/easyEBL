@@ -40,6 +40,14 @@ three fixed ones (Column setting, Beam calibration, Measure beam current) skips
 them: the column is set the same way, and a beam calibration of the field size must be in force
 (the beam current: the last measured one, else the Column setting's).
 
+**Errors** never end a run by themselves: the run pauses and asks (``hardware.ask_error``) –
+*Retry* (the step again; in an Exposure only the field that failed, so the fields written are not
+written twice – the question says when the field's writing had begun), *Ignore* (the step / field
+marked failed, the run goes on) or *Abort*.  A microscope link that is uncertain (a reply timed out)
+is caught before every step and field the same way; *Retry* then resynchronises it first (nothing
+resent: check the instrument before) and reads the stage back.  Only the user's own Abort / Cancel
+ends a run at once.
+
 *Measure beam current*: the stage to the Faraday cup's X / Y (Z stays), one image, the cup's
 centre found (:mod:`easyebl.litho.faraday`), the beam parked there and the picoammeter read; the
 Exposures after it calculate their dwell from that current (``dwell = dose · step² / I``).
@@ -81,14 +89,66 @@ FOCUS_TOL_FINE_STEPS = 4
 FOCUS_TOL_DEFAULT_MM = 0.002
 
 __all__ = ["LithoHardware", "SimulatedHardware", "ScheduleRunner", "MarkRequest", "RunAborted", "STEP_STATES",
-           "params_for_dwell", "params_for_dose", "StageError"]
+           "params_for_dwell", "params_for_dose", "StageError", "RunError", "LinkProblem", "ERROR_CHOICES"]
 
-STEP_STATES = ("pending", "running", "done", "skipped", "failed", "aborted")
+STEP_STATES = ("pending", "running", "waiting", "done", "skipped", "failed", "aborted")
+#: what the user can answer an error with
+ERROR_CHOICES = ("retry", "ignore", "abort")
 _REF_CURRENT_A = 1e-12  # dwell → dose bookkeeping for the writer (any value: the dwell is what counts)
 
 
 class RunAborted(RuntimeError):
     pass
+
+
+class LinkProblem(RuntimeError):
+    """The microscope link is not connected (uncertain: a reply timed out; or disconnected)."""
+
+
+class _Decided(Exception):
+    """The user answered an error with Abort: the run fails with :attr:`error`."""
+
+    def __init__(self, error: BaseException):
+        super().__init__(str(error))
+        self.error = error
+
+
+_IGNORED = "ignored"
+
+
+@dataclass
+class RunError:
+    """An error during a run, for the user to decide on (:meth:`LithoHardware.ask_error`).
+
+    *index*: the step (−1: before / after the steps); *where*: e.g. ``"field F3 (3/5)"``; *link*:
+    the microscope link's problem when it is not connected (Retry resynchronises it first);
+    *link_log*: the link failure log written; *written*: the error came while the field was being
+    written – part of it may be (Retry writes all of it again; an error the hardware marks
+    ``nothing_written`` does not count); *choices*: of :data:`ERROR_CHOICES`."""
+
+    index: int
+    step: str
+    where: str
+    error: str
+    choices: tuple = ERROR_CHOICES
+    link: str | None = None
+    link_log: str | None = None
+    written: bool = False
+
+    def text(self) -> str:
+        head = (f"Step {self.index + 1} ({self.step})" if self.index >= 0 else self.step) + (
+            f", {self.where}" if self.where else "")
+        out = f"{head}:\n\n{self.error}"
+        if self.link:
+            out += (f"\n\nThe microscope link is {self.link}.  Check the stage and the SEM (e.g. on their "
+                    "panels) before Retry: Retry resynchronises the link (nothing is sent again) and reads "
+                    "the stage back.")
+            if self.link_log:
+                out += f"\nLink log: {self.link_log}"
+        if self.written:
+            out += ("\n\nPART OF THIS FIELD MAY BE ALREADY WRITTEN (the error came while writing): Retry "
+                    "writes all of it again (that part twice); Ignore leaves the rest of it unwritten.")
+        return out
 
 
 @dataclass
@@ -155,7 +215,9 @@ class LithoHardware:
     def stage_z(self) -> float | None:
         return None
 
-    def move_stage(self, x: float, y: float, z: float | None = None) -> None:
+    def move_stage(self, x: float, y: float, z: float | None = None) -> tuple | None:
+        """Move and wait until the stage is there; the (x, y) µm it ended at (the move's own last
+        reading; None: not known – then :meth:`read_stage` is asked)."""
         raise NotImplementedError
 
     def read_stage(self) -> tuple | None:
@@ -216,6 +278,25 @@ class LithoHardware:
 
     def ask(self, text: str) -> bool:
         return False
+
+    def ask_error(self, report: RunError) -> str:
+        """An error during a run (*report*): ``"retry"``, ``"ignore"`` or ``"abort"`` (of
+        ``report.choices``).  Blocks until the user answers."""
+        return "abort"
+
+    def link_problem(self) -> str | None:
+        """The microscope link's state when it is not connected (e.g. ``"uncertain: no response to
+        '#00R3'…"``); None: connected (or no link)."""
+        return None
+
+    def link_log(self) -> str | None:
+        """The link failure log written last (None: none)."""
+        return None
+
+    def resync_link(self) -> str:
+        """Resynchronise an uncertain link (nothing resent) and read the stage back; what it found
+        (raises when the instrument still does not answer)."""
+        return ""
 
     def prepare_run(self) -> None:
         """At the start of a run: the SEM in RUN mode (not frozen) and on Slow scan 2 (not set back)."""
@@ -358,6 +439,38 @@ class SimulatedHardware(LithoHardware):
         #: (x, y) field µm -> the current there ÷ *beam_current_a* (None: uniform)
         self.current_profile = None
         self.parked: list = []  # (x, y) µm of each read_beam_current
+        #: errors to raise, in turn, by "move", "image", "expose" (before writing), "expose_after"
+        #: (after the field was written), "beam_current": {kind: [exception or None (passes), …]}
+        self.fail = {}
+        self.error_answers: list = []  # what ask_error() answers, in turn (or f(report)); then "abort"
+        self.errors: list = []  # the RunError of each ask_error
+        self.link_state = None  # link_problem() (None: connected); resync_link() clears it
+        self.resync_fails = 0  # how many resync_link() calls fail before one works
+
+    def _maybe_fail(self, kind: str) -> None:
+        q = self.fail.get(kind)
+        if q:
+            e = q.pop(0)
+            if e is not None:  # None: this call passes
+                raise e
+
+    def ask_error(self, report):
+        self.errors.append(report)
+        self.calls.append(("error", report.index, report.where))
+        ans = self.error_answers.pop(0) if self.error_answers else "abort"
+        return ans(report) if callable(ans) else ans
+
+    def link_problem(self):
+        return self.link_state
+
+    def resync_link(self):
+        self.calls.append(("resync",))
+        if self.resync_fails > 0:
+            self.resync_fails -= 1
+            raise RuntimeError("the stage still does not answer")
+        self.link_state = None
+        x, y = self.stage_position()
+        return f"stage at ({x:.1f}, {y:.1f}) µm, Z {self.z:.1f} µm"
 
     def stage_axes(self) -> StageAxes:
         return self.axes
@@ -381,12 +494,14 @@ class SimulatedHardware(LithoHardware):
 
     def move_stage(self, x, y, z=None):
         self.calls.append(("move", x, y) if z is None else ("move", x, y, z))
+        self._maybe_fail("move")
         if self.delay_s:
             time.sleep(self.delay_s)
         self.stage = np.array([x, y], float) + self._noise(self.stage_noise)
         self.readback = np.array([x, y], float) + self.stall
         if z is not None:
             self.z = float(z)
+        return self.stage_position()
 
     def working_distance_mm(self):
         return self.wd
@@ -448,6 +563,7 @@ class SimulatedHardware(LithoHardware):
         random texture fixed to the sample (periodic, 3 fields wide), or the grid (:attr:`grid_at`)."""
         from scipy import ndimage
 
+        self._maybe_fail("image")
         self.images += 1
         self.captures.append((float(width_um), int(px), speed))
         n = int(px)
@@ -485,6 +601,7 @@ class SimulatedHardware(LithoHardware):
     def read_beam_current(self, x_um, y_um, settle_s, samples):
         self.parked.append((float(x_um), float(y_um)))
         self.calls.append(("beam_current", float(x_um), float(y_um)))
+        self._maybe_fail("beam_current")
         if self.cup_at is None:
             return 0.0
         q = self.beam.to_bcs(np.array([[x_um, y_um]], float)) @ np.linalg.inv(self.B).T + self.stage
@@ -522,12 +639,18 @@ class SimulatedHardware(LithoHardware):
     def expose(self, pattern, params, transform, settings):
         if self._abort.is_set():
             return {"aborted": True}
+        try:
+            self._maybe_fail("expose")
+        except Exception as e:
+            e.nothing_written = True  # refused before anything was written
+            raise
         if self.delay_s:
             time.sleep(self.delay_s)
         rec = {"pattern": pattern, "transform": transform, "params": params, "settings": settings,
                "field_um": self.field_um(),
                "stage": (float(self.stage[0]), float(self.stage[1])), "aborted": False}
         self.exposures.append(rec)
+        self._maybe_fail("expose_after")
         return rec
 
     def placement_error(self, rec, centre_ccs, chip_nominal: ChipTransform) -> float:
@@ -565,21 +688,26 @@ class ScheduleRunner:
     fails the step.
 
     *positions*: {name: :class:`~easyebl.litho.settings.StagePosition`} with the calibration sample
-    (copied); *calibration*: the field calibration of the schedule's field size; *field_sizes*:
-    [FieldSize] (None: the defaults)."""
+    (copied); *calibrations*: {field size name: field calibration} (or *calibration*: one for every
+    field size); *field_sizes*: [FieldSize] (None: the defaults)."""
 
     def __init__(self, schedule: Schedule, hardware: LithoHardware, axes: StageAxes | None = None,
                  library: PatternLibrary | None = None, chips: dict | None = None,
                  on_event: Callable | None = None, calibration: FieldCalResult | None = None,
-                 positions: dict | None = None, stage_tolerance_um: float = 0.5, review: Callable | None = None,
+                 positions: dict | None = None, stage_tolerance_um: float = 1.0, review: Callable | None = None,
                  beamcals=None, review_beam: Callable | None = None, field_sizes=None,
-                 measured_pa: float | None = None, measured_map=None, current_maps: dict | None = None):
+                 measured_pa: float | None = None, measured_map=None, current_maps: dict | None = None,
+                 calibrations: dict | None = None):
         self.schedule = schedule
         self.hw = hardware
         self.axes = axes or hardware.stage_axes()
         self.library = library or PatternLibrary()
         self.chips = {k: v.copy() for k, v in (chips or {}).items()}
-        self.calibration = calibration
+        self._calibration = calibration
+        self.calibrations = calibrations
+        #: the field size in force (the Field setting being run)
+        self.fset = schedule.fields[0] if schedule.fields else None
+        self.fs_name = self.fset.field_size if self.fset is not None else ""
         self.positions = {k: replace(v) for k, v in (positions or {}).items()}
         self.tolerance = float(stage_tolerance_um)
         self.review = review
@@ -616,14 +744,29 @@ class ScheduleRunner:
 
     @property
     def field_size(self):
-        """The schedule's :class:`~easyebl.litho.settings.FieldSize` (None: not chosen / not known)."""
-        return field_size_of(self.schedule.field_size, self.field_sizes)
+        """The :class:`~easyebl.litho.settings.FieldSize` of the Field setting in force (None: not chosen /
+        not known)."""
+        return field_size_of(self.fs_name, self.field_sizes)
+
+    @property
+    def calibration(self):
+        """The field calibration of the field size in force (None: none)."""
+        if self.calibrations is not None:
+            return self.calibrations.get(self.fs_name)
+        return self._calibration
+
+    @calibration.setter
+    def calibration(self, res) -> None:
+        if self.calibrations is not None:
+            self.calibrations = dict(self.calibrations, **{self.fs_name: res})
+        else:
+            self._calibration = res
 
     def _need_field_size(self):
         fs = self.field_size
         if fs is None:
-            raise ScheduleError(f"no field size named {self.schedule.field_size!r}" if self.schedule.field_size
-                                else "the schedule has no field size (its first Column setting)")
+            raise ScheduleError(f"no field size named {self.fs_name!r}" if self.fs_name
+                                else "the Field setting has no field size")
         return fs
 
     @property
@@ -638,7 +781,7 @@ class ScheduleRunner:
 
     @property
     def z_cal(self) -> float | None:
-        """The stage Z of the schedule's field size: 1000 × its nominal WD (µm; None: no field size)."""
+        """The stage Z of the field size in force: 1000 × its nominal WD (µm; None: no field size)."""
         fs = self.field_size
         return None if fs is None else 1000.0 * fs.wd_mm
 
@@ -709,44 +852,139 @@ class ScheduleRunner:
             self.states[i] = state
         self._emit("step", index=i, state=state, message=message)
 
+    # ---------------------------------------------------------------- errors: the user decides
+    def _step_name(self, i: int) -> str:
+        if 0 <= i < len(self.schedule.operations):
+            op = self.schedule.operations[i]
+            return str(getattr(op, "TITLE", type(op).__name__))
+        return "before the steps" if i < 0 else "after the steps"
+
+    def _ask_error(self, i: int, err: BaseException, where: str, choices: tuple, written: bool = False) -> str:
+        """Pause and ask the user (Retry / Ignore / Abort, of *choices*); Retry with the link not
+        connected resynchronises it first."""
+        link = None
+        try:
+            link = self.hw.link_problem()
+        except Exception:  # noqa: BLE001
+            pass
+        log_path = None
+        if link:
+            try:
+                log_path = self.hw.link_log()
+            except Exception:  # noqa: BLE001
+                pass
+        text = f"{type(err).__name__}: {err}"
+        rep = RunError(i, self._step_name(i), where, text, tuple(choices), link, log_path, bool(written))
+        here = (f"step {i + 1}" if i >= 0 else self._step_name(i)) + (f", {where}" if where else "")
+        self.log(f"{here}: ERROR {text} – waiting for you ({' / '.join(c.capitalize() for c in choices)})")
+        self._step(i, "waiting", text)
+        self._emit("error", report=rep)
+        try:
+            ans = self.hw.ask_error(rep) or "abort"
+        except Exception:  # noqa: BLE001 - no answer: stop
+            ans = "abort"
+        if self._abort.is_set():
+            ans = "abort"
+        if ans not in choices:
+            ans = "abort" if "abort" in choices else choices[-1]
+        self.log(f"{here}: {ans}")
+        if ans == "retry" and link:
+            try:
+                found = self.hw.resync_link()
+                self.log("microscope link resynchronised" + (f": {found}" if found else ""))
+            except Exception as e:  # noqa: BLE001 - the retry fails again and asks again
+                self.log(f"WARNING the microscope link could not be resynchronised: {type(e).__name__}: {e}")
+        if ans != "abort":
+            self._step(i, "running", "")
+        return ans
+
+    def _guard(self, i: int, where: str, fn: Callable, choices: tuple = ERROR_CHOICES,
+               written: Callable[[], bool] = lambda: False):
+        """``fn()``; an error asks the user: Retry calls it again, Ignore returns :data:`_IGNORED`
+        (the error kept in :attr:`ignored`), Abort fails the run with it."""
+        while True:
+            try:
+                return fn()
+            except (RunAborted, _Decided):
+                raise
+            except Exception as e:  # noqa: BLE001 - the user decides
+                ans = self._ask_error(i, e, where, choices, written() and not getattr(e, "nothing_written", False))
+                if ans == "retry":
+                    self._check()
+                    continue
+                if ans == "ignore":
+                    self.ignored.append((f"step {i + 1}" if i >= 0 else self._step_name(i))
+                                        + (f", {where}" if where else "") + f": {type(e).__name__}: {e}")
+                    self.last_ignored = f"{type(e).__name__}: {e}"
+                    return _IGNORED
+                raise _Decided(e) from e
+
+    def _need_link(self) -> None:
+        p = self.hw.link_problem()
+        if p:
+            raise LinkProblem(f"the microscope link is {p}")
+
+    def _link_ok(self, i: int, where: str = "") -> None:
+        """Before a step / field: an uncertain link pauses the run (Retry: resync, Abort)."""
+        self._guard(i, where, self._need_link, ("retry", "abort"))
+
     # ---------------------------------------------------------------- run
     def run(self, start: int = 0, stop: int | None = None) -> str:
         """Run the steps ``start … stop − 1`` (*stop* None: to the end); returns the final state
-        (done / aborted / failed).  A *start* within the fixed steps runs from the first step; one
-        after them skips them – the column must then be at the field size's magnification, the
-        stage at Z_cal, and a beam calibration of the field size in force."""
+        (done / aborted / failed).  A *start* at a Field setting's step runs that whole Field setting;
+        one at an Exposure skips its Field setting's steps – the column is set to its field size, and
+        a beam calibration of the field size must be in force."""
         self.state = "running"
         msg = ""
-        n_fixed = len(FIXED_STEPS)
-        start = 0 if start < n_fixed else start
+        start = self.schedule.run_start(start)
+        fset = self.fset = self.schedule.field_of(start)
+        self.fs_name = fset.field_size if fset is not None else ""
         end = len(self.schedule) if stop is None else min(int(stop), len(self.schedule))
         steps = list(range(start, end))
         i = start
-        try:
+        self.ignored = []  # the errors the user ignored
+        self.last_ignored = ""
+
+        def prepare():
             self._need_field_size()
             self._need_calibration_sample()
+            self._need_link()
             self.hw.prepare_run()
             self.log("SEM: RUN mode, Slow scan 2")
-            if start:
-                self._resume_column()
+            if fset is not None and start != self.schedule.field_start(fset):
+                self._resume_column(fset)
+
+        try:
+            self._guard(-1, "", prepare, ("retry", "abort"))
+            ops = self.schedule.operations
             for i in steps:
                 self._check()
-                op = self.schedule[i]
-                if not op.enabled and not self.schedule.is_fixed(i):
+                op = ops[i]
+                if not op.enabled and not isinstance(op, (ColumnSetting, BeamCurrentStep)):
                     self._step(i, "skipped", "disabled")
                     continue
                 self._step(i, "running")
-                result = self._execute(i, op)
+                self._link_ok(i)
+                result = self._guard(i, "", lambda: self._execute(i, op))
+                if result == _IGNORED:
+                    self._step(i, "failed", f"ignored – {self.last_ignored}")
+                    continue
                 self._step(i, "skipped" if result == "skipped" else "done", "" if result == "skipped" else result)
             self.state = "done"
             msg = f"schedule finished ({len(steps)} steps)"
-            self._park()
+            if self._guard(len(self.states), "the stage to the Faraday cup", self._park,
+                           ("retry", "ignore")) == _IGNORED:
+                self.log("WARNING the stage was not parked at the Faraday cup")
+            if self.ignored:
+                msg += f", {len(self.ignored)} error(s) ignored: " + "; ".join(self.ignored)
         except RunAborted as e:
             self.state = "aborted"
             msg = str(e) or "aborted"
-            if 0 <= i < len(self.states) and self.states[i] == "running":
+            if 0 <= i < len(self.states) and self.states[i] in ("running", "waiting"):
                 self._step(i, "aborted", msg)
-        except Exception as e:  # noqa: BLE001 - reported
+        except Exception as e:  # noqa: BLE001 - reported (_Decided: the user chose Abort on it)
+            if isinstance(e, _Decided):
+                e = e.error
             self.state = "failed"
             msg = f"step {i + 1}: {type(e).__name__}: {e}"
             if 0 <= i < len(self.states):
@@ -757,16 +995,14 @@ class ScheduleRunner:
 
     def _park(self) -> None:
         """After a finished run: the stage to the Faraday cup (X, Y; Z to Z_cal), so the beam rests in
-        the cup; the focus stays.  A failure is only logged."""
+        the cup; the focus stays.  (A failure asks: Retry / Ignore.)"""
         p = next((q for q in self.positions.values() if getattr(q, "role", "") == "faraday"), None)
         if p is None or p.x is None or p.y is None or self.z_cal is None:
             self.log("the stage stays: the Faraday cup's position or the field size is not known")
             return
-        try:
-            self.move_stage(p.x, p.y, self.z_cal)
-            self.log(f"stage parked at the Faraday cup {p.name!r}")
-        except Exception as e:  # noqa: BLE001 - the run is done
-            self.log(f"WARNING the stage could not go to the Faraday cup {p.name!r}: {type(e).__name__}: {e}")
+        self._need_link()
+        self.move_stage(p.x, p.y, self.z_cal)
+        self.log(f"stage parked at the Faraday cup {p.name!r}")
 
     def _check_z_cal(self) -> None:
         """The stage must be at Z_cal (chip heights are WDs at that Z)."""
@@ -779,7 +1015,7 @@ class ScheduleRunner:
                                 "(the chip heights are WDs at that Z)")
 
     def _set_magnification(self, label: str):
-        """The magnification to the schedule's field size's when it differs (e.g. changed while
+        """The magnification to the field size's in force when it differs (e.g. changed while
         focusing by hand); returns the field size."""
         fs = self._need_field_size()
         mag = self.hw.magnification()
@@ -792,7 +1028,7 @@ class ScheduleRunner:
         return fs
 
     def _set_column(self, label: str) -> None:
-        """The column to the schedule's field size, whichever differs: the magnification, the stage Z
+        """The column to the field size in force, whichever differs: the magnification, the stage Z
         to the field size's Z (Z_cal; X / Y stay – not limited by the largest Z move) and the WD –
         kept within :data:`WD_RANGE_MM` of the nominal WD, else set to the nominal."""
         fs = self._set_magnification(label)
@@ -810,16 +1046,16 @@ class ScheduleRunner:
             self.log(f"{label}: WD {'?' if now is None else f'{now:g}'} → {fs.wd_mm:g} mm (more than "
                      f"{WD_RANGE_MM:g} mm from field size {fs.name}'s nominal WD)")
 
-    def _resume_column(self) -> None:
-        """A run after the fixed steps: the column set to the field size (:meth:`_set_column`); a beam
-        calibration must be in force."""
+    def _resume_column(self, fset) -> None:
+        """A run from an Exposure: its Field setting *fset*'s steps are skipped – the column set to the
+        field size (:meth:`_set_column`); a beam calibration must be in force."""
         self.magnification = self._need_field_size().magnification  # (for the condition)
-        first = self.schedule[0]
-        meas = self.schedule[len(FIXED_STEPS) - 1]
+        first = fset.column
+        meas = fset.current
         if meas.active:
             if not self.measured_pa:
-                raise ScheduleError("no beam current measured yet: run the schedule from the start (or skip "
-                                    "Measure beam current and type the current there)")
+                raise ScheduleError("no beam current measured yet: run the Field setting (or skip its Beam "
+                                    "current measurement and type the current there)")
             self.current_pa = float(self.measured_pa)
             self.log(f"the beam current measured last: {self.current_pa:.4g} pA")
             if meas.map_current and self.measured_map is not None:
@@ -828,16 +1064,16 @@ class ScheduleRunner:
         else:
             self.current_pa = float(meas.current_pa) if meas.current_pa > 0 else None
         if self.current_map is None and meas.use_saved_map and not (meas.active and meas.map_current):
-            self._use_saved_map("the fixed steps skipped")
-        if first.preset:
-            self.preset = first.preset
+            self._use_saved_map("the Field setting's steps skipped")
+        if first.beam():
+            self.preset = first.beam()
         cond = self.condition
         bc = self.beamcal(cond)
         if bc is None:
-            raise ScheduleError(f"no beam calibration for {cond.describe()}: run the schedule from the start")
-        self._set_column("the fixed steps skipped")
+            raise ScheduleError(f"no beam calibration for {cond.describe()}: run the Field setting first")
+        self._set_column("the Field setting's steps skipped")
         self._check_z_cal()
-        self.log(f"the fixed steps are skipped: the column set to {cond.describe()}, calibrated")
+        self.log(f"the Field setting's steps are skipped: the column set to {cond.describe()}, calibrated")
 
     def _execute(self, i: int, op) -> str:
         if isinstance(op, ColumnSetting):
@@ -851,25 +1087,23 @@ class ScheduleRunner:
         raise TypeError(f"unknown operation {type(op).__name__}")
 
     def _column(self, i: int, op: ColumnSetting) -> str:
-        if op.preset:
-            self.hw.apply_preset(op.preset)
-            self.preset = op.preset
-        if op.preset or i == 0:  # another beam: its current is not known
-            self.current_pa = None
-            self.current_map = None
-        if i == 0:
-            fs = self._need_field_size()
-            self._set_column("step 1")  # the focus by hand follows on the calibration sample (Beam calibration)
-            zc = self.z_cal
-            wd = self._wd()
-            self.log(f"step 1: field size {fs.name} (×{fs.magnification:g}), Z {zc:g} µm"
-                     + ("" if wd is None else f", WD {wd:g} mm"))
-            return (f"field {fs.name}, ×{fs.magnification:g} ({self.field:.4g} µm), beam {op.preset or 'kept as is'}, "
-                    f"Z {zc:g} µm" + ("" if wd is None else f", WD {wd:g} mm"))
-        cond = self.condition
-        if self.beamcal(cond) is None:
-            self.log(f"step {i + 1}: no beam calibration for {cond.describe()} (an Exposure needs one)")
-        return f"beam {op.preset or 'kept as is'}"
+        """A Field setting: the beam preset (Beam setting on), the field size (magnification, stage Z);
+        the current in force is forgotten (another field size and beam)."""
+        self.fset = self.schedule.field_of(op) or self.fset
+        self.fs_name = op.field_size
+        fs = self._need_field_size()
+        if op.beam():
+            self.hw.apply_preset(op.beam())
+            self.preset = op.beam()
+        self.current_pa = None
+        self.current_map = None
+        self._set_column(f"step {i + 1}")  # the focus by hand follows on the calibration sample (Beam calibration)
+        zc = self.z_cal
+        wd = self._wd()
+        self.log(f"step {i + 1}: field size {fs.name} (×{fs.magnification:g}), Z {zc:g} µm"
+                 + ("" if wd is None else f", WD {wd:g} mm"))
+        return (f"field {fs.name}, ×{fs.magnification:g} ({self.field:.4g} µm), beam {op.beam() or 'kept as is'}, "
+                f"Z {zc:g} µm" + ("" if wd is None else f", WD {wd:g} mm"))
 
     def _beam_current(self, i: int, op: BeamCurrentStep) -> str:
         """Measure beam current (see the module docstring); *skip*: the typed current."""
@@ -911,8 +1145,8 @@ class ScheduleRunner:
         return text
 
     def _use_saved_map(self, label: str):
-        """The beam current map saved for the schedule's field size corrects the following Exposures."""
-        fs = self.schedule.field_size
+        """The beam current map saved for the field size in force corrects the following Exposures."""
+        fs = self.fs_name
         m = self.current_maps.get(fs) if fs else None
         if m is None:
             raise ScheduleError(f"no beam current map saved for field size {fs or '?'}: map it once (Measure beam "
@@ -1050,17 +1284,13 @@ class ScheduleRunner:
 
     def target_wd(self) -> float | None:
         """The WD the beam is calibrated at: the mean of the heights (WD2, or the mean of WD2x) of
-        the chips the schedule exposes (its enabled Exposures – also when only the calibration
+        the chips the Field setting in force exposes (with enabled Exposures – also when only its
         steps run; heights recorded at Z_cal).  None: none of them has a height – the calibration
         stays at the focus found on the grid."""
-        names = []
-        for op in self.schedule:
-            if isinstance(op, Exposure) and op.enabled and op.chip not in names:
-                names.append(op.chip)
+        fset = self.fset
         wds = []
-        for n in names:
-            chip = self.schedule.chip(n)
-            if chip is None or chip.height.mode == "none" or chip.height.problem():
+        for chip in (fset.chips if fset is not None else []):
+            if not any(e.enabled for e in chip.exposures) or chip.height.problem():
                 continue
             w = chip.height.wds()
             if w:
@@ -1290,8 +1520,6 @@ class ScheduleRunner:
         w = chip.height.problem()
         if w:
             raise ScheduleError(f"chip {chip.name}: {w}")
-        if chip.height.mode == "none":
-            self.log(f"step {i + 1}: chip {chip.name} has no height: the focus is kept")
         self._check_z_cal()
         cond = self.condition
         b, calibrated = self.stage_to_beam(cond)
@@ -1328,9 +1556,11 @@ class ScheduleRunner:
                 self.log(f"step {i + 1}: the dwell corrected point by point by the beam current map (current "
                          f"{100 * lo:+.1f} … {100 * hi:+.1f} % of the centre's; whole samples, the point step kept)")
             self.log(f"step {i + 1}: streaming at {settings.rate / 1e6:.4g} MS/s ({1e6 / settings.rate:.3g} µs / sample)")
-        n, written, skipped = len(asg.order), 0, 0
-        for k_i, k in enumerate(asg.order):
-            self._check()
+        n, written, skipped, failed = len(asg.order), 0, 0, 0
+
+        def one(k_i, k):
+            nonlocal g
+            self._writing = False
             f = flds[k]
             self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="running", map=None)
             target = g.to_scs(np.asarray(f.centre_ccs, float))
@@ -1360,14 +1590,28 @@ class ScheduleRunner:
             if op.alignment_only or not f.path:  # nothing to write (alignment only, Field 0)
                 self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="done", map=fm.copy(),
                            written=False)
-                continue
+                return "aligned"
             r = self._write(i, op, f, fm, field_um, params, settings)
+            self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state=r, map=fm.copy(), written=True)
+            return r
+
+        for k_i, k in enumerate(asg.order):
+            self._check()
+            f = flds[k]
+            where = f"field {f.name} ({k_i + 1}/{n})"
+            self._link_ok(i, where)
+            r = self._guard(i, where, lambda: one(k_i, k), written=lambda: self._writing)
+            if r == _IGNORED:
+                failed += 1
+                self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="failed", map=None,
+                           written=self._writing)
+                continue
             written += r == "done"
             skipped += r == "skipped"
-            self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state=r, map=fm.copy(), written=True)
         if op.alignment_only:
-            return f"aligned (chip {chip.name})"
-        return f"{written} of {n} field(s) exposed" + (f", {skipped} skipped" if skipped else "")
+            return f"aligned (chip {chip.name})" + (f", {failed} field(s) failed (ignored)" if failed else "")
+        return (f"{written} of {n} field(s) exposed" + (f", {skipped} skipped" if skipped else "")
+                + (f", {failed} failed (ignored)" if failed else ""))
 
     def _write(self, i: int, op: Exposure, f, fm: FieldMap, field_um: float, params, settings) -> str:
         pat = field_pattern(f, op, self.library, fm, field_um)
@@ -1382,6 +1626,7 @@ class ScheduleRunner:
                 raise RunAborted("pattern outside the field of view")
             return "skipped"
         self._check()
+        self._writing = True  # from here on part of the field may be written
         rep = self.hw.expose(pat, params, fm, settings)
         self._emit("exposed", index=i, report=rep)
         if (isinstance(rep, dict) and rep.get("aborted")) or getattr(rep, "aborted", False):
@@ -1389,12 +1634,13 @@ class ScheduleRunner:
         return "done"
 
     def move_stage(self, x: float, y: float, z: float | None = None, z_limit: bool = True) -> tuple:
-        """Move and check the read-back position against the target (``StageError`` when off by
-        more than the tolerance); returns the read-back (x, y).  *z* None: Z stays.  A Z move
-        larger than the schedule's ``max_z_change_um`` is refused (``StageError``) before anything
-        moves (*z_limit* False: not – the column set to the field size's Z)."""
+        """Move and check the position the move ended with (its own last reading – no second read)
+        against the target: ``StageError`` when X or Y is off by more than the tolerance; returns
+        that (x, y).  *z* None: Z stays.  A Z move larger than the schedule's ``max_z_change_um`` is
+        refused (``StageError``) before anything moves (*z_limit* False: not – the column set to the
+        field size's Z)."""
         if z is None:
-            self.hw.move_stage(float(x), float(y))
+            pos = self.hw.move_stage(float(x), float(y))
         else:
             z = float(z)
             if z < 0:
@@ -1406,15 +1652,17 @@ class ScheduleRunner:
             if z_limit and abs(z - z0) > limit:
                 raise StageError(f"Z would move by {z - z0:+.1f} µm (from {z0:.1f} to {z:.1f}), more than the "
                                  f"schedule allows ({limit:g} µm): check Z_cal")
-            self.hw.move_stage(float(x), float(y), z)
+            pos = self.hw.move_stage(float(x), float(y), z)
             zr = self.hw.stage_z()
             if zr is None or abs(zr - z) > max(self.tolerance, 1.0):
                 raise StageError(f"the stage Z reads {zr} µm after the move, not {z:.1f}")
-        pos = self.hw.read_stage()
+        if pos is None:  # (hardware that does not report where the move ended)
+            pos = self.hw.read_stage()
         if pos is None:
-            raise StageError("the stage position could not be read back after the move")
-        err = math.hypot(pos[0] - x, pos[1] - y)
+            raise StageError("the stage position is not known after the move")
+        pos = (float(pos[0]), float(pos[1]))
+        err = max(abs(pos[0] - x), abs(pos[1] - y))
         if err > self.tolerance:
             raise StageError(f"the stage is at ({pos[0]:.2f}, {pos[1]:.2f}) µm, {err:.2f} µm from the target "
-                             f"({x:.2f}, {y:.2f}) (tolerance {self.tolerance:g} µm)")
+                             f"({x:.2f}, {y:.2f}) (tolerance {self.tolerance:g} µm per axis)")
         return pos

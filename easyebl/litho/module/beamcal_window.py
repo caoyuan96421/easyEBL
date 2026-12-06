@@ -33,13 +33,18 @@ def calibration_table(res, fit: bool = True) -> str:
     for name, note, d, ang in res.terms():
         val = f"{d * 1e3:+.1f} nm" if corner and ang is None else f"{d * 1e3:.1f} nm" if corner else f"{d:+.3e}"
         rows.append(row(name, val, note + (f", at {ang:+.0f}°" if ang is not None and d else "")))
+    rows.append(row("<u>Second order</u>", "at the edge" if corner else "× r² (r: 1 µm)", ""))
+    for name, d in res.quad_terms():
+        rows.append(row(name, f"{d * 1e3:+.1f} nm" if corner else f"{d:+.3e}",
+                        "at the corner" if "x·y" in name else ""))
     if corner:
-        rows.append(row("Largest third-order", f"{res.max_distortion_um() * 1e3:.0f} nm", "over the field"))
+        rows.append(row("Largest distortion", f"{res.max_distortion_um() * 1e3:.0f} nm", "over the field"))
     if fit:
         rows += [
             row("Fit rms", f"{res.rms_um * 1e3:.1f} nm"),
             row("Worst residual", f"{res.max_um * 1e3:.1f} nm"),
-            row("Image used", f"{res.used * 100:.0f} %", "edges are left out"),
+            row("Image used", f"{res.used * 100:.0f} %", "edges are left out"
+                + (f", the left {res.skip_left_um:g} µm too" if res.skip_left_um else "")),
             row("<i>Grid rotation</i>", f"{res.rotation_mrad:+.2f} mrad", "not used"),
             row("<i>Grid shift</i>", f"({res.shift_um[0]:+.3f}, {res.shift_um[1]:+.3f}) µm", "not used"),
             row("Grid pitch", f"{res.pitch_um:g} µm"),
@@ -100,7 +105,7 @@ class DistortionView(QtWidgets.QTabWidget):
         d = np.atleast_2d(res.to_bcs(x)) - x
         mx, scale = self._vectors(self._vec, self._dots, x, d, 0.1 * h)  # the largest: a tenth of the half field
         self._field.setData(sq[:, 0], sq[:, 1])
-        self.error_title.setText(f"Where the beam lands − where it was sent (scale, shear, third order): largest "
+        self.error_title.setText(f"Where the beam lands − where it was sent (scale, shear, second and third order): largest "
                                  f"{mx * 1e3:.0f} nm, drawn × {scale:.3g}")
         self.error_plot.autoRange()
         rx, rd = getattr(res, "residual_xy_um", None), getattr(res, "residual_um", None)
@@ -120,7 +125,9 @@ class DistortionView(QtWidgets.QTabWidget):
         self.residual_max_um = rmx
         self.res_title.setText(f"Fit residual (measured − fitted) at {len(rx)} points: rms {rms * 1e3:.1f} nm, "
                                f"largest {rmx * 1e3:.1f} nm, drawn × {rs:.3g} – a pattern here is distortion "
-                               f"the model does not hold")
+                               f"the model does not hold"
+                               + (f" (the left {res.skip_left_um:g} µm: left out)" if getattr(res, "skip_left_um", 0)
+                                  else ""))
         self.res_plot.autoRange()
 
 

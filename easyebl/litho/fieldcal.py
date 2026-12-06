@@ -412,11 +412,11 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
         raise FieldCalError("the stage shifts are too large for the image (lower the step or widen the image)")
     log(f"field calibration at ({pos[0]:.1f}, {pos[1]:.1f}) µm: {len(shifts)} images, shifts ±{d:.2f} µm, "
         f"field {field_um:.4g} µm, {condition.describe()}")
-    images, pixel = [], None
+    images, pixel, ended = [], None, []
     try:
         for k, ds in enumerate(shifts):
             check()
-            hw.move_stage(float(pos[0] + ds[0]), float(pos[1] + ds[1]))
+            ended.append(hw.move_stage(float(pos[0] + ds[0]), float(pos[1] + ds[1])))
             if config.settle_s > 0:
                 time.sleep(config.settle_s)
             check()
@@ -460,6 +460,11 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
     meas = np.array(meas)
     if beamcal is not None:
         meas = np.atleast_2d(beamcal.linear_to_bcs(meas))
+    if ended and all(e is not None for e in ended):
+        # where each move really ended (a move settles within 1 µm of its target): the stage shifts
+        # against the reference image's position
+        e = np.asarray(ended, float)
+        shifts = e - e[0] + shifts[0]
     b, drift, res, dropped = fit_robust(shifts, meas, floor=0.5 * max(pixel))
     used = [i for i in range(len(shifts)) if i not in dropped]
     rms = float(np.sqrt(np.mean(np.sum(res[used] ** 2, axis=1))))

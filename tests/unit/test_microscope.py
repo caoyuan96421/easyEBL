@@ -290,6 +290,33 @@ def test_xy_moves_end_with_a_one_way_approach(mic):
     assert sent == [{"X": pytest.approx(x1 - 100.0, abs=0.05)}]
 
 
+def test_a_move_of_less_than_1_um_is_skipped(mic):
+    """An axis already within 1 µm (0.01°) of its target is not moved; nothing left: no motion at all."""
+    link, sem, stage = mic
+    sent = []
+    orig = link.session.stage.move
+
+    def spy(pulses, **kw):
+        sent.append(sorted(pulses))
+        return orig(pulses, **kw)
+
+    link.session.stage.move = spy
+    sim = link.session.simulator
+    x0, y0, z0 = (stage.positions[a] for a in ("X", "Y", "Z"))
+    sub = link.events.subscribe()
+    pos = stage.move({"X": x0 + 0.6, "Y": y0 - 0.4, "Z": z0 + 0.9}).result(30)  # all within 1 µm
+    assert sent == [] and pos["X"] == pytest.approx(x0, abs=0.05) and not stage.busy
+    events = [ev.message for ev in sub.drain() if ev.kind == "stage"]
+    assert any("less than 1 µm: not moved" in t for t in events), events
+    assert sim.sem["STAGE"] == "OFF"  # (the position read needed the relay; the SEM PC has it again)
+    pos = stage.move({"X": x0 + 0.5, "Y": y0 + 100.0}).result(30)  # X stays, Y moves
+    assert sent == [["Y"]] and pos["Y"] == pytest.approx(y0 + 100.0, abs=0.05)
+    assert pos["X"] == pytest.approx(x0, abs=0.05)
+    sent.clear()
+    stage.move({"X": 1.5}, relative=True).result(30)  # 1.5 µm: moved
+    assert sent and stage.positions["X"] == pytest.approx(x0 + 1.5, abs=0.05)
+
+
 def _settling_mic(error_um=3.0, settle_s=1.5, **stage_kw):
     link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=error_um, settle_time_s=settle_s)
     stage = StageControl(link, polling=False, **stage_kw)
@@ -301,7 +328,7 @@ def test_move_waits_until_xy_read_within_the_tolerance_of_the_setpoint():
     """The controllers report STOPPED 3 µm short; the move waits for the encoder correction."""
     link, stage = _settling_mic()
     try:
-        assert stage.settle_tol["X"] == 0.5 and stage.settle_tol["R"] == 0.01
+        assert stage.settle_tol["X"] == 1.0 and stage.settle_tol["Z"] == 1.0 and stage.settle_tol["R"] == 0.01
         x0 = stage.positions["X"]
         offs = []
         fut = stage.move({"X": x0 + 200.0})
@@ -312,13 +339,35 @@ def test_move_waits_until_xy_read_within_the_tolerance_of_the_setpoint():
             time.sleep(0.02)
         pos = fut.result(1)
         assert time.monotonic() - t0 > 0.7  # STOPPED came almost at once; the correction took ~1 s
-        assert offs and min(offs) < -0.5  # it was seen short of the target meanwhile
-        assert abs(pos["X"] - (x0 + 200.0)) <= 0.5 and stage.settling is None
+        assert offs and min(offs) < -1.0  # it was seen short of the target meanwhile
+        assert abs(pos["X"] - (x0 + 200.0)) <= 1.0 and stage.settling is None
         # the backlash pre-leg does not wait: a move in − has the same single settling phase at the end
         pos = stage.move({"X": x0 + 100.0}).result(30)
-        assert abs(pos["X"] - (x0 + 100.0)) <= 0.5
+        assert abs(pos["X"] - (x0 + 100.0)) <= 1.0
     finally:
         link.close()
+
+
+def test_a_move_reads_once_before_and_not_while_moving(mic):
+    """Every move: one read of the commanded controllers, the motion (STOPPED from the controller,
+    no position reads meanwhile), then the positions – settled at once here: one read."""
+    link, _, stage = mic
+    st = link.session.stage
+    reads = []
+    orig = st.read_both
+
+    def spy(u, *a, **kw):
+        reads.append(u)
+        return orig(u, *a, **kw)
+
+    st.read_both = spy
+    x0 = stage.positions["X"]
+    stage.move({"X": x0 + 300.0}).result(30)  # + : no approach leg
+    assert reads == [0, 0]  # before, and once after STOPPED
+    reads.clear()
+    z0 = stage.positions["Z"]
+    stage.move({"Z": z0 + 50.0}).result(30)
+    assert reads == [2, 2]  # Z: one reading after STOPPED, nothing more
 
 
 def test_move_fails_when_xy_do_not_settle_in_time():

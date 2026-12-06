@@ -22,7 +22,8 @@ from __future__ import annotations
 import os
 import sys
 
-from .schedule import BeamCalibrationStep, BeamCurrentStep, Chip, ColumnSetting, Exposure, Schedule
+from .height import ChipHeight
+from .schedule import BeamCalibrationStep, BeamCurrentStep, Chip, ColumnSetting, Exposure, Schedule, field_size_of
 
 __all__ = ["make_demo_gds", "make_multifield_gds", "make_demo_files", "DEMO_ORIGIN", "FIELD_PITCH", "DEMO_FIELD_SIZE"]
 
@@ -87,24 +88,27 @@ def make_demo_files(folder: str) -> dict:
     """Write the demo GDS and schedules into *folder*; returns their paths."""
     os.makedirs(folder, exist_ok=True)
     gds = os.path.abspath(make_multifield_gds(os.path.join(folder, "multifield_demo.gds")))
-    chip = Chip("Demo chip", DEMO_ORIGIN)
+    wd = field_size_of(DEMO_FIELD_SIZE).wd_mm  # the chip in focus at the field size's nominal WD
+
+    def chip():
+        return Chip("Demo chip", DEMO_ORIGIN, ChipHeight("constant", wd, z_um=1000.0 * wd))
 
     def fixed(skip=False, current_pa=0.0):
         return [ColumnSetting(field_size=DEMO_FIELD_SIZE), BeamCalibrationStep(),
                 BeamCurrentStep(skip=skip, current_pa=current_pa)]
 
-    s = Schedule(fixed() + [
-                  Exposure(chip=chip.name, path=gds, layers=[1], dose_uC_cm2=300.0, step_nm=20.0,
-                           global_align=True, global_markers=[(-MARK, -MARK), (MARK, MARK)],
-                           local_align=True, local_markers=demo_local_markers(), view_um=10.0)],
-                 name="multifield demo", chips=[chip])
+    s = Schedule.from_ops(fixed() + [
+        Exposure(chip="Demo chip", path=gds, layers=[1], dose_uC_cm2=300.0, step_nm=20.0,
+                 global_align=True, global_markers=[(-MARK, -MARK), (MARK, MARK)],
+                 local_align=True, local_markers=demo_local_markers(), view_um=10.0)],
+        name="multifield demo", chips=[chip()])
     s.save(os.path.join(folder, "multifield_demo.ebls.json"))
 
-    d = Schedule(fixed(skip=True, current_pa=100.0) + [
-                  Exposure(label="no alignment", chip=chip.name, path=gds, layers=[1], dose_uC_cm2=300.0),
-                  Exposure(label="align only", chip=chip.name, global_align=True,
-                           global_markers=[(-MARK, -MARK), (MARK, MARK)])],
-                 name="dummy demo", chips=[Chip("Demo chip", DEMO_ORIGIN)])
+    d = Schedule.from_ops(fixed(skip=True, current_pa=100.0) + [
+        Exposure(label="no alignment", chip="Demo chip", path=gds, layers=[1], dose_uC_cm2=300.0),
+        Exposure(label="align only", chip="Demo chip", global_align=True,
+                 global_markers=[(-MARK, -MARK), (MARK, MARK)])],
+        name="dummy demo", chips=[chip()])
     d.save(os.path.join(folder, "dummy_demo.ebls.json"))
     return {"gds": gds, "schedule": s.path, "dummy": d.path}
 
