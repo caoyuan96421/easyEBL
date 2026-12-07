@@ -34,7 +34,7 @@ __all__ = ["SEMControl", "STATUS_ITEMS", "ALL_ITEMS", "POLLED", "ON_DEMAND_ITEMS
 
 #: read on start and by "Refresh"
 ALL_ITEMS = ("HV", "MAG", "EMI", "BEAM C", "BEAM F", "FOCUS C", "FOCUS F", "STG X", "STG Y",
-             "CONT", "BRT", "RUN", "INPUTS AF", "SCAN")
+             "CONT", "BRT", "RUN", "INPUTS AF", "SCAN", "ROTATION")
 #: the readbacks that matter most to imaging / EDS
 STATUS_ITEMS = ("MAG", "HV", "FOCUS C", "FOCUS F")
 #: the background reads (easyebl.microscope.poll): item -> (place in the round, every n rounds).
@@ -51,7 +51,7 @@ SCAN_MODES = C.SCAN_MODES  # {"F": "TV scan 1", …}
 _KEYS = {"HV": "hv_kv", "MAG": "mag", "EMI": "emission", "BEAM C": "beam_coarse",
          "BEAM F": "beam_fine", "FOCUS C": "focus_coarse", "FOCUS F": "focus_fine", "STG X": "stig_x",
          "STG Y": "stig_y", "CONT": "contrast", "BRT": "brightness", "RUN": "running", "INPUTS AF": "detector",
-         "SCAN": "scan"}
+         "SCAN": "scan", "ROTATION": "rotation"}
 _LIMITS = {"focus_coarse": (0, 16383), "focus_fine": (0, 4095), "stig_x": (0, 4095), "stig_y": (0, 4095),
            "beam_coarse": (0, 99), "beam_fine": (0, 99), "contrast": (0, 4095), "brightness": (0, 4095)}
 #: what a beam preset holds (state key -> readback item), in the order a recall sends them
@@ -75,6 +75,13 @@ def _parse(item: str, data: str) -> dict:
         return {"running": d.upper() == "ON"}
     if item == "SCAN":
         return {"scan": d.upper()}
+    if item == "ROTATION":  # the raster rotation: OFF, or the angle (whole degrees) while on
+        if d.upper() == "OFF":
+            return {"rotation": 0}
+        try:
+            return {"rotation": int(d) % 360}
+        except ValueError:
+            return {"rotation": None}
     if item == "INPUTS AF":
         inv = {v: k for k, v in C.SIGNAL_TOKENS.items()}
         return {"detector": inv.get(d.upper(), d)}
@@ -464,6 +471,22 @@ class SEMControl(MicroscopeControl):
         return self._set_latest("wd", (c, f), send, f"WD {mm:.3f} mm (FOCUS C {c}, F {f})")
 
     # scan, detector -----------------------------------------------------------------
+    def set_rotation(self, degrees: int) -> concurrent.futures.Future:
+        """The raster (scan) rotation, whole degrees 0–359 – it turns the external X / Y scan too; 0:
+        ``ROTATION OFF``, else the angle and ``ROTATION ON``.  The newest value wins."""
+        v = int(round(float(degrees))) % 360
+
+        def send(session, n):
+            if n == 0:
+                session.sem.command(C.rotation_enabled(False))
+            else:
+                session.sem.command(C.rotation(n))
+                session.sem.command(C.rotation_enabled(True))
+            self._update({"rotation": n})
+            return n
+
+        return self._set_latest("rotation", v, send, f"ROTATION {v or 'OFF'}")
+
     def set_scan(self, mode: str) -> concurrent.futures.Future:
         text = C.scan(mode)
 

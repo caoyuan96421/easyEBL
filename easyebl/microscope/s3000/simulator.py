@@ -72,6 +72,7 @@ class SimOptions:
 @dataclass
 class _Faults:
     drop_next_reply: int = 0
+    drop_stage_replies: int = 0  # stage-controller lines only (the SEM's own replies still come)
     garble_next_echo: int = 0
     delay_next_reply: float = 0.0
 
@@ -171,6 +172,9 @@ class SimulatedInstrument:
     # ------------------------------------------------------------------ helpers
     def _send(self, text: str, *, sem_reply: bool = False) -> None:
         with self._lock:
+            if not sem_reply and text[:1].isdigit() and self.faults.drop_stage_replies:
+                self.faults.drop_stage_replies -= 1
+                return
             if sem_reply or text[:1].isdigit():
                 if self.faults.drop_next_reply:
                     self.faults.drop_next_reply -= 1

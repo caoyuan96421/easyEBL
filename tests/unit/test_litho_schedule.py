@@ -1378,3 +1378,26 @@ def test_backend_hardware_output_rate():
     assert hw.output_rate() == pytest.approx(500e3) and hw.max_output_rate() == pytest.approx(2e6)
     hw.manager = None
     assert hw.output_rate() is None
+
+
+def test_a_field_size_sets_the_scan_rotation():
+    """A field size's scan rotation (whole degrees; 0: off) is set with its magnification when its Field setting
+    runs – only when the SEM's differs."""
+    fs = FieldSize("r", 1000, 15.0, 30)
+    assert fs.describe() == "r: ×1000, WD 15 mm, rotation 30°" and FieldSize.from_dict(fs.to_dict()) == fs
+    assert FieldSize.from_dict({"name": "x", "magnification": 1000, "wd_mm": 15.0}).rotation_deg == 0
+    assert SIZES[0].describe() == "100 µm: ×1000, WD 15 mm"
+    for bad in (-1, 360, 1.5):
+        with pytest.raises(ValueError):
+            FieldSize("r", 1000, 15.0, bad)
+    sizes = [fs] + SIZES
+    s = _schedule(fs="r")
+    hw = SimulatedHardware()
+    assert ScheduleRunner(s, hw, positions=POS, field_sizes=sizes).run(stop=1) == "done"
+    assert ("rotation", 30) in hw.calls and hw.rotation == 30
+    hw.calls.clear()
+    assert ScheduleRunner(s, hw, positions=POS, field_sizes=sizes).run(stop=1) == "done"
+    assert not any(c[0] == "rotation" for c in hw.calls)  # already there
+    s.field_size = "100 µm"  # rotation 0: off
+    assert ScheduleRunner(s, hw, positions=POS, field_sizes=sizes).run(stop=1) == "done"
+    assert ("rotation", 0) in hw.calls and hw.rotation == 0

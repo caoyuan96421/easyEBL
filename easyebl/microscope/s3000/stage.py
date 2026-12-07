@@ -36,6 +36,7 @@ from .errors import (
     ConnectionUncertain,
     MotionError,
     StageCommandRejected,
+    StageNoResponse,
     StageRejectedBySem,
     ValidationError,
 )
@@ -734,6 +735,11 @@ class StageClient:
         self.channel.note("stage link uncertain: " + reason)
         return ConnectionUncertain(reason)
 
+    def mark_uncertain(self, reason: str) -> ConnectionUncertain:
+        """Mark the stage link uncertain (e.g. a recovery gave up); returns the exception to raise."""
+        with self._cond:
+            return self._fail(reason)
+
     def command(self, text: str, controller: int, motor: int = 0) -> Ack:
         """Send a setting/motion command and wait for its acknowledgement (acceptance only)."""
         with self.channel.bus_lock:
@@ -757,13 +763,17 @@ class StageClient:
             raise StageCommandRejected(text, controller, p.ack.code)
         return p.ack
 
-    def query(self, text: str, controller: int, motor: int, kind: str) -> StageMessage:
-        """Send R0/R1/R3/R4/R5 and return the response message."""
+    def query(self, text: str, controller: int, motor: int, kind: str, *, recoverable: bool = False) -> StageMessage:
+        """Send R0/R1/R3/R4/R5 and return the response message.
+
+        No response: sent again up to :attr:`query_attempts` tries in all, then the link is
+        uncertain.  *recoverable*: sent once, and no response raises :class:`StageNoResponse`
+        without marking the link uncertain (the caller recovers, see easyebl.microscope.stage)."""
         expects_e0 = kind in self.e0_after_queries
         with self.channel.bus_lock:
             if self._uncertain:
                 raise ConnectionUncertain(f"Refusing {text!r}: {self._uncertain}. Call resync(confirm=True).")
-            attempts = max(1, int(self.query_attempts))
+            attempts = 1 if recoverable else max(1, int(self.query_attempts))
             for k in range(attempts):
                 p = _Pending(text, controller, motor, kind, expects_e0)
                 with self._cond:
@@ -776,6 +786,11 @@ class StageClient:
                     )
                     if ok:
                         break
+                    if recoverable:
+                        self._pending = None
+                        reason = f"no response to {text!r} within {self.query_timeout:g} s"
+                        self.channel.note(f"stage query {text!r}: no response (recoverable)")
+                        raise StageNoResponse(reason)
                     if k + 1 == attempts:
                         raise self._fail(f"no response to {text!r} within {self.query_timeout:g} s"
                                           + (f" ({attempts} tries)" if attempts > 1 else ""))
@@ -815,9 +830,9 @@ class StageClient:
         return self.command(text, u, a)
 
     # ------------------------------------------------------------------ reads
-    def read_position(self, axis) -> PositionReading:
+    def read_position(self, axis, *, recoverable: bool = False) -> PositionReading:
         a = _ax(axis)
-        msg = self.query(cmd_read_position(a), a.controller, a.motor, "R1")
+        msg = self.query(cmd_read_position(a), a.controller, a.motor, "R1", recoverable=recoverable)
         assert isinstance(msg, PositionReply)
         return PositionReading(a, msg.coordinate, self.codec.decode(msg.coordinate), msg.raw)
 
@@ -833,8 +848,8 @@ class StageClient:
         assert isinstance(msg, TouchSensor)
         return msg
 
-    def read_both(self, controller: int) -> BothPositionsReply:
-        msg = self.query(cmd_read_both(controller), controller, 0, "R3")
+    def read_both(self, controller: int, *, recoverable: bool = False) -> BothPositionsReply:
+        msg = self.query(cmd_read_both(controller), controller, 0, "R3", recoverable=recoverable)
         assert isinstance(msg, BothPositionsReply)
         return msg
 

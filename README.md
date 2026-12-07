@@ -70,8 +70,8 @@ window of the program, which runs in the foreground:
     Dose, Simulate write, Show dots.
 * **Left – the microscope**: *Column* (one setting per line: Acceleration with HV ON / OFF,
   Magnification, Focus (WD), Stigmation X and Y, Beam Preset… and Auto Gun Alignment; under the
-  *Advanced* rollout coarse / fine focus, contrast / brightness, scan, detector, beam coarse / fine
-  and Freeze), *Stage* (STOP ALL AXES, one readout per axis, and the **stage positions**:
+  *Advanced* rollout coarse / fine focus, contrast / brightness, scan, detector, beam coarse / fine,
+  Freeze and Scan rotation), *Stage* (STOP ALL AXES, one readout per axis, and the **stage positions**:
   Calibration Position, Faraday Cup and your own, each *(x, y)* with Set and Goto) and the **beam
   monitor** (its settings on the left, the screen on the right; the scan monitor described below).
 * **Right – the active tab's settings**: SEM scan / capture / image / field of view; EDS acquire /
@@ -419,9 +419,14 @@ S-3000. On top of it:
 
 * **`MicroscopeLink`** owns the port and runs one request at a time in priority order: SEM settings,
   then stage moves, then reads, then background polling.  A SEM setting waits at most for the
-  transaction already on the wire (replies take 0.25–1 s).  A **read** (SEM `R …` or a stage query)
-  with no reply, or a garbled one, is sent again after 0.3 s (a late reply is set aside, a broken line
-  dropped), up to three tries; only then is the link *uncertain*.  A setting or a move is never
+  transaction already on the wire (replies take 0.25–1 s).  A **SEM read** (`R …`) with no reply,
+  or a garbled one, is sent again after 0.3 s (a late reply is set aside, a broken line dropped), up
+  to three tries; only then is the link *uncertain*.  A **stage position read** is sent once: with
+  no reply in 2 s the relay is switched off (`#STAGE OFF`) and the read checked again at once
+  (`#STAGE ON`, the read, `#STAGE OFF`); a failed check waits 15 s for the next, up to three checks,
+  before the link is *uncertain*.  Meanwhile the SEM reads go on, the status bar shows *stage not
+  responding – retrying (n/3)* and a move is refused (`stage_recover_checks` / `stage_recover_wait_s`
+  in `microscope.json`).  Reads inside a move keep the three tries.  A setting or a move is never
   resent: after its reply times out the link stops at once.  Uncertain: check the SEM and the stage,
   then **Hardware → Resync the microscope link…** (or click the *Microscope* light in the status bar,
   which then reads *Microscope – Resync…*).
@@ -466,7 +471,9 @@ S-3000. On top of it:
 * The side bar's **Column** tab: one setting per line – Acceleration (kV, with the HV ON / OFF
   button), Magnification (the combo box shows and sets it), Focus (WD), Stigmation X, Stigmation Y,
   then Beam Preset… and Auto Gun Alignment; the **Advanced** rollout (remembered) holds coarse /
-  fine focus, contrast / brightness, scan, detector, beam coarse / fine (condenser) and Freeze.
+  fine focus, contrast / brightness, scan, detector, beam coarse / fine (condenser), Freeze and
+  **Scan rotation** – the SEM's raster rotation, whole degrees (Off: 0), read by Read All and not in
+  the background like the rest; it turns the external X / Y scan too.
   *Read SEM in background* is in the Hardware menu.  The **Stage** tab:
   - **STOP ALL** (also *Esc*);
   - one large readout per line for X, Y, Z, R and T (double-click a value to move that axis to /
@@ -580,7 +587,9 @@ The stage Z is not accurate enough, and there is no height sensor, to focus with
 (from the focus) is nominal.  So the stage Z stays at the field size's **Z_cal** on every chip and
 the **focus** does the rest:
 
-1. **Field size** (*Calibration → Field sizes…*: name, magnification, nominal WD; to start with
+1. **Field size** (*Calibration → Field sizes…*: name, magnification, nominal WD and **scan rotation**
+   – whole degrees, 0: off, set with the magnification when a Field setting runs; it turns the beam's
+   scan, so it can bring the field calibration's rotation (stage ↔ beam) near zero; to start with
    100 µm ×1200 WD 7 mm, 250 µm ×500 WD 11 mm, 500 µm ×250 WD 24 mm).  There is no field size
    "selected" anywhere: outside a schedule the magnification is just the magnification.  Each
    **Field setting** of a schedule has one (chosen in its row of the schedule tree; 500 µm for a new

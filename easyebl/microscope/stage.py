@@ -44,6 +44,13 @@ T 3528 /°).
   the offsets meanwhile.  Z, R and T do not correct: their one reading after STOPPED must be
   within the tolerance (Z 1 µm, R / T 0.01°).  Otherwise the Future raises
   :class:`MotionError`; it resolves with the last reading (callers need not read again).
+* **A lost read is recovered** – a read outside a move is sent once; with no response in 2 s
+  the relay is switched off (``#STAGE OFF`` – the SEM's answer shows it is still there) and the
+  read checked at once (``#STAGE ON``, the read, ``#STAGE OFF``).  A failed check waits
+  :attr:`StageControl.recover_wait_s` (15 s) for the next – the port carries the SEM reads
+  meanwhile, the stage reads pause and a move is refused (:class:`StageRecovering`) – up to
+  :attr:`StageControl.recover_checks` (3) checks; then the link is uncertain (Resync).  Moves
+  and stops are never resent: a lost reply there makes the link uncertain at once.
 * **Stop** never waits in the queue: S0 goes out at once (also during the move job)
   and a queued move is cancelled.
 
@@ -58,11 +65,12 @@ import threading
 import time
 
 from .link import READ, STAGE_CMD, MicroscopeLink
-from .s3000 import Axis, MotionError, MotionState, StageRejectedBySem, axis_unit, from_pulses, to_pulses
+from .s3000 import (Axis, MotionError, MotionState, StageNoResponse, StageRejectedBySem, axis_unit, from_pulses,
+                    to_pulses)
 from .s3000.errors import CommandFailed
 from .s3000.stage import AxisEvent
 
-__all__ = ["StageControl", "StageBusy", "AXES", "ZT_PERIOD_S"]
+__all__ = ["StageControl", "StageBusy", "StageRecovering", "AXES", "ZT_PERIOD_S"]
 
 #: Z/T (one controller) is read in place of X/Y this often in the background (s); R is not polled
 ZT_PERIOD_S = 10.0
@@ -90,6 +98,13 @@ _CONTROLLER = {"X": 0, "Y": 0, "R": 1, "Z": 2, "T": 2}
 
 class StageBusy(RuntimeError):
     """A stage move was requested while another one is in progress."""
+
+
+class StageRecovering(StageBusy):
+    """The stage is not responding and easyEBL is checking it again: moves and reads are refused
+    until the next check (it runs by itself)."""
+
+    quiet = True  # the link does not report it as an error: the stage event says it already
 
 
 def _gather(futures) -> concurrent.futures.Future:
@@ -151,8 +166,13 @@ class StageControl:
         # of a move whose start was on the wire) make the SEM drop an acknowledgement
         self._halt_lock = threading.Lock()
         self._polling = bool(polling)
+        #: recovery of a lost stage read (module docstring): checks in all, and the wait between them (s)
+        self.recover_checks = 3
+        self.recover_wait_s = 15.0
+        self._recover: tuple[int, float] | None = None  # (failed checks, monotonic time of the next check)
+        self._recover_timer: threading.Timer | None = None
         link.session.stage.add_listener(self._on_stage_message)
-        ok = lambda: self._polling and not self._busy  # noqa: E731
+        ok = lambda: self._polling and not self._busy and self._check_due()  # noqa: E731
         link.poller.add("stage X/Y", lambda s: self._read_controller(s, 0), order=10, owner=self,
                         key=("stage-read", 0), what="stage read (controller 0)", enabled=ok, cost_s=1.1)
         link.poller.add("stage Z/T", lambda s: self._read_controller(s, 2), replaces="stage X/Y",
@@ -195,6 +215,7 @@ class StageControl:
 
     def close(self) -> None:
         self.link.poller.remove(self)
+        self.clear_recovery()
 
     # ------------------------------------------------------------------ reads
     def _ensure_on(self, session) -> None:
@@ -227,13 +248,100 @@ class StageControl:
                 raise
         self._stage_on = False
 
+    # ------------------------------------------------------------------ recovery
+    @property
+    def recovering(self) -> tuple[int, float] | None:
+        """While a lost stage read is being recovered: (failed checks, s until the next check)."""
+        rec = self._recover
+        return None if rec is None else (rec[0], max(0.0, rec[1] - time.monotonic()))
+
+    def recovery_text(self) -> str:
+        rec = self.recovering
+        if rec is None:
+            return ""
+        return (f"stage not responding – retrying ({rec[0] + 1}/{self.recover_checks}) "
+                f"in {rec[1]:.0f} s")
+
+    def _check_due(self) -> bool:
+        rec = self._recover
+        return rec is None or time.monotonic() >= rec[1]
+
+    def clear_recovery(self) -> None:
+        """Forget a recovery in progress (the link was resynchronised)."""
+        with self._lock:
+            self._recover = None
+            t, self._recover_timer = self._recover_timer, None
+        if t is not None:
+            t.cancel()
+
+    def _recovering_read(self, session, fn, u: int):
+        """A read outside a move, with recovery (module docstring): no response – the relay is
+        switched off (the SEM's answer shows it is there) and the read checked again at once; a
+        failed check waits :attr:`recover_wait_s` for the next one (the port free meanwhile), up to
+        :attr:`recover_checks` checks, then the link is uncertain."""
+        if not self._check_due():
+            raise StageRecovering(self.recovery_text())
+        rec = self._recover
+        try:
+            if rec is None:
+                try:
+                    return self._stage_call(session, fn)  # #STAGE OFF follows also when it fails
+                except StageNoResponse as e:
+                    self.link.events.emit("stage", f"stage: {e} – relay switched off, checking again")
+            try:
+                r = self._stage_call(session, fn)  # the check: #STAGE ON, the read, #STAGE OFF
+            except StageNoResponse as e:
+                failed = (rec[0] if rec else 0) + 1
+                if failed >= self.recover_checks:
+                    self.clear_recovery()
+                    raise session.stage.mark_uncertain(
+                        f"{e} ({failed} checks, {self.recover_wait_s:g} s apart)") from e
+                with self._lock:
+                    self._recover = (failed, time.monotonic() + self.recover_wait_s)
+                    self._schedule_check(u)
+                msg = (f"stage not responding (check {failed}/{self.recover_checks} failed) – "
+                       f"next check in {self.recover_wait_s:g} s")
+                self.link.events.emit("stage", msg, recovering=failed)
+                raise StageRecovering(msg) from e
+        except StageRecovering:
+            raise
+        except BaseException:
+            self.clear_recovery()  # another failure (the SEM, a rejection): the usual handling
+            raise
+        self.clear_recovery()
+        self.link.events.emit("stage", "stage link recovered: the read was answered", recovered=True)
+        return r
+
+    def _schedule_check(self, u: int) -> None:
+        """(under _lock) The next check as a read job once the wait is over (polling or not)."""
+        if self._recover_timer is not None:
+            self._recover_timer.cancel()
+
+        def due():
+            with self._lock:
+                self._recover_timer = None
+                if self._recover is None:
+                    return
+            try:
+                self.refresh(axes=("R",) if u == 1 else (("X",) if u == 0 else ("Z",)))
+            except RuntimeError:  # link closed
+                pass
+
+        t = threading.Timer(self.recover_wait_s + 0.05, due)
+        t.daemon = True
+        self._recover_timer = t
+        t.start()
+
     def _read_controller(self, session, u: int) -> dict:
         st = session.stage
+        recover = not self._in_move  # reads inside a move: the driver's tries, then uncertain
+        call = ((lambda fn: self._recovering_read(session, fn, u)) if recover
+                else (lambda fn: self._stage_call(session, fn)))
         if u == 1:
-            r = self._stage_call(session, lambda: st.read_position("R"))
+            r = call(lambda: st.read_position("R", recoverable=recover))
             vals = {"R": r.value}
         else:
-            r = self._stage_call(session, lambda: st.read_both(u))
+            r = call(lambda: st.read_both(u, recoverable=recover))
             a0, a1 = (("X", "Y") if u == 0 else ("Z", "T"))
             vals = {a0: st.codec.decode(r.axis0), a1: st.codec.decode(r.axis1)}
         now = time.time()
@@ -279,6 +387,8 @@ class StageControl:
         the final positions when every axis has stopped normally, else raises :class:`MotionError`."""
         tg = self._check_targets(targets, relative)
         with self._lock:
+            if self._recover is not None:
+                raise StageRecovering(self.recovery_text() + " – move refused")
             if self._busy:
                 raise StageBusy("a stage move is in progress: wait for it to end (or STOP)")
             self._busy = True

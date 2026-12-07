@@ -236,7 +236,8 @@ class MicroscopeLink:
             self._set_state("uncertain", str(e))
         elif isinstance(e, TransportError):
             self._set_state("disconnected", str(e))
-        self.events.emit("error", f"{r.what}: {type(e).__name__}: {e}", what=r.what, priority=r.priority)
+        if not getattr(e, "quiet", False):
+            self.events.emit("error", f"{r.what}: {type(e).__name__}: {e}", what=r.what, priority=r.priority)
         if self._state != before and self._state in ("uncertain", "disconnected"):
             reason = f"{r.what}: {type(e).__name__}: {e}"
             t = threading.Timer(max(0.0, self.log_delay_s), self._save_failure_log, (reason,))
@@ -276,6 +277,8 @@ class MicroscopeLink:
         late = s.sem.resync(confirm=True)
         if s.stage.uncertain:
             s.stage.resync(confirm=True)
+        if self.stage is not None:
+            self.stage.clear_recovery()
         self._set_state("connected")
         self.events.emit("info", "microscope link resynchronised" + (f" ({len(late)} late replies)" if late else ""),
                          late=[t for _, t in late])

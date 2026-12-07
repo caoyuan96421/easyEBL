@@ -2,7 +2,7 @@
 
 Left: the SEM column, one setting per line (acceleration voltage, magnification,
 focus / WD, stigmation, beam presets, gun alignment), the rest (coarse / fine focus,
-contrast / brightness, scan, detector, condenser, freeze) under Advanced.  Right: the stage (STOP ALL, one readout per axis – double-click to move it – and the
+contrast / brightness, scan, detector, condenser, freeze, scan rotation) under Advanced.  Right: the stage (STOP ALL, one readout per axis – double-click to move it – and the
 named stage positions).
 Every control queues a request on the shared link and returns at once; the
 window shows readbacks as they arrive (it never waits for the port).
@@ -134,7 +134,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
     # ================================================================ SEM panel
     def column_controls(self) -> list:
         """What a running schedule locks: HV, magnification, beam current, presets, AGA."""
-        return [self.hv_set, self.b_hv, self.mag_combo, self.beam_c, self.beam_f, self.b_presets, self.b_aga]
+        return [self.hv_set, self.b_hv, self.mag_combo, self.beam_c, self.beam_f, self.b_presets, self.b_aga,
+                self.rotation]
 
     def focus_controls(self) -> list:
         """What a running schedule locks except while it asks for a focus by hand: WD, focus, stigmator."""
@@ -338,7 +339,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.b_read_all.setFont(fb)
         self.b_read_all.setProperty("keep_font", True)
         self.b_read_all.setToolTip("read every SEM setting now (HV, emission, beam, stigmation, contrast / "
-                                   "brightness, scan, detector, freeze …); MAG and the focus are read all "
+                                   "brightness, scan, detector, freeze, scan rotation …); MAG and the focus are read all "
                                    "the time, HV every few seconds")
         self.b_read_all.clicked.connect(self.read_all)
         av.addWidget(self.b_read_all)
@@ -395,6 +396,15 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.b_run.setToolTip("RUN OFF / RUN ON – freezes the SEM's own display (does not blank the beam)")
         self.b_run.toggled.connect(lambda on: self._user(sem.set_running, not on))
         g.addWidget(self.b_run, 5, 0, 1, 2)
+        self.rotation = _spin(0, 359, 0, 1, "°")
+        self.rotation.setSpecialValueText("Off")
+        self.rotation.setWrapping(True)
+        self.rotation.setToolTip("the SEM's raster rotation (whole degrees; Off: none) – it turns the external "
+                                 "X / Y scan too, so it can bring the beam's X close to the stage's; a field size "
+                                 "sets its own when a schedule runs")
+        self.rotation.valueChanged.connect(lambda v: self._user(sem.set_rotation, v))
+        g.addWidget(QtWidgets.QLabel("Scan rotation"), 5, 2)
+        g.addWidget(self.rotation, 5, 3)
 
         def show_advanced(on: bool) -> None:
             self.adv.setVisible(on)
@@ -733,7 +743,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                 self.wd.blockSignals(False)
             for box, key in ((self.focus_c, "focus_coarse"), (self.focus_f, "focus_fine"),
                              (self.stig_x, "stig_x"), (self.stig_y, "stig_y"), (self.beam_c, "beam_coarse"),
-                             (self.beam_f, "beam_fine"), (self.cont, "contrast"), (self.brt, "brightness")):
+                             (self.beam_f, "beam_fine"), (self.cont, "contrast"), (self.brt, "brightness"),
+                             (self.rotation, "rotation")):
                 v = s.get(key)
                 if isinstance(v, int) and box.value() != v and not box.hasFocus():
                     box.setValue(v)
@@ -774,6 +785,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     def _poll_text(self) -> str:
         st = self.stage
+        if st.recovering is not None:
+            return st.recovery_text()
         if st.busy or st.moving:
             return "stage moving – background reads paused"
         p = st.poll_period_s() if st.polling else None

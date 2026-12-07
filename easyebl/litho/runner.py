@@ -260,6 +260,14 @@ class LithoHardware:
         """Set the column magnification; return the new field (µm)."""
         raise NotImplementedError
 
+    def scan_rotation(self) -> int | None:
+        """The SEM's scan (raster) rotation, whole degrees (0: off; None: not known)."""
+        return None
+
+    def set_scan_rotation(self, degrees: int) -> None:
+        """Set the SEM's scan rotation (whole degrees; 0: off) – it turns the external scan too."""
+        raise NotImplementedError
+
     def field_um(self) -> float:
         raise NotImplementedError
 
@@ -399,6 +407,7 @@ class SimulatedHardware(LithoHardware):
         self.beam = _TrueBeam(beam_linear, beam_k, beam_cubic)
         self.k = float(field_at_1x_um)
         self.mag = float(magnification)
+        self.rotation = 0  # the SEM's scan rotation (degrees; 0: off)
         self.stage_noise = float(stage_noise_um)
         self.mark_noise = float(mark_noise_um)
         self.stall = np.asarray(stall_um, float)
@@ -512,6 +521,13 @@ class SimulatedHardware(LithoHardware):
     def set_working_distance(self, wd_mm):
         self.calls.append(("wd", float(wd_mm)))
         self.wd = float(wd_mm)
+
+    def scan_rotation(self):
+        return self.rotation
+
+    def set_scan_rotation(self, degrees):
+        self.calls.append(("rotation", int(degrees)))
+        self.rotation = int(degrees)
 
     def set_magnification(self, mag):
         from .schedule import MAGNIFICATIONS
@@ -1031,10 +1047,15 @@ class ScheduleRunner:
         return fs
 
     def _set_column(self, label: str) -> None:
-        """The column to the field size in force, whichever differs: the magnification, the stage Z
-        to the field size's Z (Z_cal; X / Y stay – not limited by the largest Z move) and the WD –
-        kept within :data:`WD_RANGE_MM` of the nominal WD, else set to the nominal."""
+        """The column to the field size in force, whichever differs: the magnification, the scan
+        rotation, the stage Z to the field size's Z (Z_cal; X / Y stay – not limited by the largest Z
+        move) and the WD – kept within :data:`WD_RANGE_MM` of the nominal WD, else set to the nominal."""
         fs = self._set_magnification(label)
+        rot = self.hw.scan_rotation()
+        if rot is None or int(rot) != fs.rotation_deg:
+            self.hw.set_scan_rotation(fs.rotation_deg)
+            self.log(f"{label}: scan rotation {'?' if rot is None else f'{rot}°'} → "
+                     f"{f'{fs.rotation_deg}°' if fs.rotation_deg else 'off'} (field size {fs.name})")
         zc = self.z_cal
         z = self.hw.stage_z()
         if z is None or abs(z - zc) > max(self.tolerance, Z_MATCH_UM):

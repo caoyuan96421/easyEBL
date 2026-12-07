@@ -43,11 +43,14 @@ def default_litho_settings_path() -> str:
 
 @dataclass
 class FieldSize:
-    """An exposure field size: *name* (e.g. "100 µm"), the *magnification* and the nominal WD."""
+    """An exposure field size: *name* (e.g. "100 µm"), the *magnification*, the nominal WD and the
+    SEM's *scan rotation* (whole degrees 0–359; 0: off) – it turns the external X / Y scan too, so it can
+    bring the beam's X close to the stage's (the field rotation near zero)."""
 
     name: str
     magnification: int
     wd_mm: float
+    rotation_deg: int = 0
 
     def __post_init__(self):
         self.name = str(self.name).strip()
@@ -59,16 +62,22 @@ class FieldSize:
         self.wd_mm = float(self.wd_mm)
         if not 4.0 <= self.wd_mm <= 60.0:
             raise ValueError(f"the nominal WD must be 4–60 mm (got {self.wd_mm:g})")
+        r = float(self.rotation_deg)
+        if r != int(r) or not 0 <= r <= 359:
+            raise ValueError(f"the scan rotation is whole degrees 0–359 (got {self.rotation_deg:g})")
+        self.rotation_deg = int(r)
 
     def describe(self) -> str:
-        return f"{self.name}: ×{self.magnification:g}, WD {self.wd_mm:g} mm"
+        return (f"{self.name}: ×{self.magnification:g}, WD {self.wd_mm:g} mm"
+                + (f", rotation {self.rotation_deg}°" if self.rotation_deg else ""))
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "magnification": self.magnification, "wd_mm": self.wd_mm}
+        return {"name": self.name, "magnification": self.magnification, "wd_mm": self.wd_mm,
+                "rotation_deg": self.rotation_deg}
 
     @classmethod
     def from_dict(cls, d: dict) -> "FieldSize":
-        return cls(d["name"], d["magnification"], d["wd_mm"])
+        return cls(d["name"], d["magnification"], d["wd_mm"], d.get("rotation_deg", 0))
 
 
 #: the sample stages (mounts) configured at first: {name: diameter (mm)} – all round (the list is

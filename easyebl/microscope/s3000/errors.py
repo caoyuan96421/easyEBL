@@ -57,6 +57,12 @@ class StageError(S3000Error):
     """Base class for five-axis stage errors."""
 
 
+class StageNoResponse(ConnectionUncertain):
+    """A recoverable stage read (``query(..., recoverable=True)``) had no response: sent once, and
+    the stage link is *not* marked uncertain – the caller recovers (switch the relay off, check
+    again) or calls :meth:`StageClient.mark_uncertain`."""
+
+
 class StageCommandRejected(StageError):
     """The stage controller answered ``uE1`` (command error) or ``uE2`` (communication error)."""
 

@@ -356,8 +356,17 @@ def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
     n = len(sim.received)
     w.b_read_all.click()
     qtbot.waitUntil(lambda: any(t == "R SCAN" for t in sim.received[n:]), timeout=5000)
+    qtbot.waitUntil(lambda: "R ROTATION" in sim.received[n:], timeout=5000)
     sent = sim.received[n:]
     assert "R HV" in sent and "R STG X" in sent and not any(t.startswith("R FOCUS") for t in sent)
+    # Scan rotation: under Advanced, set as typed (Off: 0), locked while a schedule runs
+    assert w.adv.isAncestorOf(w.rotation) and w.rotation.value() == 0 and w.rotation.text() == "Off"
+    w.rotation.setValue(15)
+    qtbot.waitUntil(lambda: bundle.sem.state.get("rotation") == 15, timeout=5000)
+    assert sim.sem["ROTATION"] == "ON" and sim.sem["ROTATION_SET"] == "15"
+    assert w.rotation in w.column_controls()
+    w.rotation.setValue(0)
+    qtbot.waitUntil(lambda: sim.sem["ROTATION"] == "OFF", timeout=5000)
     # R: Read fills the box; Set moves it, behind the Stage moving window
     w.b_r_read.click()
     qtbot.waitUntil(lambda: bundle.stage.positions["R"] is not None, timeout=5000)

@@ -421,15 +421,16 @@ def _num(text: str) -> float:
 
 
 class FieldSizesDialog(QtWidgets.QDialog):
-    """The exposure field sizes: name, magnification and nominal WD (a schedule has one; its run sets
-    it), with the calibrations of each: the field calibration's rotation and the
+    """The exposure field sizes: name, magnification, nominal WD and scan rotation (a schedule's Field
+    setting has one; its run sets it), with the calibrations of each: the field calibration's rotation and the
     beam calibration's sx, sy and shear – shown, and typed here (NaN: not set; an Exposure needs
     both).  :meth:`value` is the edited list of :class:`~easyebl.litho.settings.FieldSize`,
     :meth:`calibrations` the field and beam calibrations to store (ValueError for a bad row)."""
 
-    COLS = ["Name", "Magnification", "Nominal WD (mm)", "Field (µm)", "Field cal rot (mrad)", "Beam sx", "Beam sy",
-            "Beam shear (mrad)", "Beam distortion", "Beam current map"]
-    C_ROT, C_SX, C_SY, C_SHEAR, C_DIST, C_MAP = 4, 5, 6, 7, 8, 9
+    COLS = ["Name", "Magnification", "Nominal WD (mm)", "Scan rotation (°)", "Field (µm)", "Field cal rot (mrad)",
+            "Beam sx", "Beam sy", "Beam shear (mrad)", "Beam distortion", "Beam current map"]
+    C_SCANROT, C_FIELD = 3, 4
+    C_ROT, C_SX, C_SY, C_SHEAR, C_DIST, C_MAP = 5, 6, 7, 8, 9, 10
     _ORIG = QtCore.Qt.UserRole  # on the Name item: the field size's name when the dialog opened
     _BASE = QtCore.Qt.UserRole + 1  # on a calibration item: its text as stored (unchanged: kept as is)
 
@@ -443,8 +444,9 @@ class FieldSizesDialog(QtWidgets.QDialog):
         self.beamcals = list(beamcals or [])
         self.axes = axes or StageAxes()
         info = QtWidgets.QLabel(
-            "Each field size is a magnification and a stage Z (1000 × the nominal WD); a schedule's run sets them, and "
-            "the WD only when more than 2 mm from the nominal.  The calibrations are kept per field size: the "
+            "Each field size is a magnification, a stage Z (1000 × the nominal WD) and the SEM's scan rotation (whole "
+            "degrees; 0: off – it turns the external scan too: set it so the field calibration's rotation is near 0); "
+            "a schedule's run sets them, and the WD only when more than 2 mm from the nominal.  The calibrations are kept per field size: the "
             "field calibration's rotation (stage ↔ beam) and the beam calibration (sx, sy, shear; its third-order "
             "distortion is measured only – largest over the field shown).  NaN: not set – "
             "an Exposure needs both: measure them, or type them here.")
@@ -453,7 +455,7 @@ class FieldSizesDialog(QtWidgets.QDialog):
         self.table = _table(self.COLS)
         self.table.itemChanged.connect(self._changed)
         for s_ in sizes:
-            self._add_row(s_.name, s_.magnification, s_.wd_mm, orig=s_.name)
+            self._add_row(s_.name, s_.magnification, s_.wd_mm, orig=s_.name, rot=s_.rotation_deg)
         b_add = QtWidgets.QPushButton("Add")
         b_add.clicked.connect(lambda: self._add_row("new", 1000, 15.0))
         b_del = QtWidgets.QPushButton("Delete")
@@ -490,14 +492,15 @@ class FieldSizesDialog(QtWidgets.QDialog):
         self._map_button()
 
     # ---------------------------------------------------------------- rows
-    def _add_row(self, name, mag, wd, orig: str | None = None) -> None:
+    def _add_row(self, name, mag, wd, orig: str | None = None, rot: int = 0) -> None:
         self.table.blockSignals(True)
         r = self.table.rowCount()
         self.table.insertRow(r)
         m = self.maps.get(orig) if orig else None
-        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", "", "", "", "", "", "", _map_text(m))):
+        for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", f"{int(rot)}", "", "", "", "", "", "",
+                               _map_text(m))):
             it = QtWidgets.QTableWidgetItem(v)
-            if c in (3, self.C_DIST, self.C_MAP):
+            if c in (self.C_FIELD, self.C_DIST, self.C_MAP):
                 it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
             self.table.setItem(r, c, it)
         self.table.item(r, 0).setData(self._ORIG, orig)
@@ -643,12 +646,14 @@ class FieldSizesDialog(QtWidgets.QDialog):
                 name = self.table.item(r, 0).text()
                 mag = int(float(self.table.item(r, 1).text()))
                 wd = float(self.table.item(r, 2).text())
+                rot = float(self.table.item(r, self.C_SCANROT).text() or 0)
             except (ValueError, AttributeError) as e:
-                raise ValueError(f"Row {r + 1}: a name, a whole magnification and a WD in mm") from e
+                raise ValueError(f"Row {r + 1}: a name, a whole magnification, a WD in mm and a scan rotation in "
+                                 "degrees") from e
             if mag not in MAGNIFICATIONS:
                 raise ValueError(f"Row {r + 1}: ×{mag} is not a magnification the SEM accepts")
             try:
-                out.append(FieldSize(name, mag, wd))
+                out.append(FieldSize(name, mag, wd, rot))
             except ValueError as e:
                 raise ValueError(f"Row {r + 1}: {e}") from e
         names = [f.name for f in out]
@@ -734,7 +739,7 @@ class FieldSizesDialog(QtWidgets.QDialog):
                 f = f"{self.k / mag:.4g}" if self.k else "?"
             except (ValueError, AttributeError, ZeroDivisionError):
                 f = "?"
-            self.table.item(r, 3).setText(f)
+            self.table.item(r, self.C_FIELD).setText(f)
             for c in (self.C_ROT, self.C_SX, self.C_SY, self.C_SHEAR):
                 it = self.table.item(r, c)
                 nan = it.text().strip().lower() in ("", "nan")

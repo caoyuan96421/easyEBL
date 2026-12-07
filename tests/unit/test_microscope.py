@@ -740,3 +740,24 @@ def test_r_reads_360_as_0_when_a_move_settles():
     assert _offset("R", 0.002, 359.999) == pytest.approx(0.003)
     assert _offset("R", 190.0, 0.0) == pytest.approx(-170.0)
     assert _offset("T", 360.0, 0.0) == 360.0 and _offset("X", 10.0, 4.0) == 6.0
+
+
+def test_scan_rotation(mic):
+    """The SEM's raster rotation: read with Read All (not polled), 0 = ROTATION OFF, else the angle then ON."""
+    from easyebl.microscope.sem import ALL_ITEMS, ON_DEMAND_ITEMS, POLLED
+
+    link, sem, stage = mic
+    sim = link.session.simulator
+    assert "ROTATION" in ALL_ITEMS and "ROTATION" in ON_DEMAND_ITEMS and "ROTATION" not in POLLED
+    assert sem.state["rotation"] == 0  # read at start: off
+    n = len(sim.received)
+    assert sem.set_rotation(30).result(10) == 30
+    assert sim.received[n:] == ["ROTATION 30", "ROTATION ON"] and sem.state["rotation"] == 30
+    sem.state["rotation"] = None
+    sem.refresh(("ROTATION",)).result(10)
+    assert sem.state["rotation"] == 30
+    n = len(sim.received)
+    sem.set_rotation(360).result(10)  # whole turns: off
+    assert sim.received[n:] == ["ROTATION OFF"] and sem.state["rotation"] == 0
+    sem.refresh(("ROTATION",)).result(10)
+    assert sem.state["rotation"] == 0

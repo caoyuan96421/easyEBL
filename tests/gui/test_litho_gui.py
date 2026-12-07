@@ -642,12 +642,12 @@ def test_the_field_sizes_dialog(win, qtbot):
 
     d = win.field_sizes_dialog(exec_=False)
     qtbot.addWidget(d)
-    assert d.table.rowCount() == 3 and d.table.item(1, 3).text() == "200"  # 100 mm at ×1 / 500
+    assert d.table.rowCount() == 3 and d.table.item(1, d.C_FIELD).text() == "200"  # 100 mm at ×1 / 500
     ok = d.bb.button(QtWidgets.QDialogButtonBox.Ok)
     d.table.item(0, 1).setText("1234")  # not a magnification the SEM accepts
     assert not ok.isEnabled() and "×1234" in d.msg.text()
     d.table.item(0, 1).setText("1000")
-    assert ok.isEnabled() and d.table.item(0, 3).text() == "100"
+    assert ok.isEnabled() and d.table.item(0, d.C_FIELD).text() == "100"
     d.table.item(2, 0).setText("100 µm")
     assert not ok.isEnabled() and "same name" in d.msg.text()
     d.table.item(2, 0).setText("500 µm")

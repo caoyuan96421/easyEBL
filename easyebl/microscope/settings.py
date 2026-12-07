@@ -35,6 +35,9 @@ class MicroscopeSettings:
     manual_magnification: float = 1000.0
     #: X / Y one-way approach (backlash clearing) distance, µm; 0: off (easyebl.microscope.stage)
     stage_backlash_um: float = 50.0
+    #: a stage read with no response: checks before the link is uncertain, and the wait between them (s)
+    stage_recover_checks: int = 3
+    stage_recover_wait_s: float = 15.0
     #: the Column panel's Advanced rollout is open
     column_advanced: bool = False
     #: named beam presets: [{"name": ..., "beam_coarse": ..., "beam_fine": ..., "stig_x": ...,

@@ -421,6 +421,16 @@ class BackendHardware(LithoHardware):
         mag = self.bundle.sem.magnification() if self.bundle is not None else None
         return self.field_um() * float(mag or 1000.0)
 
+    def scan_rotation(self):
+        if self.bundle is None:
+            return None
+        return self.bundle.sem.state.get("rotation")
+
+    def set_scan_rotation(self, degrees):
+        if self.bundle is None or not self.bundle.connected:
+            raise RuntimeError("no microscope: the scan rotation cannot be set")
+        self.bundle.sem.set_rotation(int(degrees)).result(30)
+
     def set_magnification(self, mag):
         if self.bundle is None or not self.bundle.connected:
             raise RuntimeError("no microscope: the magnification cannot be set")
