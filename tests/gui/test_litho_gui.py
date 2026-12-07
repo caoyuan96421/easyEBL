@@ -170,7 +170,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     v = win.view
     assert len(v.written) == 9 and all(f == 1.0 for f in v.written.values())
     win.replan()
-    assert v.filled_count() > 0 and any(not it.path().isEmpty() for it in v._fill_items.values())
+    assert v.filled_count() > 0 and any(len(pl) for pl in v._fill_items.values())
     full = v.filled_count()
     k = next(iter(v.written))
     v.set_written(*k, 0.0)  # a field written to 0 %, then half: filled in the writing order
@@ -821,6 +821,136 @@ def _dose_gds(tmp_path, zero=False):
     return path
 
 
+def test_simulate_write_leaves_only_the_unexposed_layers_gray(win, tmp_path, qtbot):
+    """The gray GDS: every layer under the coloured patterns; while Simulate write plays only the layers
+    the Exposure does not write (what it writes appears as it is written, not gray beforehand)."""
+    import gdstk
+
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    top = lib.new_cell("TOP")
+    c = lib.new_cell("A")
+    c.add(gdstk.rectangle((-30, -20), (30, 20), layer=1))  # written
+    c.add(gdstk.rectangle((50, 50), (60, 60), layer=2))  # a mark, not written
+    top.add(gdstk.Reference(c, (0, 0)))
+    path = str(tmp_path / "two_layers.gds")
+    lib.write_gds(path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"),
+                           Exposure(chip="A", path=path, step_nm=500.0, layers=[1])],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    win.replan()
+    v = win.view
+
+    def gray():
+        return [l[1] for l in v._raster_sources() if l[0] == "lines" and l[2][:3] == v._other.opts["pen"].color().getRgb()[:3]]
+
+    assert len(gray()) == 1 and len(gray()[0]) == 8  # both rectangles
+    v.sim_freeze()
+    try:
+        g = gray()
+        assert len(g) == 1 and len(g[0]) == 4  # the mark only
+    finally:
+        v.sim_release()
+    assert len(gray()[0]) == 8
+
+
+def test_the_outlines_are_drawn_by_the_frame_buffer(win, tmp_path, qtbot):
+    """The GDS outlines and patterns: drawn by the frame buffer (their items keep the data, paint
+    nothing) – an image of the view; a pan shows the last image moved at once, the new one follows."""
+    import gdstk
+    from easyebl.litho.module.raster import RasterLayer
+
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    top = lib.new_cell("TOP")
+    c = lib.new_cell("A")
+    c.add(gdstk.rectangle((-30, -20), (30, 20), layer=1, datatype=1000))
+    top.add(gdstk.Reference(c, (0, 0)))
+    path = str(tmp_path / "fb.gds")
+    lib.write_gds(path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    win.replan()
+    v = win.view
+    assert isinstance(v.raster, RasterLayer)
+    for it in (v._other, v._patterns, v._warn, v._selected, v._selected_warn):
+        assert it.curve.flags() & QtWidgets.QGraphicsItem.ItemHasNoContents  # drawn by the frame buffer
+    assert any(l[0] == "lines" and len(l[1]) for l in v._raster_sources())
+    v.zoom_pattern()
+    v.raster.render_now()
+    qtbot.waitUntil(lambda: not v.raster.pending(), timeout=3000)
+    img = v.raster._img
+    assert img is not None and img.width() >= v.viewport().width()
+    lit = sum(1 for y in range(0, img.height(), 2) for x in range(0, img.width(), 2) if img.pixel(x, y) >> 24)
+    assert lit > 50  # the rectangle's outline in it
+    # a pan: a new image of the view follows (in the background)
+    n = v.raster.renders
+    vb = v.getPlotItem().getViewBox()
+    (x0, x1), _ = vb.viewRange()
+    vb.translateBy(x=(x1 - x0) * 0.2)
+    assert v.raster.pending()
+    qtbot.waitUntil(lambda: v.raster.renders > n and not v.raster.pending(), timeout=3000)
+    # a zoom with no paint yet (pyqtgraph sets its matrix before the next paint): the new view drawn
+    before = v.raster._target()[2]
+    vb.scaleBy(x=0.5, y=0.5)
+    after = v.raster._target()[2]
+    assert abs(after.m11()) > 1.5 * abs(before.m11())  # zoomed in (the locked aspect trims it)
+    qtbot.waitUntil(lambda: not v.raster.pending(), timeout=3000)
+    assert v.raster._t.m11() == pytest.approx(v.raster._target()[2].m11(), rel=1e-6)  # of the view now
+    # deep in (a few µm across): the item covers just its image – huge bounds overflow Qt's int pixel
+    # rectangles there, and update() repainted nothing (the old image stayed, blown up)
+    (x0, x1), (y0, y1) = vb.viewRange()
+    vb.setRange(xRange=(x0, x0 + 3.0), yRange=(y0, y0 + 3.0), padding=0)
+    qtbot.waitUntil(lambda: not v.raster.pending(), timeout=3000)
+    on_screen = v.raster._t.mapRect(v.raster.boundingRect())
+    img = v.raster._img
+    assert on_screen.left() == pytest.approx(0, abs=1) and on_screen.width() == pytest.approx(img.width(), abs=1)
+    assert on_screen.top() == pytest.approx(0, abs=1) and on_screen.height() == pytest.approx(img.height(), abs=1)
+    # hidden (Simulate write): out of the frame buffer
+    v._patterns.setVisible(False)
+    assert not any(l[0] == "lines" and l[2][:3] == v._patterns.opts["pen"].color().getRgb()[:3]
+                   for l in v._raster_sources() if l[1] is v._segs(v._patterns))
+    v._patterns.setVisible(True)
+
+
+def test_zoom_to_pattern_fits_what_is_written_and_the_markers(win, tmp_path):
+    """Zoom to pattern: the shapes with a dose and the alignment markers – not a dose-0 shape, not the
+    GDS outside the fields, not the stage positions."""
+    import gdstk
+
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    top = lib.new_cell("TOP")
+    c = lib.new_cell("A")
+    c.add(gdstk.rectangle((-30, -5), (10, 5), layer=1, datatype=1000))
+    c.add(gdstk.rectangle((-30, 20), (-20, 60), layer=1, datatype=0))  # dose 0: not written
+    top.add(gdstk.Reference(c, (0, 0)))
+    top.add(gdstk.rectangle((900, 900), (950, 950), layer=1, datatype=1000))  # in no field
+    path = str(tmp_path / "zoom.gds")
+    lib.write_gds(path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"),
+                           Exposure(chip="A", path=path, step_nm=500.0, global_align=True,
+                                    global_markers=[(-60.0, 0.0), (0.0, -40.0)])],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    win.replan()
+    v = win.view
+    x, y = v._other.getData()
+    assert np.nanmax(x) > ORIGIN[0] + 500 or np.nanmin(x) < ORIGIN[0] - 500  # the far shape: drawn gray
+    assert len(v._pattern_points) == 2 + 2  # the written shapes' corners, the two markers
+    v.zoom_pattern()
+    g = s.chips[0].nominal(win.axes)
+    want = g.to_scs(np.array([[-60.0, -40.0], [10.0, 5.0], [-60.0, 5.0], [10.0, -40.0]]))
+    (x0, x1), (y0, y1) = v.getPlotItem().getViewBox().viewRange()
+    lo, hi = want.min(axis=0), want.max(axis=0)
+    assert x0 <= lo[0] and x1 >= hi[0] and y0 <= lo[1] and y1 >= hi[1]  # all of it in view
+    span = hi - lo
+    assert min((x1 - x0) / span[0], (y1 - y0) / span[1]) < 1.3  # fitted (the aspect kept: one axis wider)
+    assert not (x0 <= 2000.0 <= x1 and y0 <= 2000.0 <= y1)  # no stage position (the calibration sample)
+    far = g.to_scs(np.array([[-30.0, 60.0], [925.0, 925.0]]))
+    for px, py in far:
+        assert not (x0 <= px <= x1 and y0 <= py <= y1)  # neither the dose-0 shape nor the one in no field
+
+
 def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     path = _dose_gds(tmp_path)
     s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
@@ -830,13 +960,21 @@ def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     win.replan()
     texts = [a.text() for a in win.tools.actions() if a.text()]
     assert texts == ["Zoom to pattern", "Move pattern", "Move stage", "Show Stage", "Color by Field",
-                     "Color by Dose", "Writing order", "Show dots"]
+                     "Color by Dose", "Simulate write", "Show dots"]
     assert win.tools.toolButtonStyle() == QtCore.Qt.ToolButtonTextUnderIcon
     v = win.view
     # by field: each field its colour
     win.a_color_field.setChecked(True)
     filled = [it for it in v._colored if it.xData is not None and len(it.xData)]
     assert v.color_mode == "field" and len(filled) == 2 and not len(v._patterns.xData or [])
+    # … picked by the fields' neighbours (field_color_indices), the same in the fills
+    from easyebl.litho.module.view import FIELD_COLORS, field_color_indices
+
+    assert len(v._field_colors) == 2 and v._field_colors[0] != v._field_colors[1]
+    centres = [np.asarray(fp.target, float) for fp in win.plans[-1].fields if fp.index < 2]
+    assert list(v._field_colors) == list(field_color_indices(centres, 250.0))
+    assert {it.opts["pen"].color().getRgb()[:3] for it in filled} == {FIELD_COLORS[k] for k in v._field_colors}
+    assert v._fill_color(("field", 1)) == FIELD_COLORS[v._field_colors[1]]
     # by dose (exclusive with by field): the dose factors of the datatypes, a colour bar on the plot
     win.a_color_dose.setChecked(True)
     assert not win.a_color_field.isChecked() and v.color_mode == "dose"
@@ -847,35 +985,25 @@ def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     assert v.colorbar.x() + v.colorbar.width() <= v.width()
     win.a_color_dose.setChecked(False)
     assert v.color_mode == "plain" and len(v._patterns.xData) and not v.colorbar.isVisibleTo(v)
-    # the writing order: the field centres in turn, numbered
-    win.a_order.setChecked(True)
-    assert len(v._order.xData) == 2 and len(v._order_labels) == 2
     # the shots (3 squares of 10 µm at 0.5 µm per field): only zoomed in to 10 × 10 µm or less
     vb = v.getPlotItem().getViewBox()
     vb.setRange(xRange=(4800, 5200), yRange=(4800, 5200), padding=0)
-    import easyebl.litho.module.view as viewmod
-    compiled, dialogs = [], []
-    real_runs, real_dlg = viewmod.build_runs, QtWidgets.QProgressDialog
-
-    def counting_runs(*a, **k):
-        compiled.append(1)
-        return real_runs(*a, **k)
-
-    class Dlg(real_dlg):
-        def __init__(self, *a, **k):
-            super().__init__(*a, **k)
-            dialogs.append(self)
-
-    viewmod.build_runs, QtWidgets.QProgressDialog = counting_runs, Dlg
-    win.a_dots.setChecked(True)  # every field's shots compiled once, with a progress dialog
-    assert len(dialogs) == 1 and dialogs[0].maximum() == len(v._dot_fields) and len(compiled) == len(v._dot_fields)
-    assert len(v._shots) == len(v._dot_fields) * 3 * 20 * 20
+    win.a_dots.setChecked(True)  # nothing worked out up front: the shots only zoomed in
     assert not v.dots_zoomed_in() and (v._dots.xData is None or not len(v._dots.xData))
     assert "zoom in to 10 × 10 µm" in v.dots_note and v.legend.isVisibleTo(v)
+    assert not hasattr(v, "_shots")  # no shots of the whole GDS kept
     box, pat, params, g, c, vector = v._dot_fields[0]
-    shots = v._field_dots(pat, params, vector)
-    assert len(shots) == 3 * 20 * 20  # the compiled job's shots: every point of the 3 squares gets beam time
-    p0 = g.to_scs(shots[len(shots) // 2] + c)  # a shot: the view around it, 0.4 µm
+    from easyebl.litho.compiler import VectorScanCompiler, scan_settings
+    from easyebl.litho.writer import build_table
+
+    job = VectorScanCompiler(None, scan_settings(vector, params.sample_rate)).compile(
+        build_table(pat, params), start_um=(0.0, 0.0), check=False)
+    every = job.exposed_points()
+    assert len(every) == 3 * 20 * 20  # the compiled job's shots: every point of the 3 squares gets beam time
+    srt = (lambda a: a[np.lexsort((a[:, 1], a[:, 0]))])
+    big = (-1e3, -1e3, 1e3, 1e3)
+    np.testing.assert_array_equal(srt(v._field_shots(pat, params, big)), srt(every))  # the same points
+    p0 = g.to_scs(every[len(every) // 2] + c)  # a shot: the view around it, 0.4 µm
     vb.setRange(xRange=(p0[0] - 0.2, p0[0] + 0.2), yRange=(p0[1] - 0.2, p0[1] + 0.2), padding=0)
     assert v.dots_zoomed_in()  # (the aspect is kept: Y a bit taller, still under 10 µm)
     qtbot.waitUntil(lambda: v._dots.xData is not None and len(v._dots.xData) > 0, timeout=3000)  # shown by itself
@@ -883,29 +1011,138 @@ def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     xs, ys = v._dots.xData, v._dots.yData
     assert np.all((xs >= min(x0, x1)) & (xs <= max(x0, x1)) & (ys >= min(y0, y1)) & (ys <= max(y0, y1)))
     assert 0 < len(xs) <= 9 and v.dots_note.endswith("shots shown")  # only those in view
+    scs_all = np.asarray(g.to_scs(every + c))
+    inside = scs_all[(scs_all[:, 0] >= min(x0, x1)) & (scs_all[:, 0] <= max(x0, x1))
+                     & (scs_all[:, 1] >= min(y0, y1)) & (scs_all[:, 1] <= max(y0, y1))]
+    assert len(xs) == len(inside)  # all of the field's shots there
     assert v._dots.opts["symbolSize"] == pytest.approx(0.01) and not v._dots.opts["pxMode"]  # 10 nm circles
     vb.setRange(xRange=(p0[0] - 15, p0[0] + 15), yRange=(p0[1] - 15, p0[1] + 15), padding=0)  # 30 µm: hidden
     qtbot.waitUntil(lambda: v._dots.xData is None or not len(v._dots.xData), timeout=3000)
     assert "zoom in to 10 × 10 µm" in v.dots_note
     vb.setRange(xRange=(p0[0] - 0.2, p0[0] + 0.2), yRange=(p0[1] - 0.2, p0[1] + 0.2), padding=0)  # in again
     qtbot.waitUntil(lambda: v._dots.xData is not None and len(v._dots.xData) > 0, timeout=3000)
-    win.a_order.setChecked(False)
-    win.a_order.setChecked(True)  # a redraw: the same fields, nothing compiled again
-    assert len(compiled) == len(v._dot_fields) and len(dialogs) == 1  # panning / zooming: from memory only
+    win.a_color_field.setChecked(True)
+    win.a_color_field.setChecked(False)  # a redraw: the shots in view again
+    assert v._dots.xData is not None and len(v._dots.xData) == len(xs)
     win.a_dots.setChecked(False)
-    # cancelled: Show dots goes off by itself
-    v._shots_key = None
-    v.__dict__["_dots_cache"] = {}
-    Dlg.wasCanceled = lambda self: True
-    win.a_dots.setChecked(True)
-    assert not win.a_dots.isChecked() and not v.show_dots and len(dialogs) == 2
-    viewmod.build_runs, QtWidgets.QProgressDialog = real_runs, real_dlg
-    win.a_dots.setChecked(False)
-    win.a_order.setChecked(False)
     assert v._dots.xData is None or len(v._dots.xData) == 0
-    assert not v._order_labels
     # Move pattern (was Move the chip): menu, toolbar and the plot's right-click menu
     assert win.a_move.text() == "Move pattern…"
+
+
+def test_simulate_write_plays_shape_by_shape_in_order(win, tmp_path, qtbot):
+    """Simulate write: the fields in the run's order, each field's shapes in the writer's order, each
+    taking its writing time, painted into a frame buffer over the frozen plot; the one being written
+    outlined red; pressing again stops it (the painting stays until the plot is clicked); at the end the
+    button goes off by itself."""
+    from easyebl.litho.module.simulate import element_times, field_track
+
+    path = _dose_gds(tmp_path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    win.replan()
+    v, sim = win.view, win.view.simulator
+    fields = v.sim_fields
+    assert len(fields) == 2 and {f.step for f in fields} == {fields[0].step}
+    plan = win.plans[fields[0].step]  # the plan's writing order (the dummy Field 0: nothing to write)
+    assert [f.index for f in fields] == [fp.index for fp in plan.fields if fp.index < 2]
+    # a field's track: its shapes in the writer's order, each its own writing time
+    f = fields[0]
+    p = f.params()
+    tr = field_track(f)
+    assert p.order == "least_travel" and [id(e) for e in tr.elements] == [id(e) for e in p.ordered(f.pattern)]
+    sq = tr.elements[0]  # a 10 µm square at dose factor d: its points × the dwell × d
+    t0 = 100.0 / p.area_step_um ** 2 * p.area_dwell(1.0) * sq.dose_factor
+    assert t0 == pytest.approx(100e-8 * 300e-6 * sq.dose_factor / 100e-12)  # (= area × dose / 100 pA)
+    assert element_times([sq], p)[0] == pytest.approx(t0, rel=1e-9) and tr.t_end[0] == pytest.approx(t0)
+    assert tr.duration == pytest.approx(element_times(tr.elements, p).sum()) and tr.n == 3
+    assert np.allclose(tr.shape(0)[:-1], f.chip.to_scs(sq.points + f.centre))
+    # played slowly: the plot frozen (zoomed to the pattern, the shapes to be written off, a frame
+    # buffer over it that takes the mouse); the first shape outlined red, nothing painted yet; stopped
+    sim.speed = 1
+    vb = v.getPlotItem().getViewBox()
+    vb.setRange(xRange=(0, 20000), yRange=(0, 20000), padding=0)
+    win.a_simulate.setChecked(True)
+    layer = v.sim_layer
+    assert sim.running and "Simulate write" in win.l_run.text() and "shape 1/3" in win.l_run.text()
+    assert layer is not None and layer.isVisible() and layer.live and layer.geometry() == v.viewport().rect()
+    assert not v._patterns.isVisible() and not v._selected.isVisible() and v._other.isVisible()  # the gray stays
+    (x0, x1), _ = vb.viewRange()
+    assert abs(x1 - x0) < 2000  # zoomed to the pattern
+    assert not layer._current.isEmpty() and sim.filled_count == 0 and layer.painted == 0
+    centre = layer.to_px(f.chip.to_scs(np.mean(sq.points, axis=0) + f.centre))[0]
+    dpr = layer.img.devicePixelRatio()
+    pix = (lambda: layer.img.pixel(int(centre[0] * dpr), int(centre[1] * dpr)))
+    blank = pix()  # the shape to be written: not in the buffer
+    before = vb.viewRange()
+    from PySide6.QtTest import QTest
+
+    QTest.mouseClick(layer, QtCore.Qt.LeftButton, pos=QtCore.QPoint(10, 10))  # playing: the mouse does nothing
+    assert v.sim_layer is layer and vb.viewRange() == before
+    win.a_simulate.setChecked(False)
+    assert not sim.running and "stopped" in win.l_run.text() and layer._current.isEmpty()
+    assert v.sim_layer is layer and not layer.live  # what is painted stays …
+    QTest.mouseClick(layer, QtCore.Qt.LeftButton, pos=QtCore.QPoint(10, 10))  # … until the plot is clicked
+    assert v.sim_layer is None and v._patterns.isVisible()  # the plot back
+    # fast: to the end, every square painted into the buffer, the button off by itself
+    sim.speed = 1000
+    win.a_simulate.setChecked(True)
+    layer = v.sim_layer
+    qtbot.waitUntil(lambda: not sim.running, timeout=20000)
+    assert not win.a_simulate.isChecked() and "done – 2 field(s)" in win.l_run.text()
+    assert sim.field_number == 2 and sim.filled_count == 6 and layer.painted == 6
+    assert pix() != blank  # the square: painted in
+    assert sim.writing_time_s == pytest.approx(sum(field_track(x).duration for x in fields))
+    v.resize(v.width() + 40, v.height())  # finished: a change of the plot brings it back
+    qtbot.waitUntil(lambda: v.sim_layer is None, timeout=3000)
+    assert v._patterns.isVisible()
+    # a real run disables it
+    win._set_running_ui(True)
+    assert not win.a_simulate.isEnabled()
+    win._set_running_ui(False)
+
+
+def test_a_large_pattern_plans_and_redraws_fast(win, tmp_path):
+    """A field of 20 000 squares: planned in well under a second, a step selected without planning
+    again, the outlines kept between redraws."""
+    import time
+
+    import gdstk
+
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    top = lib.new_cell("TOP")
+    c = lib.new_cell("Field_1")
+    for k in range(20000):
+        x, y = (k % 141) * 1.5 - 105.0, (k // 141) * 1.5 - 105.0
+        c.add(gdstk.rectangle((x, y), (x + 1.0, y + 1.0), layer=1, datatype=1000 + (k % 5) * 100))
+    top.add(gdstk.Reference(c, (0, 0)))
+    path = str(tmp_path / "big.gds")
+    lib.write_gds(path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=20.0)],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    win.replan()  # the GDS read
+    t = time.perf_counter()
+    win.replan()
+    assert time.perf_counter() - t < 1.5
+    v = win.view
+    drawn = sum(len(it.xData) for it in (v._patterns, v._warn, v._selected, v._selected_warn)
+                if it.xData is not None)
+    assert drawn >= 20000 * 6  # every square: 4 corners, closed, a separator
+    win._replan_timer.stop()  # (one pending from loading the schedule)
+    planned = []
+    real = win._plan
+    win._plan = lambda *a, **k: planned.append(1) or real(*a, **k)
+    win.tab_schedule.select(0)
+    win.tab_schedule.select(1)
+    QtWidgets.QApplication.processEvents()
+    assert not planned and not win._replan_timer.isActive()  # a selection: no planning
+    memo = dict(v._outline_memo)
+    win.a_color_dose.setChecked(True)  # a redraw: the same outlines, from memory
+    assert dict(v._outline_memo).keys() == memo.keys()
+    win.a_color_dose.setChecked(False)
+    win._plan = real
 
 
 def test_the_dose_is_read_from_the_datatypes_per_layer(win, tmp_path):
@@ -1495,6 +1732,15 @@ def test_choosing_or_reloading_a_gds_file_reads_it_again(win, tmp_path):
     write(4, top="NEW")
     win.tab_schedule.editor.b_reload.click()
     assert s.exposures[0].top == "" and len(win._plan_of(s.exposures[0]).fields) == 4
+    # the Writing order combo box (Pattern group): Least travel first and chosen; a choice is the Exposure's
+    from easyebl.litho.writer import ORDERS
+
+    combo = win.tab_schedule.editor.order
+    assert [combo.itemText(k) for k in range(combo.count())] == list(ORDERS.values())
+    assert combo.itemText(0) == "Least travel" and combo.currentData() == "least_travel"
+    combo.setCurrentIndex(combo.findData("y"))
+    assert s.exposures[0].order == "y" and combo.currentText() == "By Y position (CCS)"
+    assert win.view.sim_fields[0].params().order == "y"
     assert "reloaded pat.gds: 4 field(s)" in win.log_box.toPlainText()
     os.remove(path)
     assert not win.reload_pattern_file(i) and "ERROR reloading" in win.log_box.toPlainText()

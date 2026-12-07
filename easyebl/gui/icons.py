@@ -317,14 +317,15 @@ def _color_dose(p):
     p.drawRect(QtCore.QRectF(4, 10, 24, 12))
 
 
-def _order(p):
-    _pen(p, FG, 1.6)
-    pts = ((6, 7), (26, 7), (6, 25), (26, 25))
-    for a, b in zip(pts, pts[1:]):
-        _arrow(p, *a, *b, 4)
+def _simulate(p):
+    """Simulate write: raster rows written, the beam (red) on the last one."""
+    _pen(p, YELLOW, 1.8)
+    for y in (8, 13, 18):
+        p.drawLine(QtCore.QPointF(5, y), QtCore.QPointF(27, y))
+    p.drawLine(QtCore.QPointF(5, 23), QtCore.QPointF(17, 23))
     p.setPen(QtCore.Qt.NoPen)
-    p.setBrush(YELLOW)
-    p.drawEllipse(QtCore.QPointF(6, 7), 2.5, 2.5)
+    p.setBrush(QtGui.QColor(255, 60, 60))
+    p.drawEllipse(QtCore.QPointF(19, 23), 3.2, 3.2)
 
 
 def _dots(p):
@@ -343,7 +344,7 @@ _DRAW = {
     "pan": _pan, "point": _point, "rect": _rect, "ellipse": _ellipse, "line": _line, "map": _map,
     "zoom_in": _zoom_in, "zoom_out": _zoom_out, "zoom_pattern": _zoom_pattern,
     "move_pattern": _move_pattern, "move_stage": _move_stage, "sample_stage": _sample_stage, "color_field": _color_field,
-    "color_dose": _color_dose, "order": _order, "dots": _dots,
+    "color_dose": _color_dose, "simulate": _simulate, "dots": _dots,
 }
 NAMES = tuple(_DRAW)
 

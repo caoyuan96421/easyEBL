@@ -12,8 +12,15 @@
 * named stage positions, the stage (white ○) and its current field of view (green: the full
   deflection field; red: the SEM imaging scan when it is reduced or shifted);
 * drawing modes (:meth:`StageView.set_modes`): the patterns coloured by field or by dose factor
-  (from the GDS, see the Exposure's dose source), the writing order (fields in turn, and the
-  shapes in a field) and the shots themselves (Show dots: 10 nm circles, zoomed in to 10 µm).
+  (from the GDS, see the Exposure's dose source) and the shots themselves (Show dots: 10 nm
+  circles, zoomed in to 10 µm);
+* Simulate write (:meth:`StageView.simulate`): a dummy write in the order of the compiled stream
+  (:mod:`~easyebl.litho.module.simulate`).
+
+The large, static drawing – the GDS outlines, the patterns (plain / by field / by dose, the selected
+step's), the written fills – is not painted by its plot items (they keep the data): one frame buffer
+(:class:`~easyebl.litho.module.raster.RasterLayer`) draws it into an image of the view on threads; a
+pan / zoom moves the last image at once, the new one follows.
 """
 from __future__ import annotations
 
@@ -24,16 +31,20 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..coords import StageAxes
-from ..geometry import Dot, Polygon
+from ..geometry import Dot, Polygon, Polyline
+from ..gds import _layer_ok
 from ...core.transforms import AffineTransform
-from ..schedule import FIELD0_NAME, Exposure, PatternSpec, exposure_fields, exposure_points, field_pattern
-from ..compiler import VectorScanCompiler, scan_settings
+from ..schedule import (FIELD0_NAME, Exposure, PatternSpec, exposure_fields, exposure_point_weights,
+                        field_pattern)
+from ..compiler import scan_settings
 from ..schedule import beam_current_for
-from ..writer import build_runs, order_elements
+from ..writer import element_bounds, shot_points
+from .raster import Polys, RasterLayer, segments
+from .simulate import SimField, WriteSimulator
 
 
 def _exposure_params(op, schedule, current_pa: float = 100.0, rate: float | None = None):
-    """Parameters for the preview (the writing order, the shots) at *current_pa* (0: 100 pA); *rate*:
+    """Parameters for the preview (the shots, Simulate write) at *current_pa* (0: 100 pA); *rate*:
     the DAQ's output rate (the dwell in whole samples, the step scaled as the run does; None: the
     schedule's vector-scan default)."""
     from ..runner import params_for_dose
@@ -44,9 +55,9 @@ def _exposure_params(op, schedule, current_pa: float = 100.0, rate: float | None
     except Exception:  # noqa: BLE001
         r, n = None, 1
     return params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, (current_pa or 100.0) * 1e-12,
-                           getattr(schedule, "settings", None), r, n)
+                           getattr(schedule, "settings", None), r, n, getattr(op, "order", None))
 
-__all__ = ["StageView", "outline_arrays", "nice_step", "snap_targets", "SNAP_PX", "MAX_DOTS", "FIELD_COLORS",
+__all__ = ["StageView", "outline_arrays", "field_color_indices", "oklab", "colour_distance", "nice_step", "snap_targets", "SNAP_PX", "MAX_DOTS", "FIELD_COLORS",
            "DOTS_ZOOM_UM", "SHOT_DIAMETER_UM"]
 
 #: at most this many exposure points drawn (Show dots); more: every n-th
@@ -55,9 +66,11 @@ MAX_DOTS = 400_000
 DOTS_ZOOM_UM = 10.0
 #: Show dots: each shot a filled circle this wide (µm, scales with the zoom)
 SHOT_DIAMETER_UM = 0.01
-#: Color by Field: the fields in turn
-FIELD_COLORS = ((90, 190, 255), (255, 150, 60), (120, 220, 110), (230, 110, 220), (250, 230, 90),
-                (80, 220, 220), (255, 110, 110), (170, 140, 255), (200, 200, 120), (120, 170, 255))
+#: Color by Field: 10 colours as far apart as can be in OKLab (bright on the dark plot, not too
+#: saturated, away from the warning red, the selected yellow and the gray GDS); each field gets the
+#: one furthest from its neighbours' (:func:`field_color_indices`)
+FIELD_COLORS = ((60, 180, 165), (45, 165, 255), (195, 135, 255), (255, 195, 255), (255, 90, 180),
+                (255, 195, 135), (210, 150, 0), (180, 240, 30), (90, 195, 0), (60, 240, 195))
 #: Color by Dose: colour levels from the lowest to the highest dose factor (viridis); dose 0: gray
 DOSE_BINS = 64
 C_DOSE_ZERO = (110, 110, 110)
@@ -77,6 +90,64 @@ C_POS = (255, 170, 60)
 C_WCS = (255, 220, 40, 90)
 C_OTHER = (120, 120, 128)
 C_SCAN = (255, 50, 50)
+
+
+def oklab(rgb) -> np.ndarray:
+    """sRGB 0–255 (…, 3) → OKLab (…, 3)."""
+    c = np.asarray(rgb, float)[..., :3] / 255.0
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    r, g, b = np.moveaxis(c, -1, 0)
+    lms = np.cbrt(np.stack([0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b,
+                            0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b,
+                            0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b], -1))
+    return lms @ np.array([[0.2104542553, 1.9779984951, 0.0259040371],
+                           [0.7936177850, -2.4285922050, 0.7827717662],
+                           [-0.0040720468, 0.4505937099, -0.8086757660]])
+
+
+def colour_distance(a, b) -> np.ndarray:
+    """How different colours look: their OKLab distance."""
+    return np.linalg.norm(oklab(a) - oklab(b), axis=-1)
+
+
+_FIELD_D = colour_distance(np.asarray(FIELD_COLORS)[:, None], np.asarray(FIELD_COLORS)[None])
+#: Color by Field: fields whose centres are closer than this × the larger field size are neighbours
+#: (on a grid: the 8 around, the diagonals too)
+NEIGHBOUR_SIZES = 1.5
+
+
+def field_color_indices(centres, sizes) -> np.ndarray:
+    """Each field's colour (an index into FIELD_COLORS), in the run order: the one that looks most
+    different from the colours of its neighbours already given (nearer ones count more: the
+    difference × centre distance / field size), ties to the colour used least.  On a regular grid
+    no two touching fields, diagonals too, share a colour."""
+    pts = np.asarray(centres, float).reshape(-1, 2)
+    sz = np.broadcast_to(np.asarray(sizes, float), (len(pts),)).astype(float)
+    n, k = len(pts), len(FIELD_COLORS)
+    out = np.zeros(n, np.int64)
+    if n == 0:
+        return out
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(pts)
+    near = tree.query_ball_point(pts, NEIGHBOUR_SIZES * float(sz.max()))
+    used = np.zeros(k)
+
+    def score(js, d):  # how far each colour is from the nearest-weighted neighbour's
+        return (_FIELD_D[:, out[js]] * np.maximum(d, 0.25)[None]).min(axis=1)
+
+    for i in range(n):
+        js = np.array([j for j in near[i] if j < i], np.int64)
+        d = np.linalg.norm(pts[js] - pts[i], axis=1) / np.maximum(sz[js], sz[i]) if len(js) else np.zeros(0)
+        best = np.arange(k)
+        ring = d < NEIGHBOUR_SIZES
+        if ring.any():
+            s1 = score(js[ring], d[ring])
+            best = np.flatnonzero(s1 >= s1.max() - 1e-9)
+        c = int(best[np.argmin(used[best])])
+        out[i] = c
+        used[c] += 1
+    return out
 
 
 def outline_arrays(pieces, max_points: int = 2_000_000) -> tuple[np.ndarray, np.ndarray]:
@@ -163,23 +234,72 @@ class DoseColorBar(QtWidgets.QWidget):
         qp.end()
 
 
-def _element_centre(e) -> np.ndarray:
-    if isinstance(e, Dot):
-        return np.array([e.x, e.y], float)
-    pts = np.asarray(e.points, float)
-    return _centroid(np.vstack([pts, pts[:1]])) if isinstance(e, Polygon) else pts.mean(0)
+class Outline:
+    """A pattern's outlines on the stage, built in one numpy pass: *xy* (M, 2) SCS µm, NaN-separated –
+    a polygon closed, a line through its points, a dot as a zero-length segment – and *off* where each
+    element starts in it (element k: ``xy[off[k]:off[k + 1] - 1]``); *doses* each one's dose factor."""
+
+    def __init__(self, pattern, to_scs=None, centre=(0.0, 0.0)):
+        els = list(pattern)
+        self.n = len(els)
+        self.doses = np.fromiter((float(e.dose_factor) for e in els), float, self.n)
+        self.polygon = np.fromiter((isinstance(e, Polygon) for e in els), bool, self.n)
+        self._by_dose = None
+        if not els:
+            self.xy, self.off = np.zeros((0, 2)), np.zeros(1, int)
+            return
+        pts = [np.array([[e.x, e.y]], float) if isinstance(e, Dot) else e.points for e in els]
+        n = np.fromiter((len(q) for q in pts), int, self.n)
+        closed = np.fromiter((not isinstance(e, Polyline) for e in els), int, self.n)  # polygons, dots
+        raw = np.concatenate(pts)
+        raw = np.vstack([raw, [[np.nan, np.nan]]])  # the last row: the separator
+        rs = np.r_[0, np.cumsum(n)[:-1]]
+        ln = n + closed + 1
+        os_ = np.r_[0, np.cumsum(ln)]
+        j = np.arange(os_[-1]) - np.repeat(os_[:-1], ln)
+        nn, cl, r0 = np.repeat(n, ln), np.repeat(closed, ln), np.repeat(rs, ln)
+        idx = np.where(j < nn, r0 + j, np.where((j == nn) & (cl == 1), r0, len(raw) - 1))
+        xy = raw[idx] + np.asarray(centre, float)
+        self.xy = to_scs(xy) if to_scs is not None else xy
+        self.off = os_
+
+    def shape(self, k: int) -> np.ndarray:
+        return self.xy[self.off[k]:self.off[k + 1] - 1]
+
+    def written_bounds(self):
+        """(x0, y0, x1, y1) around the elements written (dose factor > 0); None: none."""
+        if "_wb" not in self.__dict__:
+            ks = np.flatnonzero(self.doses > 0)
+            if not len(ks):
+                self._wb = None
+            else:
+                if len(ks) == self.n:
+                    xy = self.xy
+                else:
+                    ln = self.off[ks + 1] - self.off[ks]
+                    xy = self.xy[np.repeat(self.off[ks], ln) + (np.arange(ln.sum()) - np.repeat(np.cumsum(ln) - ln, ln))]
+                lo, hi = np.nanmin(xy, axis=0), np.nanmax(xy, axis=0)
+                self._wb = (float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])) if np.all(np.isfinite(lo)) else None
+        return self._wb
+
+    def by_dose(self) -> dict:
+        """{dose factor: the outlines of its elements (NaN-separated)}."""
+        if self._by_dose is None:
+            out = {}
+            for d in np.unique(self.doses):
+                ks = np.flatnonzero(self.doses == d)
+                if len(ks) == self.n:
+                    out[float(d)] = self.xy
+                    continue
+                ln = self.off[ks + 1] - self.off[ks]
+                st = np.repeat(self.off[ks], ln) + (np.arange(ln.sum()) - np.repeat(np.r_[0, np.cumsum(ln)[:-1]], ln))
+                out[float(d)] = self.xy[st]
+            self._by_dose = out
+        return self._by_dose
 
 
-def _shapes(pattern) -> list:
-    out = []
-    for e in pattern:
-        if isinstance(e, Dot):
-            out.append(np.array([[e.x, e.y], [e.x, e.y]]))
-        elif isinstance(e, Polygon):
-            out.append(np.vstack([e.points, e.points[:1]]))
-        else:
-            out.append(e.points)
-    return out
+def _chip_key(g) -> tuple:
+    return tuple(np.round(np.asarray(g.linear, float).ravel(), 12)) + tuple(np.round(np.asarray(g.offset, float), 9))
 
 
 def _centroid(ring: np.ndarray) -> np.ndarray:
@@ -238,6 +358,10 @@ def _whole_gds(op, library):
         return []
 
 
+def _same_fields(a: list, b: list) -> bool:
+    return [(f.step, f.index, id(f.pattern)) for f in a] == [(f.step, f.index, id(f.pattern)) for f in b]
+
+
 def nice_step(span: float) -> float:
     if span <= 0:
         return 1.0
@@ -271,7 +395,6 @@ class StageView(pg.PlotWidget):
     contextRequested = QtCore.Signal(float, float, object)
     markerPicked = QtCore.Signal(float, float)
     pickCancelled = QtCore.Signal()
-    dotsCancelled = QtCore.Signal()  # the shots' compilation was cancelled: Show dots off
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -298,7 +421,15 @@ class StageView(pg.PlotWidget):
         self._selected = item(C_PATTERN, SEL_WIDTH)  # the selected Exposure: thicker, in its colour
         self._selected_warn = item(C_WARN, SEL_WIDTH)
         self._fov = item(C_FOV, 2)
-        self._scan = item(C_SCAN, 2)  # the SEM imaging scan when it is a part of the field
+        self._scan = item(C_SCAN, 2)
+        # the frame buffer: draws the static outlines (and fills) instead of their items
+        vb = self.getPlotItem().getViewBox()
+        self.raster = RasterLayer(self, vb, self._raster_sources)
+        self.raster.setZValue(-0.5)  # over the fills' and dots' level, under the live items
+        vb.addItem(self.raster, ignoreBounds=True)
+        self._seg_memo: dict = {}  # id(item) -> (its x data, Segs)
+        for it in (self._other, self._patterns, self._warn, self._selected, self._selected_warn):
+            self._rasterized(it)  # the SEM imaging scan when it is a part of the field
         self._origins = pg.ScatterPlotItem(symbol="+", size=9, pen=pg.mkPen(C_PLAN_FOV[:3], width=1), brush=None)
         self._global = pg.ScatterPlotItem(symbol="x", size=12, pen=pg.mkPen(C_GLOBAL, width=2), brush=None)
         self._local = pg.ScatterPlotItem(symbol="x", size=12, pen=pg.mkPen(C_LOCAL, width=2), brush=None)
@@ -311,23 +442,24 @@ class StageView(pg.PlotWidget):
         # the exposed pattern, filled while it is written (set_written)
         self._written: dict = {}  # (step, field index) -> fraction written (0 … 1)
         self._fill_fields: dict = {}  # (step, field index) -> ([polygon SCS], cumulative weight, [colour key])
-        self._fill_items: dict = {}  # colour -> QGraphicsPathItem
+        self._fill_items: dict = {}  # colour -> Polys (drawn by the frame buffer, under the outlines)
+        self._fills_hidden = False
         self._fill_timer = QtCore.QTimer(self)
         self._fill_timer.setSingleShot(True)
         self._fill_timer.setInterval(200)  # at most ~5 redraws / s while writing
         self._fill_timer.timeout.connect(self._update_fill)
         # drawing modes
         self.color_mode = "plain"  # "plain" | "field" | "dose"
-        self.show_order = False
         self.show_dots = False
         self.output_rate = lambda: None  # () -> the DAQ's output rate (the window sets it)
         self._colored: list = []  # PlotDataItems of the coloured patterns (one per colour)
         self._colored_sel: list = []  # … those of the selected Exposure (thicker)
-        self._order = item((255, 255, 255, 170), 1.2)  # field centres in writing order
-        self._order_in = item((255, 255, 255, 80), 1.0, QtCore.Qt.DotLine)  # shapes in a field, in order
-        self._order_start = pg.ScatterPlotItem(symbol="t1", size=11, pen=None, brush=pg.mkBrush(255, 220, 40))
-        self.addItem(self._order_start)
-        self._order_labels: list = []
+        self._sim_fields: list = []  # every written field, in the run's order (Simulate write)
+        self.simulator = WriteSimulator(self, self._fill_color)
+        self.sim_layer = None  # Simulate write's frame buffer over the plot (SimLayer; None: not frozen)
+        self._sim_hidden: list = []  # the items taken off for it (their visibility before)
+        self._unexposed = segments(np.zeros(0), np.zeros(0))  # the gray of the layers not written (Simulate write)
+        self._sim_snapping = False
         self._field0_labels: list = []  # "Field 0 (Global Align)" at its field
         self._dots = pg.PlotDataItem(pen=None, symbol="o", symbolSize=SHOT_DIAMETER_UM, symbolPen=None,
                                      symbolBrush=pg.mkBrush(90, 190, 255, 200), pxMode=False)  # 10 nm shots
@@ -339,8 +471,6 @@ class StageView(pg.PlotWidget):
         self.dots_note = ""
         self._dots_live = False  # the shots drawn now (Show dots on and zoomed in to DOTS_ZOOM_UM)
         self._dot_fields: list = []  # (stage box, pattern, params, chip map, CCS centre, vector settings) per field
-        self._shots_key = None  # what the shots in memory were compiled for
-        self._shots = np.zeros((0, 2))  # every field's shots (SCS µm), sorted by X
         self._legend_text = ""
         self._dots_timer = QtCore.QTimer(self)
         self._dots_timer.setSingleShot(True)
@@ -348,6 +478,7 @@ class StageView(pg.PlotWidget):
         self._dots_timer.timeout.connect(self._dots_zoom_changed)
         self.getPlotItem().getViewBox().sigRangeChanged.connect(lambda *_: self._dots_timer.start()
                                                                 if self.show_dots else None)
+        self.getPlotItem().getViewBox().sigRangeChanged.connect(lambda *_: self._sim_view_changed())
         self.dose_range = None  # (lowest, highest) dose factor drawn
         self.legend = QtWidgets.QLabel(self)
         self.legend.setStyleSheet("background:rgba(20,20,26,210);color:#ddd;padding:3px")
@@ -387,14 +518,12 @@ class StageView(pg.PlotWidget):
         self.setLabel("left", "stage Y (SCS)" + ("  ↓ increasing" if fy else ""), "µm")
 
     # ---------------------------------------------------------------- schedule
-    def set_modes(self, color: str | None = None, order: bool | None = None, dots: bool | None = None) -> None:
-        """Drawing modes: *color* "plain" / "field" / "dose", the writing *order*, the exposure *dots*."""
+    def set_modes(self, color: str | None = None, dots: bool | None = None) -> None:
+        """Drawing modes: *color* "plain" / "field" / "dose", the exposure *dots*."""
         if color is not None:
             if color not in ("plain", "field", "dose"):
                 raise ValueError("color must be plain, field or dose")
             self.color_mode = color
-        if order is not None:
-            self.show_order = bool(order)
         if dots is not None:
             self.show_dots = bool(dots)
         if self._ctx is not None:
@@ -406,6 +535,7 @@ class StageView(pg.PlotWidget):
             for lst, w in ((self._colored, 1.2), (self._colored_sel, SEL_WIDTH)):
                 it = pg.PlotDataItem(pen=pg.mkPen((255, 255, 255), width=w), connect="finite")
                 self.addItem(it)
+                self._rasterized(it)
                 lst.append(it)
         return list(zip(self._colored, self._colored_sel))
 
@@ -428,10 +558,13 @@ class StageView(pg.PlotWidget):
         normal, warned, sel, sel_warned, fovs, origins, glob, loc, axes_lines = [], [], [], [], [], [], [], [], []
         by_field, by_dose = [], []  # (field number, shape), (dose factor, shape)
         field0 = []  # (stage centre, half field) of the dummy Global Align fields
-        order_pts, order_in = [], []
+        sim_fields = []
         fill_fields = {}
         n_field = 0
+        field_at = []  # (stage centre, field size) of each field numbered (Color by Field)
         other = []  # every layer of the GDS, gray: the exposed ones are drawn over them
+        unexposed = []  # the layers no Exposure writes (gray while Simulate write plays)
+        written = []  # (x0, y0, x1, y1) around each field's shapes written (Zoom to pattern)
         boxes = []
         chip_pts = []
         for c in schedule.chips:
@@ -465,41 +598,51 @@ class StageView(pg.PlotWidget):
                     if fp.is_global and not op.alignment_only:  # the dummy Field 0
                         field0.append((tgt, half))
                     continue
-                order_pts.append(tgt)
                 try:
                     pat = self._field_pattern(defs[fp.index], op, library, fp.map, p.field_um)
                 except Exception:  # noqa: BLE001
                     pat = []
                 c = np.asarray(fp.centre_ccs, float)
-                shapes = [g.to_scs(s_ + c) for s_ in _shapes(pat)]
+                ol = self._outline(pat, g, c)
+                if ol.written_bounds() is not None:
+                    written.append(ol.written_bounds())
                 is_sel = i == selected
                 if self.color_mode == "field":
-                    by_field.extend((n_field, s_, is_sel) for s_ in shapes)
+                    by_field.append((n_field, ol.xy, is_sel))
                 elif self.color_mode == "dose":
-                    by_dose.extend((float(e.dose_factor), s_, is_sel) for e, s_ in zip(pat, shapes))
+                    by_dose.extend((d, xy, is_sel) for d, xy in ol.by_dose().items())
                 elif is_sel:
-                    (sel_warned if fp.warnings else sel).extend(shapes)
+                    (sel_warned if fp.warnings else sel).append(ol.xy)
                 else:
-                    (warned if fp.warnings else normal).extend(shapes)
+                    (warned if fp.warnings else normal).append(ol.xy)
                 if (i, fp.index) in self._written:  # written (in part): the polygons in the writing order
-                    fill_fields[(i, fp.index)] = self._fill_data(op, schedule, pat, shapes, n_field,
+                    fill_fields[(i, fp.index)] = self._fill_data(op, schedule, pat, ol, n_field,
                                                                  fp.warnings, is_sel)
                 n_field += 1
-                if self.show_order or self.show_dots:
-                    params = _exposure_params(op, schedule, beam_current_for(schedule, i)[0], self.output_rate())
-                if self.show_order and len(pat) > 1:
-                    els = order_elements(list(pat), params.order)
-                    order_in.append(g.to_scs(np.array([_element_centre(e) for e in els]) + c))
+                field_at.append((tgt, p.field_um))
+                sim_fields.append(SimField(i, fp.index, pat, g, c, self._params_fn(op, schedule, i),
+                                           self._colour_fn(n_field - 1, bool(fp.warnings)),
+                                           getattr(defs[fp.index], "name", "") or ""))
                 if self.show_dots:
+                    params = _exposure_params(op, schedule, beam_current_for(schedule, i)[0], self.output_rate())
                     h = half * 1.5  # (a field rotated on the stage: its corners further out)
                     dot_fields.append(((tgt[0] - h, tgt[1] - h, tgt[0] + h, tgt[1] + h), pat, params, g, c,
                                        getattr(schedule, "vector_settings", None)))
             if op.path:  # the whole GDS, every layer, also what is in no field (e.g. in the top cell itself)
-                other.extend(g.to_scs(s_) for s_ in _shapes(_whole_gds(op, library)))
+                other.append(self._whole_outline(op, library, g))
+                unexposed.append(self._whole_outline(op, library, g, exposed=False))
         self._other.setData(*outline_arrays(other))
+        self._field_colors = self._field_color_map(field_at)
+        self._unexposed = segments(*outline_arrays(unexposed))
+        pts = [np.array([[b[0], b[1]], [b[2], b[3]]]) for b in written] + [np.reshape(m, (1, 2)) for m in glob + loc]
+        self._pattern_points = np.vstack(pts) if pts else np.zeros((0, 2))
         self._dot_fields = dot_fields
         self._fill_fields = fill_fields
-        self._draw_modes(by_field, by_dose, order_pts, order_in)
+        if self.sim_layer is not None and not _same_fields(sim_fields, self._sim_fields):
+            self.simulator.stop()  # the schedule changed under it
+            self.simulator.clear()
+        self._sim_fields = sim_fields
+        self._draw_modes(by_field, by_dose)
         self._update_fill()
         self._patterns.setData(*outline_arrays(normal))
         self._warn.setData(*outline_arrays(warned))
@@ -526,6 +669,184 @@ class StageView(pg.PlotWidget):
             self._fitted = True
             self.zoom_all()
 
+    def _outline(self, pat, g, c) -> Outline:
+        """The :class:`Outline` of a field's pattern on the stage, kept while the pattern, the chip map
+        and the field centre stay (a redraw – a selection, a colour mode – builds nothing again)."""
+        memo = self.__dict__.setdefault("_outline_memo", {})
+        key = (id(pat), _chip_key(g), tuple(np.round(np.asarray(c, float), 9)))
+        hit = memo.get(key)
+        if hit is not None and hit[0] is pat:
+            return hit[1]
+        ol = Outline(pat, g.to_scs, c)
+        if len(memo) > 4096:
+            memo.clear()
+        memo[key] = (pat, ol)
+        return ol
+
+    def _whole_outline(self, op, library, g, exposed: bool = True) -> np.ndarray:
+        """The whole GDS's outlines on the stage (gray), kept while the file, its top cell, the offset and
+        the chip map stay; *exposed* False: only the layers the Exposure does not write."""
+        memo = self.__dict__.setdefault("_whole_memo", {})
+        layers = None if op.layers is None else tuple(op.layers)
+        key = (id(library), getattr(library, "generation", 0), op.path, op.top, tuple(map(float, op.offset)),
+               _chip_key(g), True if exposed else layers)
+        hit = memo.get(key)
+        if hit is not None:
+            return hit
+        els = _whole_gds(op, library)
+        if not exposed:
+            els = [] if layers is None else [e for e in els if not _layer_ok(getattr(e, "layer", None),
+                                                                              getattr(e, "datatype", None), layers)]
+        xy = Outline(els, g.to_scs).xy
+        if len(memo) > 256:
+            memo.clear()
+        memo[key] = xy
+        return xy
+
+    def set_selected(self, selected: int | None) -> None:
+        """Highlight step *selected*'s fields (nothing planned again: the outlines are kept)."""
+        if self._ctx is not None and self._ctx[4] != selected:
+            ctx = list(self._ctx)
+            ctx[4] = selected
+            self.set_schedule(*ctx)
+
+    def _field_color_map(self, field_at) -> np.ndarray:
+        """The fields' colours (field_color_indices), kept while their places and sizes stay."""
+        key = tuple((round(float(t[0]), 3), round(float(t[1]), 3), float(f)) for t, f in field_at)
+        memo = self.__dict__.get("_field_color_memo")
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        idx = field_color_indices([t for t, _ in field_at], [f for _, f in field_at]) if field_at             else np.zeros(0, np.int64)
+        self._field_color_memo = (key, idx)
+        return idx
+
+    def _field_index(self, n_field: int) -> int:
+        """Field *n_field*'s colour: an index into FIELD_COLORS."""
+        fc = getattr(self, "_field_colors", None)
+        return int(fc[n_field]) if fc is not None and 0 <= n_field < len(fc) else n_field % len(FIELD_COLORS)
+
+    def _colour_fn(self, n_field: int, warned: bool):
+        """(element) → its fill colour key in the colour mode now (as a written field is filled)."""
+        mode = self.color_mode
+        if mode == "field":
+            return lambda e: ("field", n_field)
+        if mode == "dose":
+            return lambda e: ("dose", float(e.dose_factor))
+        return lambda e: ("plain", warned)
+
+    def _params_fn(self, op, schedule, i):
+        """() → the exposure parameters of step *i* now (its beam current, the DAQ's rate)."""
+        return lambda: _exposure_params(op, schedule, beam_current_for(schedule, i)[0], self.output_rate())
+
+    # ---------------------------------------------------------------- frame buffer
+    def _rasterized(self, it) -> None:
+        """*it* keeps its data (bounds, tests) but is drawn by the frame buffer, not by itself."""
+        it.curve.setFlag(QtWidgets.QGraphicsItem.ItemHasNoContents, True)
+        it.sigPlotChanged.connect(lambda *_: self.raster.request())
+        it.visibleChanged.connect(self.raster.request)
+
+    def _segs(self, it):
+        x = it.xData
+        hit = self._seg_memo.get(id(it))
+        if hit is not None and hit[0] is x:
+            return hit[1]
+        sg = segments(x, it.yData)
+        self._seg_memo[id(it)] = (x, sg)
+        return sg
+
+    def _raster_sources(self) -> list:
+        """What the frame buffer draws, bottom to top: the written fills, the GDS outlines, the
+        patterns (plain, warned, coloured), the selected step's."""
+        out = []
+        if not self._fills_hidden:
+            out.extend(("fill", pl, (*col[:3], 200)) for col, pl in self._fill_items.items() if len(pl))
+        for it in ([self._other, self._patterns, self._warn] + list(self._colored)
+                   + [self._selected, self._selected_warn] + list(self._colored_sel)):
+            if not it.isVisible() or it.xData is None or not len(it.xData):
+                continue
+            pen = it.opts["pen"]
+            pen = pg.mkPen(pen) if not isinstance(pen, QtGui.QPen) else pen
+            sg = self._segs(it)
+            if it is self._other and self._sim_hidden:  # Simulate write: what it writes not in gray
+                sg = self._unexposed
+            if len(sg):
+                out.append(("lines", sg, pen.color().getRgb(), max(1.0, pen.widthF())))
+        return out
+
+    # ---------------------------------------------------------------- simulate write
+    def view_to_pixels(self) -> QtGui.QTransform:
+        """Plot µm → the viewport's pixels."""
+        vb = self.getPlotItem().getViewBox()
+        return vb.childGroup.sceneTransform() * self.viewportTransform()
+
+    def _written_items(self) -> list:
+        """The items that draw the shapes to be written (taken off while Simulate write plays)."""
+        return ([self._patterns, self._warn, self._selected, self._selected_warn, self._dots]
+                + list(self._colored) + list(self._colored_sel))
+
+    def sim_freeze(self) -> None:
+        """Simulate write starts: zoomed to the pattern, the shapes to be written taken off, the rest
+        drawn once into the frame buffer that covers the plot (and takes the mouse)."""
+        self.sim_release()
+        self._sim_snapping = True
+        try:
+            self._sim_hidden = [(it, it.isVisible()) for it in self._written_items()]
+            for it, _ in self._sim_hidden:
+                it.setVisible(False)
+            self._fills_hidden = True
+            self.zoom_pattern()
+            self.raster.render_now()  # (the grab below: the frame buffer without them, for this view)
+            if self.sim_layer is None:
+                from .simulate import SimLayer
+
+                self.sim_layer = SimLayer(self)
+                self.sim_layer.dismissed.connect(self.simulator.clear)
+            self.sim_layer.live = True
+            self.sim_layer.snapshot()
+        finally:
+            self._sim_snapping = False
+
+    def sim_release(self) -> None:
+        """The frame buffer gone: the plot drawn again as usual, the mouse back."""
+        if self.sim_layer is not None:
+            self.sim_layer.hide()
+            self.sim_layer.deleteLater()
+            self.sim_layer = None
+        for it, vis in self._sim_hidden:
+            it.setVisible(vis)
+        self._sim_hidden = []
+        if self._fills_hidden:
+            self._fills_hidden = False
+            self.raster.request()
+
+    def _sim_view_changed(self) -> None:
+        """The plot resized or its range changed under the frame buffer: playing – a new buffer, what
+        is written painted again; finished – the plot back."""
+        if self.sim_layer is None or self._sim_snapping:
+            return
+        if not self.simulator.running:
+            self.simulator.clear()
+            return
+        self._sim_snapping = True
+        try:
+            self.raster.render_now()
+            self.sim_layer.snapshot()
+            self.simulator.repaint_written()
+        finally:
+            self._sim_snapping = False
+
+    def simulate(self, on: bool = True) -> None:
+        """Start (from the first field, the old trail cleared) or stop Simulate write."""
+        if on:
+            self.simulator.start(self._sim_fields)
+        else:
+            self.simulator.stop()
+
+    @property
+    def sim_fields(self) -> list:
+        """The fields Simulate write plays, in the run's order."""
+        return list(self._sim_fields)
+
     def _field_pattern(self, fdef, op, library, fmap, field_um):
         """:func:`field_pattern`, the same object again while its spec, the field map and the field
         size stay (the library hands out a new pattern each call: its shots would be compiled again
@@ -547,27 +868,27 @@ class StageView(pg.PlotWidget):
         return pat
 
     # ---------------------------------------------------------------- written fill
-    def _fill_data(self, op, schedule, pat, shapes, n_field, warned, is_sel):
+    def _fill_data(self, op, schedule, pat, outline, n_field, warned, is_sel):
         """One field's polygons in the writing order, the cumulative share of its beam time, and the
         colour key of each (plain / field number / dose factor)."""
         step = op.step_nm * 1e-3
         try:
-            order = order_elements(list(pat), _exposure_params(op, schedule).order)
+            order = _exposure_params(op, schedule).ordered(pat)
         except Exception:  # noqa: BLE001
             order = list(pat)
         pos = {id(e): k for k, e in enumerate(pat)}
-        polys, w, keys = [], [], []
+        polys, keys = [], []
+        w = exposure_point_weights(order, step)
         for e in order:
-            w.append(exposure_points([e], step))
             if isinstance(e, Polygon):
-                polys.append(shapes[pos[id(e)]])
+                polys.append(outline.shape(pos[id(e)]))
                 keys.append(("field", n_field) if self.color_mode == "field" else
                             ("dose", float(e.dose_factor)) if self.color_mode == "dose" else
                             ("plain", bool(warned)))
             else:
                 polys.append(None)  # a line / dot: no area to fill
                 keys.append(None)
-        cum = np.cumsum(w) if w else np.zeros(0)
+        cum = np.cumsum(w) if len(w) else np.zeros(0)
         if len(cum) and cum[-1] > 0:
             cum = cum / cum[-1]
         return polys, cum, keys
@@ -598,7 +919,7 @@ class StageView(pg.PlotWidget):
     def _fill_color(self, key) -> tuple:
         kind, v = key
         if kind == "field":
-            return FIELD_COLORS[v % len(FIELD_COLORS)]
+            return FIELD_COLORS[self._field_index(v)]
         if kind == "dose":
             if v <= 0:
                 return C_DOSE_ZERO
@@ -609,7 +930,8 @@ class StageView(pg.PlotWidget):
         return C_WARN if v else C_PATTERN
 
     def _update_fill(self) -> None:
-        paths: dict = {}
+        """The written fills (per colour, the polygons written so far) for the frame buffer."""
+        groups: dict = {}
         for key, frac in self._written.items():
             data = self._fill_fields.get(key)
             if data is None or frac <= 0:
@@ -617,27 +939,11 @@ class StageView(pg.PlotWidget):
             polys, cum, keys = data
             n = len(polys) if frac >= 1.0 else int(np.searchsorted(cum, frac, side="right"))
             for poly, ck in zip(polys[:n], keys[:n]):
-                if poly is None:
-                    continue
-                col = self._fill_color(ck)
-                path = paths.get(col)
-                if path is None:
-                    path = paths[col] = QtGui.QPainterPath()
-                    path.setFillRule(QtCore.Qt.WindingFill)
-                path.addPolygon(QtGui.QPolygonF([QtCore.QPointF(float(x), float(y)) for x, y in poly]))
-        for col, it in list(self._fill_items.items()):
-            if col not in paths:
-                it.setPath(QtGui.QPainterPath())
-        for col, path in paths.items():
-            it = self._fill_items.get(col)
-            if it is None:
-                it = QtWidgets.QGraphicsPathItem()
-                it.setPen(QtGui.QPen(QtCore.Qt.NoPen))
-                it.setBrush(QtGui.QBrush(QtGui.QColor(*col[:3], 200)))
-                it.setZValue(-1)  # under the outlines and markers
-                self.addItem(it)
-                self._fill_items[col] = it
-            it.setPath(path)
+                if poly is not None and len(poly):
+                    groups.setdefault(self._fill_color(ck), []).append(poly)
+        self._fill_items = {col: Polys(np.concatenate(ps), np.fromiter((len(q) for q in ps), np.int64, len(ps)))
+                            for col, ps in groups.items()}
+        self.raster.request()
 
     def filled_count(self) -> int:
         """How many polygons are drawn filled now."""
@@ -651,27 +957,22 @@ class StageView(pg.PlotWidget):
             n += sum(p is not None for p in polys[:k])
         return n
 
-    def _field_dots(self, pat, params, vector=None) -> np.ndarray:
-        """The shots of one field's pattern (field µm): the points of the compiled job (the run's
-        vector-scan settings *vector*, at the dwell of *params*) that get beam time – zero-dose
-        points are not written.  Kept per pattern, fill and dwell."""
-        cache = self.__dict__.setdefault("_dots_cache", {})
-        key = self._shot_key(pat, params, vector)
-        hit = cache.get(key)
-        if hit is not None and hit[0] is pat:  # the library hands out the same pattern while it is cached
-            return hit[1]
+    def _field_shots(self, pat, params, window) -> np.ndarray:
+        """The shots of one field's pattern inside *window* (x0, y0, x1, y1, field µm): the points of
+        the compiled job there that get beam time (zero-dose shapes are not written) – worked out for
+        the window only (:func:`~easyebl.litho.writer.shot_points`)."""
+        memo = self.__dict__.setdefault("_bounds_memo", {})
+        hit = memo.get(id(pat))
+        if hit is None or hit[0] is not pat:  # the library hands out the same pattern while it is cached
+            if len(memo) > 256:
+                memo.clear()
+            hit = memo[id(pat)] = (pat, list(pat), element_bounds(list(pat)))
         try:
-            runs = build_runs(pat, params)
-            vs = scan_settings(vector, params.sample_rate)
-            job = VectorScanCompiler(None, vs).compile(runs, start_um=(0.0, 0.0), check=False)
-            pts = [np.asarray(r.points_um, float)[ns > 0] for r, ns in zip(job.runs, job.samples) if len(r)]
-            pts = np.vstack(pts) if pts else np.zeros((0, 2))
+            return shot_points(hit[1], params, window, hit[2])
         except Exception:  # noqa: BLE001
-            pts = np.zeros((0, 2))
-        cache[key] = (pat, pts)
-        return pts
+            return np.zeros((0, 2))
 
-    def _draw_modes(self, by_field, by_dose, order_pts, order_in) -> None:
+    def _draw_modes(self, by_field, by_dose) -> None:
         items = self._color_items(max(len(FIELD_COLORS), DOSE_BINS + 1))
         groups: list = [([], []) for _ in items]  # (others, selected) per colour
         colors: list = [None] * len(items)
@@ -679,7 +980,7 @@ class StageView(pg.PlotWidget):
         self.dose_range = None
         if self.color_mode == "field":
             for k, s_, is_sel in by_field:
-                groups[k % len(FIELD_COLORS)][is_sel].append(s_)
+                groups[self._field_index(k)][is_sel].append(s_)
             colors[:len(FIELD_COLORS)] = FIELD_COLORS
         bar = None
         if self.color_mode == "dose" and by_dose:
@@ -703,24 +1004,6 @@ class StageView(pg.PlotWidget):
                 it_sel.setPen(pg.mkPen(col, width=SEL_WIDTH))
             it.setData(*outline_arrays(grp))
             it_sel.setData(*outline_arrays(grp_sel))
-        # writing order: the fields in turn (▲ the first), the shapes in each field
-        for t in self._order_labels:
-            self.removeItem(t)
-        self._order_labels = []
-        if self.show_order and order_pts:
-            pts = np.asarray(order_pts, float)
-            self._order.setData(pts[:, 0], pts[:, 1])
-            self._order_start.setData(pos=pts[:1])
-            for k, pt in enumerate(pts[:300]):
-                t = pg.TextItem(str(k + 1), color=(255, 255, 255), anchor=(-0.2, 1.1))
-                t.setPos(*pt)
-                self.addItem(t)
-                self._order_labels.append(t)
-            self._order_in.setData(*outline_arrays(order_in))
-        else:
-            self._order.setData([], [])
-            self._order_in.setData([], [])
-            self._order_start.clear()
         self._update_dots()
         self._legend_text = legend
         self._show_notes()
@@ -731,78 +1014,27 @@ class StageView(pg.PlotWidget):
         else:
             self.colorbar.hide()
 
-    @staticmethod
-    def _shot_key(pat, params, vector) -> tuple:
-        return (id(pat), params.area_step_um, params.line_step_um, params.fill_direction, params.serpentine,
-                params.order, params.area_dwell(), params.sample_rate, params.min_samples,
-                repr(sorted((vector or {}).items())))
-
-    def _ensure_shots(self) -> bool:
-        """Every field's shots in memory (SCS µm, sorted by X): compiled once – with a progress dialog
-        – and again only when the fields change.  False: cancelled (Show dots goes off)."""
-        key = tuple((self._shot_key(pat, params, vector), id(pat), tuple(np.round(g.to_scs(
-            np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]) + c).ravel(), 9)))
-            for _, pat, params, g, c, vector in self._dot_fields)
-        if key == self._shots_key or getattr(self, "_compiling", False):
-            return True
-        self._compiling = True
-        try:
-            return self._compile_shots(key)
-        finally:
-            self._compiling = False
-
-    def _compile_shots(self, key) -> bool:
-        cache = self.__dict__.setdefault("_dots_cache", {})
-        todo = [f for f in self._dot_fields if (lambda h: h is None or h[0] is not f[1])(
-            cache.get(self._shot_key(f[1], f[2], f[5])))]
-        dlg = None
-        if todo:
-            dlg = QtWidgets.QProgressDialog("Compiling the shots…", "Cancel", 0, len(todo), self)
-            dlg.setWindowTitle("Show dots")
-            dlg.setWindowModality(QtCore.Qt.WindowModal)
-            dlg.setMinimumDuration(0)
-            dlg.setValue(0)
-            QtWidgets.QApplication.processEvents()
-        try:
-            for n, (_, pat, params, g, c, vector) in enumerate(todo):
-                if dlg is not None:
-                    dlg.setLabelText(f"Compiling the shots: field {n + 1} of {len(todo)}")
-                    QtWidgets.QApplication.processEvents()
-                    if dlg.wasCanceled():
-                        self.show_dots = False
-                        self._shots_key, self._shots = None, np.zeros((0, 2))
-                        self.dotsCancelled.emit()
-                        return False
-                self._field_dots(pat, params, vector)
-                if dlg is not None:
-                    dlg.setValue(n + 1)
-        finally:
-            if dlg is not None:
-                dlg.close()
-                dlg.deleteLater()
+    def _shots_in(self, x0, x1, y0, y1) -> np.ndarray:
+        """The shots (SCS µm) of every field inside the stage rectangle: each field's window the
+        rectangle's corners in its coordinates (a chip may be rotated), its shots back on the stage."""
+        corners = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
         parts = []
-        used = {}
-        for _, pat, params, g, c, vector in self._dot_fields:
-            k = self._shot_key(pat, params, vector)
-            pts = self._field_dots(pat, params, vector)
-            used[k] = cache[k]
+        for (bx0, by0, bx1, by1), pat, params, g, c, _ in self._dot_fields:
+            if bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1:
+                continue
+            f = np.asarray(g.to_ccs(corners), float) - c
+            w = (f[:, 0].min(), f[:, 1].min(), f[:, 0].max(), f[:, 1].max())
+            pts = self._field_shots(pat, params, w)
             if len(pts):
-                parts.append(g.to_scs(pts + c))
-        self.__dict__["_dots_cache"] = used  # only the patterns shown now are kept
+                parts.append(np.asarray(g.to_scs(pts + c), float).reshape(-1, 2))
         a = np.vstack(parts) if parts else np.zeros((0, 2))
-        self._shots = a[np.argsort(a[:, 0], kind="stable")] if len(a) else a
-        self._shots_key = key
-        return True
+        return a[(a[:, 0] >= x0) & (a[:, 0] <= x1) & (a[:, 1] >= y0) & (a[:, 1] <= y1)]
 
     def _update_dots(self) -> None:
         """Show dots: the shots of the region shown (filled circles SHOT_DIAMETER_UM wide) – only
-        zoomed in to DOTS_ZOOM_UM; taken from every field's shots in memory (:meth:`_ensure_shots`),
-        nothing compiled while panning / zooming (every n-th above MAX_DOTS)."""
+        zoomed in to DOTS_ZOOM_UM; worked out for that region alone each time it changes (nothing
+        of the rest kept; every n-th above MAX_DOTS)."""
         self.dots_note = ""
-        if self.show_dots and not self._ensure_shots():
-            self._dots_live = False
-            self._dots.setData([], [])
-            return
         self._dots_live = self.show_dots and self.dots_zoomed_in()
         if self.show_dots and not self._dots_live:
             self.dots_note = f"Show dots: zoom in to {DOTS_ZOOM_UM:g} × {DOTS_ZOOM_UM:g} µm or less to see the shots"
@@ -810,11 +1042,7 @@ class StageView(pg.PlotWidget):
             self._dots.setData([], [])
             return
         (x0, x1), (y0, y1) = self.getPlotItem().getViewBox().viewRange()
-        x0, x1, y0, y1 = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
-        s = self._shots  # in memory, sorted by X: the X band by bisection, then Y
-        i0, i1 = np.searchsorted(s[:, 0], x0, "left"), np.searchsorted(s[:, 0], x1, "right")
-        a = s[i0:i1]
-        a = a[(a[:, 1] >= y0) & (a[:, 1] <= y1)]
+        a = self._shots_in(min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1))
         if not len(a):
             self.dots_note = "no shots in the region shown"
             self._dots.setData([], [])
@@ -845,17 +1073,21 @@ class StageView(pg.PlotWidget):
         self.colorbar.move(self.width() - self.colorbar.width() - 12, y)
 
     def zoom_pattern(self) -> None:
-        """Zoom to the patterns (every field's, the GDS drawn gray around them)."""
-        items = [i for i in (self._patterns, self._warn, self._selected, self._selected_warn, self._other, *self._colored,
-                                  *self._colored_sel)
-                 if i.boundingRect().isValid() and not i.boundingRect().isNull()]
-        if items:
-            self.getPlotItem().getViewBox().autoRange(items=items)
-        else:
+        """Zoom to what is written – every field's shapes with a dose (not the rest of the GDS) – and
+        the alignment markers; nothing of that: Zoom to all."""
+        pts = getattr(self, "_pattern_points", np.zeros((0, 2)))
+        if not len(pts):
             self.zoom_all()
+            return
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        c, span = (lo + hi) / 2.0, np.maximum(hi - lo, 1.0)  # (one marker alone: 1 µm around it)
+        self.getPlotItem().getViewBox().setRange(xRange=(c[0] - span[0] / 2, c[0] + span[0] / 2),
+                                                 yRange=(c[1] - span[1] / 2, c[1] + span[1] / 2))
 
     def resizeEvent(self, ev):  # noqa: N802
         super().resizeEvent(ev)
+        if getattr(self, "sim_layer", None) is not None:
+            QtCore.QTimer.singleShot(0, self._sim_view_changed)  # (after the plot has its new layout)
         legend = getattr(self, "legend", None)  # (a resize during construction)
         if legend is not None and legend.isVisible():
             self.legend.move(self.width() - self.legend.width() - 12, 8)

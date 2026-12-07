@@ -13,7 +13,7 @@ import numpy as np
 from ..core.transforms import AffineTransform
 
 __all__ = ["Polygon", "Polyline", "Dot", "Pattern", "points_in_polygon", "regular_polygon", "rectangle", "clip_pattern",
-           "with_dose_factor"]
+           "with_dose_factor", "transform_elements", "element_sizes"]
 
 
 def _as_points(p) -> np.ndarray:
@@ -35,7 +35,7 @@ class Polygon:
 
     def __post_init__(self):
         p = _as_points(self.points)
-        if len(p) > 1 and np.allclose(p[0], p[-1]):
+        if len(p) > 1 and np.array_equal(p[0], p[-1]):  # a repeated closing vertex: only if exactly equal
             p = p[:-1]
         if len(p) < 3:
             raise ValueError("a polygon needs at least 3 distinct vertices")
@@ -161,7 +161,8 @@ class Pattern:
         return (float(b[:, 0].min()), float(b[:, 1].min()), float(b[:, 2].max()), float(b[:, 3].max()))
 
     def transformed(self, t: AffineTransform) -> "Pattern":
-        return Pattern([e.transformed(t) for e in self.elements], self.name, self.source)
+        """Every element through *t* (anything with ``apply((N, 2))``), all points in one call."""
+        return Pattern(transform_elements(self.elements, t), self.name, self.source)
 
     def centered(self) -> "Pattern":
         """Translate so the bounding-box centre is at the origin."""
@@ -323,3 +324,50 @@ def clip_pattern(pattern: "Pattern", box: tuple) -> tuple:
 def with_dose_factor(e, factor: float):
     """Element *e* with its dose factor × *factor*."""
     return replace(e, dose_factor=float(e.dose_factor) * float(factor))
+
+
+def _moved(e, pts):
+    """A copy of element *e* at *pts* – not validated again (a transform keeps a valid shape valid)."""
+    new = object.__new__(type(e))
+    new.__dict__.update(e.__dict__)
+    if isinstance(e, Dot):
+        new.x, new.y = float(pts[0, 0]), float(pts[0, 1])
+    else:
+        new.points = pts
+    return new
+
+
+def transform_elements(elements: list, t) -> list:
+    """*elements* through *t* (``t.apply`` on (N, 2) points), with one ``apply`` for all of them – a large
+    GDS field holds tens of thousands of shapes."""
+    if not elements:
+        return []
+    pts = [np.array([[e.x, e.y]], float) if isinstance(e, Dot) else e.points for e in elements]
+    n = np.fromiter((len(p) for p in pts), int, len(pts))
+    moved = np.asarray(t.apply(np.concatenate(pts)), float)
+    ends = np.cumsum(n)
+    return [_moved(e, moved[b - k:b]) for e, k, b in zip(elements, n, ends)]
+
+
+def element_sizes(elements: list) -> np.ndarray:
+    """Per element: a polygon's area (µm²), a line's length (µm), a dot 1 – in one numpy pass."""
+    out = np.ones(len(elements))
+    polys = [i for i, e in enumerate(elements) if isinstance(e, Polygon)]
+    lines = [i for i, e in enumerate(elements) if isinstance(e, Polyline)]
+    for idx, closed in ((polys, True), (lines, False)):
+        if not idx:
+            continue
+        pts = [elements[i].points for i in idx]
+        n = np.fromiter((len(p) for p in pts), int, len(pts))
+        a = np.concatenate(pts)
+        starts = np.r_[0, np.cumsum(n)[:-1]]
+        nxt = np.arange(1, len(a) + 1)
+        if closed:
+            nxt[starts + n - 1] = starts  # the last vertex to the first
+            cross = a[:, 0] * a[nxt, 1] - a[nxt, 0] * a[:, 1]
+            out[idx] = 0.5 * np.abs(np.add.reduceat(cross, starts))
+        else:
+            nxt[starts + n - 1] = starts + n - 1  # no closing segment
+            seg = np.hypot(*(a[nxt] - a).T)
+            out[idx] = np.add.reduceat(seg, starts)
+    return out

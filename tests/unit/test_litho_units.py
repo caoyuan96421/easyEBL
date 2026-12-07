@@ -88,6 +88,15 @@ class TestGeometry:
         with pytest.raises(ValueError):
             Polygon([[0, 0], [1, 0], [0, 1]], dose_factor=-1)
 
+    def test_a_close_last_vertex_is_kept_far_from_the_origin(self):
+        # GDS polygons do not repeat the first vertex: one only nm away from the last is a real vertex,
+        # wherever the polygon is placed (a relative tolerance dropped it at ~5 mm)
+        tri = Polygon([[10.8, 133.959], [11.69, 134.0], [10.801, 133.959]])
+        sliver = Polygon([[0, 0], [3.5, 0], [3.5, 0.06], [0, 0.06]])
+        far = AffineTransform.translation(-5330.25, 4835.35)
+        assert len(tri.transformed(far).points) == 3 and len(sliver.transformed(far).points) == 4
+        assert sliver.transformed(far).area == pytest.approx(0.21)
+
     def test_line_dot_pattern(self):
         l = Polyline([[0, 0], [3, 4], [3, 0]])
         assert l.length == pytest.approx(9)
@@ -171,6 +180,48 @@ class TestFill:
             line_points(Polyline([[0, 0], [0, 0]]), 0.1)
 
 
+    def test_all_polygons_at_once_match_one_by_one(self):
+        from easyebl.litho.fill import raster_spans, span_points
+
+        rng = np.random.default_rng(7)
+        polys = [Polygon(rng.uniform(-2, 2, (int(rng.integers(3, 9)), 2)) + rng.uniform(-20, 20, 2))
+                 for _ in range(60)] + [rectangle(0, 0, 1, 1), regular_polygon(1, 2, 1.3, 40)]
+        steps = rng.choice([0.1, 0.07], len(polys))
+        for kw in (dict(), dict(serpentine=True), dict(direction="y"), dict(direction="y", origin_um=(0.013, -0.2))):
+            sp = raster_spans(polys, steps, **kw)
+            got = span_points(sp, steps, kw.get("origin_um", (0.0, 0.0)), kw.get("direction", "x"))
+            want = [raster_fill(p, s_, **kw).runs for p, s_ in zip(polys, steps)]
+            want = np.vstack([r for runs in want for r in runs])
+            np.testing.assert_array_equal(got, want)  # the same points, bit for bit, in the same order
+            assert len(sp) == sum(len(raster_fill(p, s_, **kw).runs) for p, s_ in zip(polys, steps))
+
+
+    def test_the_shots_in_a_window_are_the_compiled_points_there(self):
+        from easyebl.litho.writer import build_table, shot_points
+
+        pad = rectangle(-250, -250, 250, 250)  # 500 µm: 625 million points at 20 nm – only the window filled
+        p = ExposureParameters(beam_current_a=1e-10, area_step_um=0.02, sample_rate=2e6, min_samples=2)
+        line = Polyline([[-1, 0.05], [1, 0.05]])
+        got = shot_points([pad, Dot(0.1, 0.1), line], p, (0.0, 0.0, 0.2, 0.2))
+        s_ = p.area_point(1.0)[0]
+        k = np.arange(-50, 50)
+        grid = (k + 0.5) * s_
+        grid = grid[(grid >= 0) & (grid <= 0.2)]  # the pad's grid points in the window, each way
+        lp = line_points(line, p.line_point(1.0)[0]).points
+        n_line = int(np.count_nonzero((lp[:, 0] >= 0) & (lp[:, 0] <= 0.2)))
+        assert len(got) == len(grid) ** 2 + 1 + n_line
+        assert set(np.round(grid, 9)) <= set(np.round(got[:, 0], 9))  # on the pad's grid
+        rng = np.random.default_rng(3)
+        els = [Polygon(rng.uniform(-2, 2, (5, 2)) + rng.uniform(-10, 10, 2), dose_factor=float(f))
+               for f in rng.choice([0.0, 0.7, 1.3], 80)]
+        tab = build_table(Pattern(els), p)
+        every = VectorScanCompiler(None, VectorScanSettings(rate=2e6)).compile(tab, check=False).exposed_points()
+        w = (-3.3, 1.1, 4.7, 6.2)
+        want = every[(every[:, 0] >= w[0]) & (every[:, 0] <= w[2]) & (every[:, 1] >= w[1]) & (every[:, 1] <= w[3])]
+        srt = (lambda a: a[np.lexsort((a[:, 1], a[:, 0]))])
+        np.testing.assert_array_equal(srt(shot_points(els, p, w)), srt(want))
+
+
 # -------------------------------------------------------------------- compiler
 def compile_runs(runs, **kw):
     kw.setdefault("quantization", "round")
@@ -212,6 +263,42 @@ class TestCompiler:
         assert st.requested_exposure_s == pytest.approx(26e-6)
         z = compile_runs([ExposureRun([[0, 0], [1, 1]], [0.0, 10e-6])])
         assert z.stats.zero_dose_points == 1 and z.stats.exposure_samples == 1
+
+    def test_diffusion_of_one_dwell_runs_is_exact(self):
+        from easyebl.litho.compiler import _diffuse
+
+        rng = np.random.default_rng(2)
+        n = rng.integers(1, 300, 400)
+        off = np.r_[0, np.cumsum(n)]
+        req = np.repeat(rng.choice([2.5, 3.3, 7.0000001], len(n)), n)  # one request per run
+        want = np.concatenate([np.diff(np.rint(np.cumsum(req[a:b])), prepend=0.0) for a, b in zip(off[:-1], off[1:])])
+        np.testing.assert_array_equal(_diffuse(req, off, np.ones(len(n), bool)), want)
+        req2 = req * rng.uniform(0.9, 1.1, len(req))  # varying along the runs: padded side by side
+        want2 = np.concatenate([np.diff(np.rint(np.cumsum(req2[a:b])), prepend=0.0) for a, b in zip(off[:-1], off[1:])])
+        np.testing.assert_array_equal(_diffuse(req2, off), want2)
+
+    def test_a_large_job_on_the_worker_processes_is_the_same(self, monkeypatch):
+        from easyebl.litho import compiler as C
+        from easyebl.litho.writer import LithoWriter
+
+        rng = np.random.default_rng(5)
+        els = [Polygon(rng.uniform(-1.5, 1.5, (5, 2)) + rng.uniform(-30, 30, 2), dose_factor=float(f))
+               for f in rng.choice([0.5, 1.0, 1.7], 300)] + [Polyline([[0, 0], [3, 2], [4, -1]]), Dot(1, 1)]
+        p = ExposureParameters(beam_current_a=1e-10, area_step_um=0.05, line_step_um=0.05, serpentine=True,
+                               sample_rate=2e6, min_samples=2)
+        t = AffineTransform(np.array([[1.001, 0.002, 0.3], [-0.001, 0.999, -0.2], [0, 0, 1]]))
+        w = LithoWriter(None, CAL, VectorScanSettings(rate=2e6, max_unblanked_step_um=0.2, chunk_samples=4093))
+        here = w.compile(Pattern(els), p, t)
+        monkeypatch.setattr(C, "PARALLEL_POINTS", 1000)
+        monkeypatch.setattr(C, "SUB_BLOCK_POINTS", 500)
+        far = w.compile(Pattern(els), p, t)
+        assert far._shared is not None and len(far._blocks) > 1  # compiled by the worker processes
+        a, b = here.preview_arrays(10**8), far.preview_arrays(10**8)
+        np.testing.assert_array_equal(a.blank, b.blank)
+        np.testing.assert_array_equal(a.x, b.x)
+        np.testing.assert_array_equal(a.y, b.y)
+        assert here.stats.total_samples == far.stats.total_samples and here.stats.n_jumps == far.stats.n_jumps
+        assert len(far.runs) == len(here.runs) and all(np.array_equal(x, y) for x, y in zip(far.samples, here.samples))
 
     def test_split_and_merge(self):
         run = ExposureRun([[0, 0], [0.1, 0], [5, 0], [5.1, 0]], 10e-6)
@@ -331,9 +418,135 @@ class TestBuildRuns:
         np.testing.assert_allclose(np.vstack([r.points_um for r in b]), np.vstack([r.points_um for r in a]) + [0.033, 0])
 
     def test_ordering(self):
+        from easyebl.litho.writer import ORDERS, entry_exit
+
         els = [Dot(10, 0), Polyline([[0, 0], [1, 0]]), Dot(1.2, 0), rectangle(5, 5, 6, 6)]
-        assert [e.kind for e in order_elements(els, "kind")] == ["dot", "dot", "line", "area"]
-        near = order_elements(els, "nearest")
+        assert [e.kind for e in order_elements(els, "kind")] == ["dot", "dot", "line", "area"]  # = "size"
+        near = order_elements(els, "nearest")  # = "least_travel"
         assert near[0] is els[1] and near[1] is els[2]
+        assert order_elements(els, "least_travel") == near and ExposureParameters().order == "least_travel"
         with pytest.raises(ValueError):
             order_elements(els, "random")
+
+        def travel(o):
+            ent, ext = entry_exit(o)
+            return float(np.hypot(*(ent - np.vstack([[0.0, 0.0], ext[:-1]])).T).sum())
+
+        rng = np.random.default_rng(3)
+        many = [rectangle(x, y, x + w, y + w, dose_factor=d, layer=int(lay))
+                for (x, y), w, d, lay in zip(rng.uniform(-50, 50, (300, 2)), rng.choice([0.5, 1.0, 2.0], 300),
+                                             rng.choice([0.5, 1.0, 1.5], 300), rng.integers(1, 4, 300))]
+        many += [Dot(*xy) for xy in rng.uniform(-50, 50, (20, 2))] + [Polyline([[0, 0], [3, 1]])]
+        for m in ORDERS:  # every order: the same shapes
+            o = order_elements(many, m)
+            assert sorted(map(id, o)) == sorted(map(id, many)), m
+        assert order_elements(many, "as_is") == many
+        assert travel(order_elements(many, "least_travel")) < 0.2 * travel(many)
+        # by size: dots, lines, then areas from small to large
+        o = order_elements(many, "size")
+        rank = [{"dot": 0, "line": 1, "area": 2}[e.kind] * 10 + round(e.area if e.kind == "area" else 0, 6) for e in o]
+        assert rank == sorted(rank)
+        df = [e.dose_factor for e in order_elements(many, "dose")]
+        assert df == sorted(df)
+        lay = [-1 if e.layer is None else e.layer for e in order_elements(many, "layer")]
+        assert lay == sorted(lay)
+        # by Y: rows from bottom to top (a row: the typical shape height), back and forth
+        grid = [rectangle(x, y, x + 1, y + 1) for y in (0, 4, 2) for x in (0, 2, 4)]
+        o = order_elements(grid, "y")
+        assert [(e.points[:, 0].min(), e.points[:, 1].min()) for e in o] == [
+            (0, 0), (2, 0), (4, 0), (4, 2), (2, 2), (0, 2), (0, 4), (2, 4), (4, 4)]
+
+
+class TestRaster:
+    """The frame buffer's numpy drawing (easyebl.litho.module.raster)."""
+
+    def test_outline_fill_and_wide_pen(self):
+        from easyebl.litho.module.raster import Polys, rasterize, rgba32, segments
+
+        x = np.array([2, 10, 10, 2, 2, np.nan, 5, 5]), np.array([2, 2, 8, 8, 2, np.nan, -20, 1])
+        img = rasterize([("lines", segments(*x), (255, 0, 0), 1.0)], 14, 12, (1, 0, 0, 1, 0, 0), parallel=False)
+        on = img > 0
+        assert on[2, 2:11].all() and on[8, 2:11].all() and on[2:9, 2].all() and on[2:9, 10].all()
+        assert not on[3:8, 3:10].any()  # the inside empty
+        assert on[0:2, 5].all()  # clipped at the top edge: the part inside drawn
+        assert (img[on] == rgba32((255, 0, 0))).all()
+        wide = rasterize([("lines", segments(*x), (255, 0, 0), 2.6)], 14, 12, (1, 0, 0, 1, 0, 0), parallel=False)
+        assert (wide > 0).sum() > 2 * on.sum()  # 3 px wide
+        sq = np.array([[2, 2], [10, 2], [10, 8], [2, 8]], float)
+        f = rasterize([("fill", Polys(np.vstack([sq, sq + 1]), [4, 4]), (0, 0, 255, 200))], 14, 12,
+                      (1, 0, 0, 1, 0, 0), parallel=False)
+        assert (f > 0).sum() == 8 * 6 + 2 * 7 - 1  # the union of the two, each pixel once
+        assert (f[f > 0] >> 24 == 200).all()
+
+    def test_chunks_and_threads_draw_the_same(self, monkeypatch):
+        import easyebl.litho.module.raster as R
+
+        monkeypatch.setattr(R, "CHUNK", 500)
+        rng = np.random.default_rng(1)
+        c = rng.uniform(0, 100, (2000, 2))
+        sq = np.array([[0, 0], [1.5, 0], [1.5, 1.5], [0, 1.5], [0, 0], [np.nan, np.nan]])
+        pts = (c[:, None] + sq).reshape(-1, 2)
+        fill = R.Polys((c[:, None] + sq[:4]).reshape(-1, 2), np.full(len(c), 4))
+        layers = [("fill", fill, (0, 0, 255, 200)), ("lines", R.segments(pts[:, 0], pts[:, 1]), (255, 0, 0), 1.0)]
+        assert len(layers[1][1].parts) > 4 and len(fill.parts) > 4
+        for m in ((4, 0, 0, -4, 0, 400), (12, 0, 0, -12, -300, 900)):  # all of it; a part (chunks left out)
+            a = R.rasterize(layers, 400, 400, m, parallel=True)
+            one = [("fill", R.Polys(fill.pts, fill.nv), (0, 0, 255, 200)),
+                   ("lines", R.Segs(layers[1][1].seg, layers[1][1].end), (255, 0, 0), 1.0)]
+            monkeypatch.setattr(R, "CHUNK", 10 ** 9)
+            b = R.rasterize(one, 400, 400, m, parallel=False)
+            monkeypatch.setattr(R, "CHUNK", 500)
+            assert (a == b).all() and (a > 0).sum() > 1000
+
+
+class TestFieldColours:
+    """Color by Field: a distinct palette, each field the colour furthest from its neighbours'."""
+
+    @staticmethod
+    def _rings(pts, c, lo, hi):
+        from easyebl.litho.module.view import _FIELD_D
+
+        d = np.linalg.norm(pts[:, None] - pts[None], axis=2)
+        i, j = np.nonzero((d > lo) & (d < hi))
+        return c[i] == c[j], _FIELD_D[c[i], c[j]]
+
+    def test_the_palette_is_far_apart(self):
+        from easyebl.litho.module.view import _FIELD_D, C_SELECTED, C_WARN, FIELD_COLORS, colour_distance
+
+        k = len(FIELD_COLORS)
+        assert k == 10 and (_FIELD_D + np.eye(k) * 9).min() > 0.12
+        for c in (C_WARN, C_SELECTED):
+            assert colour_distance(np.asarray(FIELD_COLORS), np.asarray(c)).min() > 0.09
+
+    @pytest.mark.parametrize("layout", ["serpentine", "staggered", "two sizes"])
+    def test_touching_fields_never_share_a_colour(self, layout):
+        from easyebl.litho.module.view import field_color_indices
+
+        if layout == "serpentine":
+            pts = [(x * 100.0, y * 100.0) for y in range(8) for x in (range(8) if y % 2 == 0 else range(7, -1, -1))]
+            sizes = 100.0
+        elif layout == "staggered":
+            pts = [(x * 100.0 + (50.0 if y % 2 else 0.0), y * 100.0) for y in range(8) for x in range(8)]
+            sizes = 100.0
+        else:  # a 250 µm grid and, touching it on the right, a 100 µm one (two Exposures)
+            pts = [(x * 250.0, y * 250.0) for y in range(4) for x in range(4)] +                   [(925.0 + x * 100.0, -75.0 + y * 100.0) for y in range(9) for x in range(4)]
+            sizes = [250.0] * 16 + [100.0] * 36
+        pts = np.asarray(pts)
+        c = field_color_indices(pts, sizes)
+        sz = np.broadcast_to(np.asarray(sizes, float), (len(pts),))
+        d = np.linalg.norm(pts[:, None] - pts[None], axis=2) / np.maximum(sz[:, None], sz[None])
+        i, j = np.nonzero((d > 0) & (d < 1.5))  # touching, diagonals too
+        from easyebl.litho.module.view import _FIELD_D
+
+        same, dist = c[i] == c[j], _FIELD_D[c[i], c[j]]
+        assert not same.any() and dist.min() > 0.12  # far apart, not just different entries
+
+    def test_better_than_cycling_in_run_order(self):
+        """The old way (field n: colour n mod 10) put the same or near colours next to each other."""
+        from easyebl.litho.module.view import _FIELD_D, field_color_indices
+
+        pts = np.asarray([(x * 100.0, y * 100.0) for y in range(10) for x in range(10)])  # raster, 10 a row
+        new = self._rings(pts, field_color_indices(pts, 100.0), 0.0, 150.0)
+        old = self._rings(pts, np.arange(len(pts)) % 10, 0.0, 150.0)
+        assert not new[0].any() and old[0].any()
+        assert new[1].min() > 2 * min(old[1].min(), 0.06)

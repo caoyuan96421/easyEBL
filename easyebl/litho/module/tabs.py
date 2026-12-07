@@ -10,11 +10,23 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..schedule import (FIXED_STEPS, KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting,
                         Exposure, FieldSetting, Operation, dose_readout, format_duration, written_point)
+from ..writer import ORDERS
 
 __all__ = ["PositionsHub", "ChipEditor", "ScheduleTab", "OpEditor", "cap", "capitalize_texts"]
 
 STATE_COLORS = {"pending": None, "running": "#fd4", "waiting": "#f6f", "done": "#5c5", "skipped": "#999",
                 "failed": "#f55", "aborted": "#f95"}
+#: the tooltip of each writing order (writer.ORDERS)
+ORDER_TIPS = {
+    "least_travel": "from the field centre, always the nearest shape next (from where the beam left the last "
+                    "one to where the next starts): the shortest blanked jumps",
+    "as_is": "the order of the shapes in the GDS file",
+    "y": "rows from bottom to top (a row: the typical shape's height), back and forth across",
+    "size": "dots, then lines, then areas, each from small to large (shapes of about the same size: least "
+            "travel among them)",
+    "dose": "dose factor from low to high (the shapes of one dose factor: least travel among them)",
+    "layer": "GDS layer from low to high (the shapes of one layer: least travel among them)",
+}
 STATE_MARK = {"pending": "", "running": "▶ ", "waiting": "⚠ ", "done": "✓ ", "skipped": "– ", "failed": "✗ ",
               "aborted": "■ "}
 
@@ -1038,6 +1050,15 @@ class OpEditor(QtWidgets.QWidget):
         co.setChecked(op.cell_origin)
         co.toggled.connect(lambda on: self._set("cell_origin", bool(on)))
         f.addRow(co)
+        if op.path:
+            self.order = QtWidgets.QComboBox()
+            for mode, label in ORDERS.items():
+                self.order.addItem(label, mode)
+                self.order.setItemData(self.order.count() - 1, ORDER_TIPS[mode], QtCore.Qt.ToolTipRole)
+            self.order.setCurrentIndex(max(0, self.order.findData(op.order)))
+            self.order.setToolTip("the order the shapes of each field are written in")
+            self.order.currentIndexChanged.connect(lambda _: self._set("order", self.order.currentData()))
+            f.addRow("Writing order", self.order)
         self.info = QtWidgets.QLabel()
         self.info.setWordWrap(True)
         self.info.setStyleSheet("color:#9aa")

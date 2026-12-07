@@ -67,7 +67,7 @@ window of the program, which runs in the foreground:
     **Corrected View**, Advanced…;
   - *EDS*: the electron-image tools Pan, Point, Rectangle, Ellipse, Line, Map area;
   - *Lithography*: Zoom to pattern, Move pattern, Move stage, Show Stage, Color by Field, Color by
-    Dose, Writing order, Show dots.
+    Dose, Simulate write, Show dots.
 * **Left – the microscope**: *Column* (one setting per line: Acceleration with HV ON / OFF,
   Magnification, Focus (WD), Stigmation X and Y, Beam Preset… and Auto Gun Alignment; under the
   *Advanced* rollout coarse / fine focus, contrast / brightness, scan, detector, beam coarse / fine
@@ -510,17 +510,36 @@ image*).  It shows:
   it, and the selected step's fields drawn thicker (in the same colours); the whole GDS – every layer, also shapes in no
   field such as markers placed in the top cell itself – is drawn gray underneath, so what the
   Exposure does not write stays gray;
-- with the toolbar's drawing modes: the patterns **coloured by field** or **by dose factor** (the
+- with the toolbar's drawing modes: the patterns **coloured by field** (10 colours picked to look as
+  different as possible; each field, in the run order, gets the one most different from its
+  neighbours' – the fields around it, diagonals too, the nearest counting most – so touching fields never
+  share a colour; the same colour in the written fills and in Simulate write) or **by dose factor** (the
   viridis colour map from the lowest to the highest factor, its **colour bar** with labelled ticks on
-  the plot's right edge; dose 0 gray), the **writing order** (the
-  fields numbered in turn, ▲ the first, and dotted lines through the shapes of each field in the
-  order they are written) and the **shots** themselves (*Show dots*: filled circles 10 nm across,
+  the plot's right edge; dose 0 gray) and the **shots** themselves (*Show dots*: filled circles 10 nm across,
   shown by themselves while the plot is zoomed in to 10 × 10 µm or less and hidden above; the points
-  of the compiled job – the schedule's vector-scan settings, the dwell at the reference beam current
-  in force for the Exposure, 100 pA if none – that get beam time, so zero-dose points are left out;
-  the first time Show dots goes on, every field is compiled once with a progress dialog (Cancel turns
-  Show dots off) and the shots are kept in memory – panning and zooming only pick the shots in view,
-  nothing is compiled again until the fields change; above 400 000 in view every n-th is drawn);
+  of the compiled job – the dwell at the reference beam current in force for the Exposure (100 pA if
+  none), each shape at its whole-sample step on the same grid – that get beam time, so zero-dose
+  shapes are left out; worked out for the region shown only, each time it changes (only the shapes
+  there, a large pad only its points in view – nothing of the whole GDS is compiled or kept, so a
+  GDS of billions of shots costs no memory; a few tens of ms per redraw); above 400 000 in view every
+  n-th is drawn);
+- **Simulate write** (toolbar): a dummy write on the plot, shape by shape, in the order the run
+  writes – the Exposure steps in turn, each step's fields in the planned writing order (the Global
+  Align field first), and in a field its shapes in the Exposure's writing order.  Each shape takes its own
+  writing time (an area: area × dose ÷ beam current, a line: length × line dose ÷ current, a dot:
+  its dwell – × its dose factor; dose-0 shapes are skipped), sped up by the button's arrow menu (1×,
+  10×, 100× (default), 1000× the writing time).  When it starts the plot is zoomed to the pattern
+  and frozen: the shapes to be written are taken off (the gray GDS, markers, fields and stage
+  positions stay), the plot is drawn once into a frame buffer over it – which takes the mouse, so
+  no panning or zooming – and the shapes are added back into that buffer as they are written, in
+  the plot's colour mode (areas outlined and filled, lines and dots drawn), at about 60 frames per
+  second; each frame paints only the new shapes and updates only where they are (well under a
+  millisecond on a GDS of 77 000 shapes).  The shape being written is outlined red; the status bar
+  shows the step, field k / n, shape j / m and the writing time so far.  No shots are compiled, so a
+  large GDS plays at once; stage moves, jumps and settling are not shown, nor the live stage.
+  Pressing the button again stops it at once; what is painted stays until the plot is clicked,
+  scrolled, resized or changed, then the plot is back (a resize while it plays: drawn again).
+  Nothing goes to the DAQ or the stage, and it is off (and stopped) during a run;
 - the **sample stage**: the mount as a thin grey circle, centred where it is under the beam – stage
   (60 mm, 25 mm).  A click on *Show Stage* (toolbar; pressed while a stage is shown) opens its menu:
   *No stage*, the configured stages, *Sample stages…*; *Stage → Sample stages…* also configures the
@@ -530,6 +549,23 @@ image*).  It shows:
 - the alignment markers (Global: magenta, Local: cyan);
 - the named stage positions, and the stage with its current field of view: the full deflection
   field (green) and, when the SEM imaging window scans a reduced or shifted area, that area (red).
+
+**Drawing a large GDS.** The GDS is read once and kept in memory; panning and zooming never read it
+again.  The static drawing – the gray GDS outlines, the patterns (plain, by field, by dose, the
+selected step's) and the written fills – is not painted by Qt on every repaint: a **frame buffer**
+draws it into one image of the view with numpy, its work split over threads (Qt's own painting
+from Python runs on one core).  Only the parts in view are drawn (the outlines are kept sorted by
+place in chunks), each segment clipped to the view and drawn about one point per pixel, the fills by
+a scan-line fill with a pixel as the step.  While the plot pans or zooms, the last image is moved /
+scaled at once and the sharp one replaces it as soon as it is drawn, in the background; other
+repaints (the stage, the field of view, a hover) only copy the image.  On a GDS of 77 000 shapes
+(620 000 outline segments) an image takes about 40 ms for the whole pattern and a few ms zoomed in,
+and a pan / zoom step about 20 ms (it was about 0.3 s).  Lines are 1 px wide (the selected step's
+3 px) and not antialiased, as before; a shape smaller than a pixel is a pixel.
+
+**Zoom to pattern** (toolbar) fits the plot to what is written – every field's shapes with a dose –
+and the alignment markers; the gray GDS around them (dose 0, outside the fields) and the stage
+positions are left out (nothing written and no marker: Zoom to all).
 
 Right click on the plot (or *Stage → Move stage…*): **Move stage…** to the clicked position, to a
 Global / Local marker of a chosen chip, or to a stage position – in X / Y only: Z and the focus
@@ -773,6 +809,13 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
     Each top-level cell (the references placed by the top cell, array elements included) is one
     field; its centre is the cell's bounding-box centre, or (checkbox) the cell's origin.
+    **Writing order** (combo box, the shapes in each field): *Least travel* (default – from the field
+    centre, always the nearest shape next, from where the beam left the last one to where the next
+    starts: the shortest blanked jumps, about 1.5 s to order 77 000 shapes), *As in file* (the GDS
+    order), *By Y position (CCS)* (rows from bottom to top, a row the typical shape's height, back and
+    forth across), *By size* (dots, lines, then areas from small to large), *By dose factor* (low to
+    high) and *By layer* (low to high); in the last three, shapes alike are written in least travel.
+    The run, Simulate write and the write-progress fill all follow it.
     Dose and **nominal** point step (GDS dose factors multiply the dwell; the step written is scaled from
     the nominal one, see *Output rate* below).  **The dose factor comes
     from the datatype, decided layer by layer** (no setting; the editor shows it per layer): a layer
@@ -926,7 +969,7 @@ handle sharing, lag handling, dose quantisation).
 | **HAL** | One hardware‑timed stream at a time per device; exclusive **lease** with preemption of the live image; per‑module handles; exclusive claims for relays and other resources; automatic **blank + park** after every stream, including errors and aborts; voltage, rate and channel validation; event listeners for GUIs. |
 | **Imaging** | Pixel staircase with configurable **pre‑line** (overscan ramp or hold, optionally blanked), **flyback** (linear/cosine/step, blanked by default), frame settle, bidirectional scans, scan rotation, frame averaging, per‑pixel settle discard, fractional **lag compensation**, live rows, sync marker lines for EDS. |
 | **Alignment** | Sub‑pixel normalised cross‑correlation; cross/square/image templates; **bidirectional averaging** cancels deflection/video lag (the lag is reported as a health check); translation/rigid/similarity/affine fits; rejection of weak or inconsistent marks. |
-| **Vector litho** | Grid‑aligned raster fill (even–odd, so holes and keyhole polygons work), serpentine or unidirectional fill along x or y; single‑pass lines; dots; blanked jumps with distance‑dependent settle; step‑and‑blank mode; **blanker‑delay compensation**; dose **error diffusion**; streaming in chunks; abort. |
+| **Vector litho** | Grid‑aligned raster fill (even–odd, so holes and keyhole polygons work), serpentine or unidirectional fill along x or y; single‑pass lines; dots; blanked jumps with distance‑dependent settle; step‑and‑blank mode; **blanker‑delay compensation**; dose **error diffusion**; streaming in chunks; abort. **Compiling** a field: every polygon's scan-line runs worked out at once (numpy, no point yet), then the points, the transform, the whole samples and the field check in pieces of 8192 points; a field of a million points or more on **worker processes** (half the logical CPUs – the compile is bound by memory traffic) writing straight into shared memory, started when a run starts. A field of 20 000 polygons / 94 million points: about 2.5 s (it was about 100 s). |
 | **GDS** | Flattened hierarchy and arrays; layer/datatype filter; dose factor from the **datatype, per layer** (datatype 0 only: uniform; else datatype / 1000; written back the same way); paths become polygons. |
 | **Dose utility** | Area/line/dot dose ↔ dwell, step from field and points, DAC resolution, clock quantisation, write time, plus warnings. |
 

@@ -166,7 +166,7 @@ class MarkRequest:
 
 
 def params_for_dwell(dwell_s: float, step_um: float, settings=None, rate: float | None = None,
-                     min_samples: int = 1) -> ExposureParameters:
+                     min_samples: int = 1, order: str | None = None) -> ExposureParameters:
     """Exposure parameters giving *dwell_s* per point (areas and lines at *step_um*, dots) × dose factor.
     *rate*: the DAC's sample rate – the dwell rounded to whole samples, the step scaled to keep the dose
     (*step_um* only nominal; see :class:`~easyebl.litho.writer.ExposureParameters`)."""
@@ -176,19 +176,22 @@ def params_for_dwell(dwell_s: float, step_um: float, settings=None, rate: float 
                            dot_dose_fC=dosemod.dot_dose_fC(dwell_s, i), area_step_um=step_um, line_step_um=step_um,
                            sample_rate=rate, min_samples=int(min_samples))
     if settings is not None:
-        p.fill_direction, p.serpentine, p.order = settings.fill_direction, settings.serpentine, settings.order
+        p.fill_direction, p.serpentine = settings.fill_direction, settings.serpentine
+    if order is not None:
+        p.order = order
     return p
 
 
 def params_for_dose(dose_uC_cm2: float, step_um: float, current_a: float, settings=None, rate: float | None = None,
-                    min_samples: int = 1) -> ExposureParameters:
+                    min_samples: int = 1, order: str | None = None) -> ExposureParameters:
     """Exposure parameters of an area dose at the nominal *step_um* and beam current *current_a*: every
     point (areas, lines, dots) gets the area dwell ``dose · step² / I`` × the dose factor – with *rate*
-    rounded to whole samples and the step scaled to keep the dose."""
+    rounded to whole samples and the step scaled to keep the dose.  *order*: the shapes' writing order
+    (an Exposure's; None: the default)."""
     if not current_a or current_a <= 0:
         raise ScheduleError("the beam current is 0: no dwell")
     return params_for_dwell(dosemod.area_dwell_s(float(dose_uC_cm2), float(step_um), float(current_a)),
-                            step_um, settings, rate, min_samples)
+                            step_um, settings, rate, min_samples, order)
 
 
 class LithoHardware:
@@ -1541,7 +1544,8 @@ class ScheduleRunner:
                 raise ScheduleError("no beam current: measure it (Measure beam current) or type it in a skipped "
                                     "Measure beam current step")
             params = params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, self.current_pa * 1e-12,
-                                     self.schedule.settings, settings.rate, settings.min_point_samples)
+                                     self.schedule.settings, settings.rate, settings.min_point_samples,
+                                     getattr(op, "order", None))
             step, dw, ns = params.area_point()
             self.log(f"step {i + 1}: {op.dose_uC_cm2:g} µC/cm² at {self.current_pa:.4g} pA: dwell "
                      f"{dw * 1e6:.4g} µs/point ({ns} samples at {settings.rate / 1e6:.4g} MS/s), point step "

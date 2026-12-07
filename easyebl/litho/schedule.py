@@ -46,7 +46,7 @@ from . import dose as dosemod
 from .beamcal import BeamCalConfig
 from .coords import S3000_AXES, ChipTransform, FieldMap, StageAxes, check_field, stage_rotation
 from .gds import dose_summary, dose_warnings, encoded_layers, load_library, pattern_from_cell
-from .geometry import Dot, Pattern, Polyline, clip_pattern, rectangle, with_dose_factor
+from .geometry import Dot, Pattern, Polyline, clip_pattern, element_sizes, rectangle, with_dose_factor
 from .height import ChipHeight
 
 __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
@@ -128,6 +128,7 @@ class PatternLibrary:
         self._encoded: dict = {}
         self._cells: dict = {}
         self._fields: dict = {}
+        self._placed: dict = {}  # a cell's pattern through a placement (a field of a large GDS: kept)
         self.generation = 0  # counts forget / clear: patterns kept elsewhere from before are stale
 
     def library(self, path: str):
@@ -188,7 +189,13 @@ class PatternLibrary:
             pat.source = spec.path
             self._cells[key] = pat
         if not spec.placement.is_identity():
-            return pat.transformed(spec.placement)
+            pk = key + (tuple(np.round(np.asarray(spec.placement.matrix, float).ravel(), 12)),)
+            placed = self._placed.get(pk)
+            if placed is None:
+                if len(self._placed) > 2048:
+                    self._placed.clear()
+                placed = self._placed[pk] = pat.transformed(spec.placement)
+            pat = placed
         return Pattern(list(pat.elements), pat.name, pat.source)
 
     def cached_fields(self, key, make):
@@ -202,7 +209,7 @@ class PatternLibrary:
         self._libs.pop(key, None)
         self._encoded.pop(key, None)
         self.generation += 1
-        for d in (self._cells, self._fields):
+        for d in (self._cells, self._fields, self._placed):
             for k in [k for k in d if k[0] == key]:
                 del d[k]
 
@@ -212,6 +219,7 @@ class PatternLibrary:
         self._encoded.clear()
         self._cells.clear()
         self._fields.clear()
+        self._placed.clear()
 
 
 # ====================================================================== chips
@@ -439,6 +447,7 @@ class Exposure(Operation):
     cell_origin: bool = False  # field centre = the cell's origin (else its bounding-box centre)
     dose_uC_cm2: float = 300.0  # area dose (× the GDS dose factor); dwell = dose · step² / beam current
     step_nm: float = 20.0  # point spacing (area fill and lines)
+    order: str = "least_travel"  # the shapes' writing order in each field (writer.ORDERS)
     global_align: bool = False
     global_markers: list = field(default_factory=list)  # 2–4 CCS points, inside one field
     local_align: bool = False
@@ -468,6 +477,12 @@ class Exposure(Operation):
         self.global_markers = [_xy(m) for m in self.global_markers]
         self.local_markers = [_xy(m) for m in self.local_markers]
         self.layers = _layers_from(self.layers)
+        from .writer import order_mode
+
+        try:
+            self.order = order_mode(str(self.order))
+        except ValueError as e:
+            raise ScheduleError(str(e)) from e
         if not self.dose_uC_cm2 > 0 or not self.step_nm > 0:
             raise ScheduleError("dose and step must be positive")
         if not self.align_tolerance_um > 0:
@@ -903,7 +918,7 @@ def find_beamcal(beamcals, condition):
 class ScheduleSettings:
     fill_direction: str = "x"
     serpentine: bool = False
-    order: str = "as_is"
+    order: str = "least_travel"  # unused (each Exposure has its own order); kept for older files
     on_out_of_field: str = "ask"  # ask (skip the field or abort) | skip | abort
     max_z_change_um: float = 2000.0  # a stage Z move (to a stage position) larger than this fails
 
@@ -1146,13 +1161,19 @@ def exposure_points(pattern, step_um: float) -> float:
     """The pattern's exposure points weighted by their dose factors: area / step² of a polygon, length
     / step of a line, 1 of a dot – times its dose factor.  Its beam time is this × the base dwell
     (no settling, flyback or blanking)."""
+    return float(exposure_point_weights(pattern, step_um).sum())
+
+
+def exposure_point_weights(pattern, step_um: float) -> np.ndarray:
+    """:func:`exposure_points` of each element of *pattern* (in its order)."""
+    els = list(pattern)
+    if not els:
+        return np.zeros(0)
     st = float(step_um)
-    n = 0.0
-    for e in pattern:
-        k = e.kind
-        w = e.area / (st * st) if k == "area" else e.length / st if k == "line" else 1.0
-        n += float(e.dose_factor) * w
-    return n
+    size = element_sizes(els)
+    kind = np.array([e.kind for e in els])
+    per = np.where(kind == "area", 1.0 / (st * st), np.where(kind == "line", 1.0 / st, 1.0))
+    return size * per * np.fromiter((float(e.dose_factor) for e in els), float, len(els))
 
 
 def exposure_dose_factors(op, library, flds=None) -> set:

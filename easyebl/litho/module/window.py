@@ -30,6 +30,7 @@ from .dialogs import FieldCalSetupDialog, FieldSizesDialog, MoveFieldsDialog, Mo
 from .fieldcal_window import FieldCalWindow
 from .hardware import GuiBridge
 from .tabs import PositionsHub, ScheduleTab, _idx
+from .simulate import SPEEDS as SIM_SPEEDS
 from .view import StageView, snap_targets
 
 __all__ = ["LithoWindow"]
@@ -41,6 +42,17 @@ GDS_FILTER = "GDSII (*.gds *.gds2 *.gdsii);;All files (*)"
 class _RunSignals(QtCore.QObject):
     event = QtCore.Signal(str, object)
     progress = QtCore.Signal(float)
+
+
+def _set_text(label, text: str) -> None:
+    """Only on a change (the status is refreshed twice a second: no needless relayout)."""
+    if label.text() != text:
+        label.setText(text)
+
+
+def _set_style(label, style: str) -> None:
+    if label.styleSheet() != style:
+        label.setStyleSheet(style)
 
 
 class LithoWindow(QtWidgets.QMainWindow):
@@ -88,7 +100,6 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.view.contextRequested.connect(self._context_menu)
         self.view.markerPicked.connect(self._marker_picked)
         self.view.pickCancelled.connect(self._pick_cancelled)
-        self.view.dotsCancelled.connect(lambda: self.a_dots.setChecked(False))  # the shots not compiled
         self._picking = None  # marker picking on the plot: {op, kind, k, n}
         self.setCentralWidget(self.view)
 
@@ -139,7 +150,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         ed.reloadGdsRequested.connect(self.reload_pattern_for_selected)
         ed.pickMarkersRequested.connect(lambda kind, k: self.pick_markers(kind, k))
         self.tab_schedule.changed.connect(self._schedule_edited)
-        self.tab_schedule.selectionChanged.connect(lambda i: self._replan_soon())
+        self.tab_schedule.selectionChanged.connect(self._selection_changed)
         self.tab_schedule.runRequested.connect(self.run)
         self.tab_schedule.pauseRequested.connect(self.pause)
         self.tab_schedule.abortRequested.connect(self.abort)
@@ -176,6 +187,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._replan_timer.setInterval(120)
         self._replan_timer.timeout.connect(self.replan)
         self._timer = QtCore.QTimer(self)
+        self._live_key = None  # what the plot shows of the stage, the FoV and the scan (_tick)
         self._timer.timeout.connect(self._tick)
         self._timer.start(500)
         self.set_schedule(self.schedule)
@@ -272,7 +284,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                 (a.toggled if checkable else a.triggered).connect(fn if checkable else (lambda _=False: fn()))
             return a
 
-        self.a_zoom_pattern = act("zoom_pattern", "Zoom to pattern", "zoom the plot to the patterns",
+        self.a_zoom_pattern = act("zoom_pattern", "Zoom to pattern", "zoom the plot to what is written and the alignment markers",
                                   self.view.zoom_pattern)
         self.a_move_pattern = act("move_pattern", "Move pattern", "move the selected chip's pattern (its CCS) on "
                                   "the stage (Ctrl+M)", lambda: self.move_chip_dialog())
@@ -291,13 +303,47 @@ class LithoWindow(QtWidgets.QMainWindow):
                                  lambda on: self._color_mode("field", on), True)
         self.a_color_dose = act("color_dose", "Color by Dose", "the patterns coloured by their dose factor (from the "
                                 "GDS: the Exposure's dose source)", lambda on: self._color_mode("dose", on), True)
-        self.a_order = act("order", "Writing order", "the fields in the order they are written (numbers), and "
-                           "the shapes in each field", lambda on: self.view.set_modes(order=on), True)
+        self.a_simulate = act("simulate", "Simulate write", "a dummy write on the plot, shape by shape in the "
+                              "order the run writes (the fields in turn, each field's shapes in the writer's order): "
+                              "each shape takes its writing time ÷ the speed (the arrow: 1× … 1000×); the plot zoomed to the "
+                              "pattern and frozen, the shapes added back as they are written (the one being written "
+                              "red); press again to stop, click the plot to go back. Nothing is sent to the hardware",
+                              self._simulate, True)
+        self.sim_menu = QtWidgets.QMenu(self)
+        self.sim_speeds = QtGui.QActionGroup(self)
+        for sp in SIM_SPEEDS:
+            a = self.sim_menu.addAction(f"{sp}× the writing time")
+            a.setCheckable(True)
+            a.setChecked(sp == self.view.simulator.speed)
+            a.triggered.connect(lambda _=False, sp=sp: self._sim_speed(sp))
+            self.sim_speeds.addAction(a)
+        self.a_simulate.setMenu(self.sim_menu)
+        tb.widgetForAction(self.a_simulate).setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        self.view.simulator.status.connect(self._sim_status)
+        self.view.simulator.finished.connect(lambda _stopped: self._sim_ended())
         self.a_dots = act("dots", "Show dots", "the shots (10 nm filled circles, from the compiled job at the reference beam current), "
                           "compiled once (progress dialog) and kept in memory; shown while the plot is zoomed in to "
                           "10 × 10 µm or less and hidden above",
                           lambda on: self.view.set_modes(dots=on), True)
-        self.field_actions = list(self.field_actions) + [self.a_move_pattern]
+        self.field_actions = list(self.field_actions) + [self.a_move_pattern, self.a_simulate]
+
+    # ---------------------------------------------------------------- simulate write
+    def _simulate(self, on: bool) -> None:
+        if on and not self.view.sim_fields:
+            self.replan()
+        self.view.simulate(on)
+
+    def _sim_speed(self, speed: int) -> None:
+        self.view.simulator.speed = int(speed)
+
+    def _sim_status(self, text: str) -> None:
+        if not self._running_ui:
+            self.l_run.setText(text)
+
+    def _sim_ended(self) -> None:
+        self.a_simulate.blockSignals(True)
+        self.a_simulate.setChecked(False)
+        self.a_simulate.blockSignals(False)
 
     def _color_mode(self, mode: str, on: bool) -> None:
         other = self.a_color_dose if mode == "field" else self.a_color_field
@@ -381,61 +427,66 @@ class LithoWindow(QtWidgets.QMainWindow):
         name = self._selected_chip()
         g = self.chips.get(name)
         if not name:
-            self.l_global.setText("Chip: none")
-            self.l_global.setStyleSheet("color:#9aa")
+            _set_text(self.l_global, "Chip: none")
+            _set_style(self.l_global, "color:#9aa")
         elif g is None:
-            self.l_global.setText(f"Chip {name}: nominal (no Global Align)")
-            self.l_global.setStyleSheet("color:#9aa")
+            _set_text(self.l_global, f"Chip {name}: nominal (no Global Align)")
+            _set_style(self.l_global, "color:#9aa")
         else:
-            self.l_global.setText(f"Chip {name}: {g.describe(self.axes)}")
-            self.l_global.setStyleSheet("color:#5d5")
+            _set_text(self.l_global, f"Chip {name}: {g.describe(self.axes)}")
+            _set_style(self.l_global, "color:#5d5")
         sch = self._field_size()
         fs = field_size_of(sch, self.settings.field_sizes)
-        self.l_fs.setText(f"Field size {sch or 'none'} (selected)" + (f": ×{fs.magnification:g}, Z {self.z_cal():g} µm"
+        _set_text(self.l_fs, f"Field size {sch or 'none'} (selected)" + (f": ×{fs.magnification:g}, Z {self.z_cal():g} µm"
                                                                        if fs is not None else ""))
-        self.l_fs.setStyleSheet("" if fs is not None else "color:#fb4")
+        _set_style(self.l_fs, "" if fs is not None else "color:#fb4")
         wd = self._wd()
-        self.l_wd.setText("WD ?" if wd is None else f"WD {wd:.3f} mm")
-        self.l_wd.setStyleSheet("")
+        _set_text(self.l_wd, "WD ?" if wd is None else f"WD {wd:.3f} mm")
+        _set_style(self.l_wd, "")
         # the calibrations of the schedule's field size (at its magnification, whatever the column's now)
         cond = (Condition(float(fs.magnification), getattr(self.hw, "last_preset", None), wd, fs.name)
                 if fs is not None else self.condition())
         bc = self.beamcal(cond)
         if bc is None:
-            self.l_beam.setText(f"Beam calibration: none for {cond.describe()}")
-            self.l_beam.setStyleSheet("color:#fb4" if self.settings.beamcals else "color:#9aa")
+            _set_text(self.l_beam, f"Beam calibration: none for {cond.describe()}")
+            _set_style(self.l_beam, "color:#fb4" if self.settings.beamcals else "color:#9aa")
         else:
-            self.l_beam.setText(f"Beam calibration: {bc.describe()}")
-            self.l_beam.setStyleSheet("color:#5d5")
+            _set_text(self.l_beam, f"Beam calibration: {bc.describe()}")
+            _set_style(self.l_beam, "color:#5d5")
         cal = self.calibration
         if cal is None:
-            self.l_cal.setText(f"Field calibration: none for {sch or 'no field size'}")
-            self.l_cal.setStyleSheet("color:#9aa")
+            _set_text(self.l_cal, f"Field calibration: none for {sch or 'no field size'}")
+            _set_style(self.l_cal, "color:#9aa")
         elif cal.valid_for(cond):
-            self.l_cal.setText(f"Field calibration: {cal.describe(self.axes)}")
-            self.l_cal.setStyleSheet("color:#5d5")
+            _set_text(self.l_cal, f"Field calibration: {cal.describe(self.axes)}")
+            _set_style(self.l_cal, "color:#5d5")
         else:
-            self.l_cal.setText(f"Field calibration: for {cal.condition.describe()}, not {cond.describe()}")
-            self.l_cal.setStyleSheet("color:#fb4")
-        self.l_field_tr.setText("Last field: " + ("–" if self.last_map is None else self.last_map.describe()))
-        self.l_field.setText(f"field {self._field():.4g} µm")
+            _set_text(self.l_cal, f"Field calibration: for {cal.condition.describe()}, not {cond.describe()}")
+            _set_style(self.l_cal, "color:#fb4")
+        _set_text(self.l_field_tr, "Last field: " + ("–" if self.last_map is None else self.last_map.describe()))
+        _set_text(self.l_field, f"field {self._field():.4g} µm")
 
     def _tick(self):
         try:
             pos = self.hw.stage_position()
         except Exception:  # noqa: BLE001
             pos = None
-        self.l_stage.setText("stage ?" if pos is None else f"stage ({pos[0]:.1f}, {pos[1]:.1f}) µm")
-        self.view.set_stage(pos)
+        _set_text(self.l_stage, "stage ?" if pos is None else f"stage ({pos[0]:.1f}, {pos[1]:.1f}) µm")
         b, exact = self.fov_stage_to_beam()
         binv = np.linalg.inv(b)
         field = self._field()
-        self.view.set_fov(pos, field, binv, inferred=not exact)
         try:
             area = self.hw.scan_area()
         except Exception:  # noqa: BLE001
             area = None
-        self.view.set_scan(pos, area, field, binv, inferred=not exact)
+        # the plot only when something drawn changed (a redraw paints every pattern again)
+        key = (None if pos is None else tuple(np.round(np.asarray(pos, float)[:2], 2)), field,
+               tuple(np.round(binv, 9).ravel()), bool(exact), repr(area))
+        if key != self._live_key:
+            self._live_key = key
+            self.view.set_stage(pos)
+            self.view.set_fov(pos, field, binv, inferred=not exact)
+            self.view.set_scan(pos, area, field, binv, inferred=not exact)
         self._update_status()
 
     def condition(self) -> Condition:
@@ -573,6 +624,15 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.modified = True
         self._title()
         self._replan_soon()
+
+    def _selection_changed(self, i: int) -> None:
+        """Another step selected: only its fields highlighted (nothing planned again); a schedule not
+        planned yet is planned."""
+        if not self.plans:
+            self._replan_soon()
+            return
+        self.view.set_selected(i if i >= 0 else None)
+        self._update_status()
 
     def _replan_soon(self):
         self._replan_timer.start()
@@ -1162,6 +1222,13 @@ class LithoWindow(QtWidgets.QMainWindow):
     def _set_running_ui(self, on: bool):
         self._running_ui = on
         self._set_run_lock("run" if on else "")
+        if on and self.view.sim_layer is not None:
+            self.view.simulator.stop()  # a real run: the simulation ends, the plot is live again
+            self.view.simulator.clear()
+        if on:
+            from ..parallel import warm
+
+            warm()  # the compile's worker processes started now, not at the first large field
         if on and self._picking is not None:
             self.stop_pick()
         self.tab_schedule.set_running(on)
@@ -1683,6 +1750,7 @@ class LithoWindow(QtWidgets.QMainWindow):
             ev.ignore()
             return
         self._timer.stop()
+        self.view.simulator.shutdown()
         close = getattr(self.hw, "close", None)
         if close is not None:
             close()
