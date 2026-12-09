@@ -191,7 +191,9 @@ class GdsFile:
         dt = np.concatenate([s.datatype for s in own.values()]) if own else np.zeros(0, np.int32)
         encoded = frozenset(int(v) for v in np.unique(lay[dt != 0]))
         own = {k: _with_dose(s, encoded) for k, s in own.items()}
-        return cls(own, refs, tops, encoded)
+        gf = cls(own, refs, tops, encoded)
+        gf.pair_counts()  # (counted while reading – a background read: not on the GUI thread later)
+        return gf
 
     def flat(self, name: str, layers=None) -> Shapes:
         """Cell *name* flattened (its own shapes, then every reference's in turn), the layers *layers*
@@ -227,6 +229,24 @@ class GdsFile:
             return np.zeros(0, np.int32), np.zeros(0, np.int32)
         return (np.concatenate([s.layer for s in self.cells.values()]),
                 np.concatenate([s.datatype for s in self.cells.values()]))
+
+    def pair_counts(self) -> tuple:
+        """((P, 2) the (layer, datatype) pairs of the file, (P,) how many shapes each – per cell
+        definition), counted once and kept."""
+        hit = getattr(self, "_pair_counts", None)
+        if hit is None:
+            hit = self._pair_counts = _count_pairs(*self.pairs())
+        return hit
+
+
+def _count_pairs(lay, dt) -> tuple:
+    """((P, 2) distinct (layer, datatype) pairs in order, (P,) their counts): one 1-D unique of a
+    combined key (a row-wise unique of millions of shapes takes seconds)."""
+    if not len(lay):
+        return np.zeros((0, 2), np.int64), np.zeros(0, np.int64)
+    key = (np.asarray(lay, np.int64) << 32) + (np.asarray(dt, np.int64) + 2 ** 31)  # (sorts as the pairs)
+    u, c = np.unique(key, return_counts=True)
+    return np.column_stack([u >> 32, (u & 0xFFFFFFFF) - 2 ** 31]), c
 
 
 def _tiled(s: Shapes, offsets: np.ndarray) -> Shapes:
@@ -270,9 +290,7 @@ def dose_summary(lib, layers: Iterable | None = None) -> dict:
     encoded layer}} of the layers kept by *layers* (None: all) – counted per cell definition."""
     layers = list(layers) if layers is not None else None
     enc = encoded_layers(lib)
-    lay, dt = _shapes_ld(lib)
-    pairs, counts = np.unique(np.column_stack([lay, dt]).astype(np.int64), axis=0, return_counts=True) \
-        if len(lay) else (np.zeros((0, 2), np.int64), np.zeros(0, np.int64))
+    pairs, counts = lib.pair_counts() if isinstance(lib, GdsFile) else _count_pairs(*_shapes_ld(lib))
     out: dict = {}
     for (l, d), c in zip(pairs.tolist(), counts.tolist()):
         if not _layer_ok(l, d, layers):

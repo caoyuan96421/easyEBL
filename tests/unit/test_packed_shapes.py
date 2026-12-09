@@ -237,3 +237,31 @@ def test_boundary_of_occupied_cells():
     assert len(seg) == 4  # each side one segment
     assert sorted(map(tuple, np.round(seg.reshape(-1, 2), 9))) == sorted(
         [(12, 22), (18, 22), (12, 26), (18, 26), (12, 22), (12, 26), (18, 22), (18, 26)])
+
+
+def test_pairs_counted_once_and_as_a_row_unique():
+    from easyebl.litho.gds import _count_pairs
+
+    rng = np.random.default_rng(3)
+    lay = rng.integers(0, 5, 2000)
+    dt = rng.integers(-3, 70000, 2000) % 7 * 1000
+    pairs, counts = _count_pairs(lay, dt)
+    want, wc = np.unique(np.column_stack([lay, dt]), axis=0, return_counts=True)
+    np.testing.assert_array_equal(pairs, want)
+    np.testing.assert_array_equal(counts, wc)
+    p, c = _count_pairs(np.array([1, 1]), np.array([-5, 3]))
+    assert p.tolist() == [[1, -5], [1, 3]] and c.tolist() == [1, 1]
+
+
+def test_field_checks_kept_for_the_same_shapes():
+    from easyebl.litho.coords import FieldMap
+    from easyebl.litho.schedule import PatternLibrary, _field_checks
+
+    lib = PatternLibrary()
+    pat = Pattern(_lattice(10))
+    fm = FieldMap()
+    a = _field_checks(lib, pat, fm, 50.0, 0.02)
+    assert _field_checks(lib, Pattern(pat.elements), fm, 50.0, 0.02) is a  # the same shapes: kept
+    assert _field_checks(lib, pat, FieldMap(shift=(1.0, 0.0)), 50.0, 0.02) is not a  # another map
+    b = _field_checks(lib, pat, fm, 50.0, 0.04)
+    assert b[1] == pytest.approx(a[1] / 4) and b[2] == a[2] and b[3] == a[3] == (100, 0, 0)

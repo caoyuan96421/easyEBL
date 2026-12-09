@@ -37,6 +37,7 @@ import json
 import os
 import re
 import threading
+import weakref
 from typing import ClassVar
 
 import numpy as np
@@ -54,7 +55,7 @@ __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep
            "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
            "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration",
-           "exposure_dose_factors", "written_dose_factors", "written_point", "step_problem", "field_pattern",
+           "exposure_dose_factors", "written_dose_factors", "written_counts", "written_point", "step_problem", "field_pattern",
            "clip_to_field", "MAGNIFICATIONS", "nearest_magnification", "op_from_dict", "find_beamcal",
            "FIXED_STEPS", "FieldSetting", "DEFAULT_FIELD_SIZE", "field_size_of", "calibration_problem", "beam_current_for",
            "faraday_problem"]
@@ -1215,6 +1216,14 @@ class FieldPlan:
     fov_check: object = None
     warnings: list = field(default_factory=list)
     points: float = 0.0  # exposure points × their dose factors (beam time = points · base dwell)
+    counts: tuple = (0, 0, 0)  # the polygons, lines and dots it writes (dose factor > 0)
+
+
+def written_counts(pattern) -> tuple:
+    """(polygons, lines, dots) of *pattern* that are written (dose factor > 0)."""
+    s = as_shapes(pattern)
+    c = np.bincount(s.kind[s.dose > 0], minlength=3) if len(s) else np.zeros(3, np.int64)
+    return int(c[0]), int(c[1]), int(c[2])
 
 
 def exposure_points(pattern, step_um: float) -> float:
@@ -1232,6 +1241,35 @@ def exposure_point_weights(pattern, step_um: float) -> np.ndarray:
     st = float(step_um)
     per = np.where(s.kind == 0, 1.0 / (st * st), np.where(s.kind == 1, 1.0 / st, 1.0))
     return s.sizes() * per * s.dose
+
+
+#: field checks kept by :func:`_field_checks` (per library)
+FIELD_CHECKS_KEPT = 256
+
+
+def _field_checks(library, pat, fmap, field_um: float, step_um: float) -> tuple:
+    """(:func:`~easyebl.litho.coords.check_field`, :func:`exposure_points`, :func:`written_dose_factors`,
+    :func:`written_counts`) of
+    a field's pattern *pat* – kept in *library* for a packed pattern (the same shapes: the library's
+    cached copy), the same field map, field size and step: an edit that moves no field (a dose, a
+    label, the order) plans a field of millions of shapes again in no time."""
+    els = getattr(pat, "elements", None)
+    key = None
+    if isinstance(els, Shapes):
+        key = (id(els), tuple(np.round(np.asarray(fmap.linear, float).ravel(), 12)),
+               tuple(np.round(np.asarray(fmap.shift, float).ravel(), 9)), id(fmap.beamcal), float(field_um),
+               float(step_um))
+        memo = library.__dict__.setdefault("_checks", {})
+        hit = memo.get(key)
+        if hit is not None and hit[0]() is els and hit[1] is fmap.beamcal:
+            return hit[2]
+    got = (check_field(pat, fmap, field_um), exposure_points(pat, step_um), written_dose_factors(pat),
+           written_counts(pat))
+    if key is not None:
+        if len(memo) >= FIELD_CHECKS_KEPT:
+            memo.clear()
+        memo[key] = (weakref.ref(els), fmap.beamcal, got)  # (weak: the shapes not kept alive by it)
+    return got
 
 
 def written_dose_factors(pattern) -> set:
@@ -1532,11 +1570,10 @@ def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, 
             fp.warnings.append("stage target below 0 (the stage refuses negative coordinates)")
         if not op.alignment_only and f.path:
             pat = field_pattern(f, op, library, fm, field_um)
-            fc = check_field(pat, fm, field_um)
+            fc, fp.points, doses, fp.counts = _field_checks(library, pat, fm, field_um, op.step_nm * 1e-3)
             fp.fov_check = fc
-            fp.points = exposure_points(pat, op.step_nm * 1e-3)
             sp.points += fp.points
-            sp.dose_factors.update(written_dose_factors(pat))
+            sp.dose_factors.update(doses)
             if not fc.ok:
                 fp.warnings.append("pattern outside the field of view: " + fc.message())
         sp.fields.append(fp)
