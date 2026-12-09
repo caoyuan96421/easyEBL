@@ -416,10 +416,19 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
     try:
         for k, ds in enumerate(shifts):
             check()
-            ended.append(hw.move_stage(float(pos[0] + ds[0]), float(pos[1] + ds[1])))
+            moved = hw.move_stage(float(pos[0] + ds[0]), float(pos[1] + ds[1]))
             if config.settle_s > 0:
                 time.sleep(config.settle_s)
             check()
+            # where the stage is now, just before the image: it may still close in on the target after
+            # reporting the move done (the S-3000: about 1 µm over a second), so the move's end is not it
+            read = getattr(hw, "read_stage", None)
+            if moved is not None and read is not None:
+                try:
+                    moved = read() or moved
+                except Exception:  # noqa: BLE001 - the move's end then
+                    pass
+            ended.append(moved)
             img, px = hw.capture_image(width, config.image_px, config.frames)
             pixel = px
             images.append(np.asarray(img, float))
@@ -461,8 +470,8 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
     if beamcal is not None:
         meas = np.atleast_2d(beamcal.linear_to_bcs(meas))
     if ended and all(e is not None for e in ended):
-        # where each move really ended (a move settles within 1 µm of its target): the stage shifts
-        # against the reference image's position
+        # where the stage really was for each image (read before it; a move settles within 1 µm of its
+        # target): the stage shifts against the reference image's position
         e = np.asarray(ended, float)
         shifts = e - e[0] + shifts[0]
     b, drift, res, dropped = fit_robust(shifts, meas, floor=0.5 * max(pixel))
