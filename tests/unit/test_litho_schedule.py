@@ -216,7 +216,7 @@ def test_one_way_approach_plan():
 
     from easyebl.microscope.stage import StageControl
 
-    st = SimpleNamespace(backlash_um=50.0)
+    st = SimpleNamespace(backlash_um=50.0, r_backlash_deg=0.0)
     plan_ = lambda t, c: StageControl.approach_plan(st, t, c)  # noqa: E731
     assert plan_({"X": 300.0}, {"X": 100.0}) == [{"X": 300.0}]
     assert plan_({"X": 300.0}, {"X": 280.0}) == [{"X": 250.0}, {"X": 300.0}]
