@@ -25,6 +25,7 @@ class FakeDevice:
         self.fail_on_write = None  # (k, error_code): raise DaqError on the k-th AO stream write
         self.ao_writes = 0
         self.max_prestart_queue = 0
+        self.gen_lag = 0  # samples written but not yet generated (a long, full output buffer)
         self.ao_written = []  # list of (2, n) arrays
         self.do_written = []
         self.static_ao = []
@@ -134,7 +135,7 @@ class _OutStream:
     @property
     def total_samp_per_chan_generated(self):
         _check()
-        return DEVICE.total - DEVICE.base if DEVICE.ao_running else 0
+        return max(0, DEVICE.total - DEVICE.base - DEVICE.gen_lag) if DEVICE.ao_running else 0
 
 
 class _InStream:

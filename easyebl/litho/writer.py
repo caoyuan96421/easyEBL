@@ -12,6 +12,7 @@ import numpy as np
 
 from ..core.calibration import FieldCalibration
 from ..core.transforms import AffineTransform
+from ..hal.priority import feeding_thread
 from . import dose as dosemod
 from .compiler import CompiledJob, CompileStats, RunTable, VectorScanCompiler, VectorScanSettings
 from .fill import line_points, raster_spans_arrays, span_points
@@ -436,10 +437,16 @@ class LithoWriter:
     ) -> ExposureReport:
         total = max(1, job.stats.total_samples)
         cb = (lambda n: progress(min(1.0, n / total))) if progress else None
+        # a long output buffer (the DAQ's litho_buffer_s): nothing changes during an exposure, so the host
+        # may run far ahead – a stall (the GUI busy) does not starve the output
+        buffer_s = getattr(getattr(self.handle, "config", None), "litho_buffer_s", None)
         t0 = time.perf_counter()
-        with self._external_scan():
-            res = self.handle.run_stream(job.settings.rate, job.chunks(), progress=cb, timeout=timeout)
-        return ExposureReport(job.stats, res.aborted, res.samples_written, time.perf_counter() - t0)
+        # this thread makes the samples (job.chunks()) and feeds them: ahead of the GUI, COM polling, …
+        with self._external_scan(), feeding_thread():
+            res = self.handle.run_stream(job.settings.rate, job.chunks(), progress=cb, timeout=timeout,
+                                         latency_s=buffer_s)
+        info = dict(getattr(res, "info", None) or {})
+        return ExposureReport(job.stats, res.aborted, res.samples_written, time.perf_counter() - t0, info=info)
 
     @contextlib.contextmanager
     def _external_scan(self):

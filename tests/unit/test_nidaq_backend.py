@@ -137,6 +137,44 @@ def test_abort_plays_safe_tail(fake):
     assert ("stop", "easyebl_ao") in fake.log
 
 
+def test_abort_with_a_long_buffer_queued_stops_at_once(fake):
+    """More than abort_tail_max_s still queued (lithography's long buffer): the clock is stopped at once
+    and the static safe state written (blank first) – no clocked tail behind seconds of pattern."""
+    mgr, be = make(fake)
+    h = mgr.get_handle("t")
+    rate = 100e3
+    fake.gen_lag = int(5 * rate)  # 5 s written but not yet generated
+
+    def gen():
+        for k in range(300):
+            if k == 200:
+                h.abort()
+            yield OutputChunk(np.full(3000, 2.0), np.zeros(3000), np.zeros(3000, bool))
+
+    n_static = len(fake.static_do)
+    r = h.run_stream(rate, gen(), latency_s=10.0)
+    assert r.aborted and r.info["hard_stop"]
+    assert fake.ao_x[-1] == 2.0  # no tail queued after the pattern
+    assert r.samples_written == len(fake.ao_x) - fake.gen_lag  # what was generated when it stopped
+    log = [e for e, _ in fake.log]
+    assert "stop" in log and len(fake.static_do) > n_static and mgr.beam_state.blank
+
+
+def test_long_buffer_starts_early_in_small_pieces(fake):
+    """A 10 s buffer: the clock starts with start_fill_s queued, the writes stay ≤ max_piece_s."""
+    mgr, be = make(fake)
+    rate = 100e3
+    n = 600_000
+    r = mgr.get_handle("t").run_stream(rate, [OutputChunk(np.zeros(n), np.zeros(n), np.zeros(n, bool))],
+                                       latency_s=10.0)
+    cfg = mgr.config
+    assert r.info["buffer_samples"] == int(10 * rate) and not r.info["hard_stop"]
+    assert r.info["piece_samples"] == int(cfg.max_piece_s * rate)
+    assert fake.max_prestart_queue <= cfg.start_fill_s * rate
+    assert max(v for ev, v in fake.log if ev == "ao_write") <= int(cfg.max_piece_s * rate) + 2000  # (+ the tail)
+    assert r.samples_written == n and r.info["max_write_gap_s"] >= 0.0
+
+
 def test_task_creation_failure_cleans_up(fake, monkeypatch):
     mgr, be = make(fake)
     import nidaqmx

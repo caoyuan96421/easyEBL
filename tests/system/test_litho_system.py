@@ -172,6 +172,34 @@ def test_abort_mid_exposure(make_manager, calibration):
     assert m.beam_state.blank and not m.is_busy
 
 
+def test_the_writer_streams_with_a_long_buffer_from_a_high_priority_thread(make_manager, calibration):
+    """Lithography: the output buffer is the DAQ's litho_buffer_s (host stalls ridden out); while it streams
+    the feeding thread runs at high priority with a short GIL switch interval – both restored after."""
+    import sys
+
+    from easyebl.hal.priority import thread_priority
+    from easyebl.litho.runner import stream_summary
+
+    m, w = setup(make_manager, calibration)
+    seen = {}
+    gil0 = sys.getswitchinterval()
+
+    def progress(f):
+        seen.setdefault("gil", sys.getswitchinterval())
+        seen.setdefault("pri", thread_priority())
+
+    rep = w.expose(Pattern([rectangle(-2, -2, 2, 2)]), PARAMS, progress=progress)
+    assert rep.info["buffer_samples"] == int(m.config.litho_buffer_s * 500e3) and not rep.aborted
+    assert seen["gil"] <= 0.001 and sys.getswitchinterval() == gil0
+    if sys.platform == "win32":
+        assert seen["pri"] == 2 and thread_priority() == 0
+    assert stream_summary(rep.info, 500e3).startswith("stream: output buffer 10 s")
+    assert stream_summary({"buffer_samples": 500_000, "out_fill_min": 250_000, "max_write_gap_s": 0.042,
+                           "hard_stop": True}, 500e3) == (
+        "stream: output buffer 1 s, least queued 0.5 s, longest host gap 42 ms, aborted: output stopped at once")
+    assert stream_summary({}, 500e3) == ""
+
+
 def test_out_of_field_pattern_rejected_before_streaming(make_manager, calibration):
     m, w = setup(make_manager, calibration)
     from easyebl.core import OutOfFieldError

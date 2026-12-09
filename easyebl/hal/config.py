@@ -84,6 +84,15 @@ class DAQConfig:
     buffer_samples: int = 200_000  # minimum output buffer (samples) for default streams
     min_buffer_s: float = 1.0  # …and at least this much time at the stream rate
     min_latency_samples: int = 16_384  # floor for low-latency streams (≥ 2× the AO FIFO)
+    #: lithography's output buffer (s at the stream rate): rides out host stalls (the GUI busy, …) – a
+    #: whole field of a few seconds fits; nothing is changed during an exposure, so the latency costs
+    #: nothing.  Memory: about 8 bytes a sample in the driver (10 s at 2 MS/s ≈ 160 MB)
+    litho_buffer_s: float = 10.0
+    start_fill_s: float = 1.0  # a long buffer: the clock starts with this much queued, the rest fills while it runs
+    max_piece_s: float = 0.125  # the largest single write (s): abort and progress stay prompt with a long buffer
+    #: abort with more than this queued (s): the clock stopped at once, then the static safe state (blank
+    #: first) – else the clocked safe tail plays after what is queued
+    abort_tail_max_s: float = 1.0
     usb_xfer_req_size: int | None = None  # USB transfer request size (samples); None = driver default
     tail_hold_s: float = 20e-6  # end of stream: hold last position blanked before parking
     abort_drain_timeout_s: float = 3.0  # abort: max wait for the safe tail to play out
@@ -145,6 +154,9 @@ class DAQConfig:
             raise ValueError("min_latency_samples too small")
         if self.min_buffer_s <= 0 or self.tail_hold_s < 0:
             raise ValueError("min_buffer_s must be > 0 and tail_hold_s ≥ 0")
+        if not (self.litho_buffer_s > 0 and self.start_fill_s > 0 and self.max_piece_s > 0
+                and self.abort_tail_max_s > 0):
+            raise ValueError("litho_buffer_s, start_fill_s, max_piece_s and abort_tail_max_s must be > 0")
 
     @classmethod
     def usb6363(cls, device: str = "Dev1") -> "DAQConfig":

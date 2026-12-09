@@ -638,6 +638,8 @@ class SimulatedBackend(DAQBackend):
             ai=ai_all,
             ai_channels=tuple(ai_channels),
             elapsed_s=time.perf_counter() - t0,
+            info={"buffer_samples": mon.buffer_samples, "piece_samples": 0, "out_fill_min": None,
+                  "max_write_gap_s": 0.0, "hard_stop": False},
         )
 
     def write_safe(self) -> None:  # pragma: no cover - alias

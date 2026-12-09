@@ -90,7 +90,7 @@ FOCUS_TOL_FINE_STEPS = 4
 FOCUS_TOL_DEFAULT_MM = 0.002
 
 __all__ = ["LithoHardware", "SimulatedHardware", "ScheduleRunner", "MarkRequest", "RunAborted", "STEP_STATES",
-           "params_for_dwell", "params_for_dose", "StageError", "RunError", "LinkProblem", "ERROR_CHOICES"]
+           "params_for_dwell", "params_for_dose", "stream_summary", "StageError", "RunError", "LinkProblem", "ERROR_CHOICES"]
 
 STEP_STATES = ("pending", "running", "waiting", "done", "skipped", "failed", "aborted")
 #: what the user can answer an error with
@@ -164,6 +164,21 @@ class MarkRequest:
     predicted_xcs: tuple
     view_um: float
     prompt: str = ""
+
+
+def stream_summary(info: dict | None, rate: float) -> str:
+    """One line on how the output stream kept up: its buffer, the least ever queued, the longest the host
+    took between two writes ("" without the numbers)."""
+    if not info or not info.get("buffer_samples") or not rate:
+        return ""
+    parts = [f"output buffer {info['buffer_samples'] / rate:.3g} s"]
+    if info.get("out_fill_min") is not None:
+        parts.append(f"least queued {info['out_fill_min'] / rate:.3g} s")
+    if info.get("max_write_gap_s"):
+        parts.append(f"longest host gap {info['max_write_gap_s'] * 1e3:.0f} ms")
+    if info.get("hard_stop"):
+        parts.append("aborted: output stopped at once")
+    return "stream: " + ", ".join(parts)
 
 
 def params_for_dwell(dwell_s: float, step_um: float, settings=None, rate: float | None = None,
@@ -1656,6 +1671,9 @@ class ScheduleRunner:
         self._check()
         self._writing = True  # from here on part of the field may be written
         rep = self.hw.expose(pat, params, fm, settings)
+        line = stream_summary(getattr(rep, "info", None), settings.rate)
+        if line:
+            self.log(f"step {i + 1}: {line}")
         self._emit("exposed", index=i, report=rep)
         if (isinstance(rep, dict) and rep.get("aborted")) or getattr(rep, "aborted", False):
             raise RunAborted("exposure aborted")

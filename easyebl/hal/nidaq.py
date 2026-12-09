@@ -14,14 +14,19 @@ Timing model
   buffer.  By default it holds ≥ ``min_buffer_s`` of data (robust, for
   lithography).  A stream may instead ask for ``latency_s`` (e.g. 0.1 s for
   live imaging), which bounds how far the host runs ahead of the beam.
-  Input is re-chunked to ⅛ of the buffer, so the buffer stays ≥ ⅞ full and
-  AI is read every ⅛ buffer – a steady, low-jitter data flow.  The AI buffer
-  (≥ 4 s) is drained into one preallocated array between writes.
-* Nothing is queued beyond the buffer size before the clock starts, so a
-  stream can never block on its own prefill.
+  Input is re-chunked to ⅛ of the buffer (at most ``max_piece_s``), so the
+  buffer stays nearly full and AI is read every piece – a steady, low-jitter
+  data flow.  The AI buffer (≥ 4 s) is drained into one preallocated array
+  between writes.
+* The clock starts once the buffer is full, or once ``start_fill_s`` is queued
+  (a long buffer – lithography's – then fills up while the beam writes, as the
+  host runs ahead), so a stream can never block on its own prefill.
 * Every stream ends with a clocked safe tail: blank while holding the last
   position (``tail_hold_s``, covers blanker latency), then park.  An abort
-  plays the same tail instead of freezing the lines.  On errors the clock
+  plays the same tail instead of freezing the lines – when at most
+  ``abort_tail_max_s`` is still queued; with more (a long buffer) it stops the
+  clock at once and writes the static safe state (blank first): the beam
+  holds still, unblanked, for those few ms.  On errors the clock
   master (AO) is stopped first, the tasks are closed, then the static safe
   state is written blank-first.
 * Driver underflow/overflow errors surface as :class:`StreamUnderflowError`
@@ -418,7 +423,8 @@ class NIDAQBackend(DAQBackend):
         # write granularity: small pieces keep the buffer topped up (≥ 7/8 full), so the
         # latency stays ≈ buf / rate while the margin against host stalls stays large,
         # and AI arrives in small, regular blocks (steady frame delivery)
-        piece = max(1024, buf // 8)
+        piece = max(1024, min(buf // 8, int(cfg.max_piece_s * rate)))
+        start_n = max(piece, min(buf - piece, int(cfg.start_fill_s * rate)))  # queued before the clock starts
         lim = cfg.ao_limit_v
         ai_lim = cfg.ai_range_v if ai_range_v is None else float(ai_range_v)
         n_ai = len(ai_channels)
@@ -438,7 +444,8 @@ class NIDAQBackend(DAQBackend):
         tasks: list = []  # creation order: ao, do, ai
         ao = do = ai = None
         st = {"written": 0, "queued": 0, "ai_read": 0, "started": False, "n_real": 0}
-        aborted = False
+        aborted = hard_stop = False
+        gap = {"t": None, "max": 0.0}  # the longest the host took between two writes (s)
         collected = []
         info: dict = {"buffer_samples": buf, "piece_samples": piece}
         last_xy = (cfg.park_x_v, cfg.park_y_v)
@@ -525,6 +532,9 @@ class NIDAQBackend(DAQBackend):
                 # write into a full, stopped buffer could only end in a timeout
                 if not st["started"] and st["queued"] + n > buf:
                     start_tasks()
+                now = time.perf_counter()
+                if st["started"] and gap["t"] is not None:
+                    gap["max"] = max(gap["max"], now - gap["t"])
                 xy = np.vstack([c.x, c.y])
                 # the manager has rejected anything beyond ±limit (1e-9 relative tolerance); clip the
                 # rounding residue so DAQmx (which checks its range exactly) never sees it
@@ -535,6 +545,7 @@ class NIDAQBackend(DAQBackend):
                 st["queued"] += n
                 last_xy = (float(c.x[-1]), float(c.y[-1]))
                 mon.writes += 1
+                gap["t"] = time.perf_counter()
 
             def deliver(block: np.ndarray):
                 keep = max(0, min(block.shape[1], st["n_real"] - st["ai_read"]))
@@ -572,9 +583,9 @@ class NIDAQBackend(DAQBackend):
                     mon.out_fill_min = fill
                 mon.t_update = time.perf_counter()
 
-            # ---- prefill (all but one piece of the buffer) before starting the clock
+            # ---- prefill (all but one piece of the buffer, at most start_fill_s) before starting the clock
             exhausted = False
-            while st["queued"] + piece <= buf:
+            while st["queued"] + piece <= start_n:
                 try:
                     c = next(it)
                 except StopIteration:
@@ -593,6 +604,11 @@ class NIDAQBackend(DAQBackend):
             while not exhausted:
                 if abort is not None and abort.is_set():
                     aborted = True
+                    backlog = st["queued"] - int(ao.out_stream.total_samp_per_chan_generated)
+                    if backlog > cfg.abort_tail_max_s * rate:
+                        # a long buffer still queued: stop now (finally: the clock stopped, then blank, park)
+                        hard_stop = True
+                        break
                     # controlled stop: blank at the current position and park, played by the clock
                     write(self._safe_tail(last_xy, n_tail_park, rate))
                     break
@@ -613,7 +629,7 @@ class NIDAQBackend(DAQBackend):
 
             # ---- wait until the real data (or, on abort, the safe tail) has been generated
             n_real = st["n_real"]
-            target = n_real + (n_hold + n_tail_park // 2 if aborted else 0)
+            target = 0 if hard_stop else n_real + (n_hold + n_tail_park // 2 if aborted else 0)
             timeout = cfg.abort_drain_timeout_s if aborted else cfg.write_timeout_s + buf / rate
             deadline = time.perf_counter() + timeout
             while True:
@@ -636,6 +652,11 @@ class NIDAQBackend(DAQBackend):
             mon.running = False
             # stop the clock master first so DO/AI freeze together, then release everything;
             # safe_state() (blank first, then park) runs only after the tasks are closed.
+            if hard_stop and ao is not None:
+                try:
+                    st["generated"] = int(ao.out_stream.total_samp_per_chan_generated)
+                except Exception:  # noqa: BLE001
+                    pass
             for t in (ao, do, ai):
                 if t is not None:
                     try:
@@ -661,8 +682,10 @@ class NIDAQBackend(DAQBackend):
             ai_all = np.concatenate(collected, axis=1) if collected else np.zeros((n_ai, 0))
         info["out_fill_min"] = mon.out_fill_min
         info["ai_backlog_max"] = mon.ai_backlog_max
+        info["max_write_gap_s"] = gap["max"]
+        info["hard_stop"] = hard_stop
         return StreamResult(
-            samples_written=st["written"],
+            samples_written=min(st["written"], st.get("generated", st["written"])) if hard_stop else st["written"],
             rate=rate,
             aborted=aborted,
             ai=ai_all,
