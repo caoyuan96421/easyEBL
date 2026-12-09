@@ -92,6 +92,7 @@ class BlankerReleaseButton(QtWidgets.QPushButton):
         lay.addStretch(1)
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self.manager = None
+        self.compact = False  # one line: the hint only in the tooltip (set_compact)
         self.notify = notify or (lambda msg: None)
         #: called before the release: stops a running SEM scan; returns True if it stopped one
         self.prepare = None
@@ -123,17 +124,23 @@ class BlankerReleaseButton(QtWidgets.QPushButton):
     def released(self) -> bool:
         return self.manager is not None and self.manager.blanker_released
 
+    def set_compact(self, on: bool) -> None:
+        """One line (a low button): the hint "(Click this if …)" goes to the tooltip."""
+        self.compact = bool(on)
+        self._show(self.released)
+
     def _show(self, released: bool) -> None:
         ok = self.manager is not None
         self.setEnabled(ok and not released)
         self.l_main.setText("Beam Blanker Released" if released else "Release Beam Blanker")
-        self.l_hint.setVisible(not released)
+        self.l_hint.setVisible(not released and not self.compact)
         self.setToolTip(
             "No scan DAQ" if not ok else
             "The beam is on and the SEM scans by itself: image from the SEM's own computer.\n"
             "Any scan, capture, exposure or EDS acquisition in easyEBL engages the blanker again."
             if released else
-            "Unblank the beam and hand the scan to the SEM, so it can image from its own computer.")
+            ("Click this if you want to use SEM computer: " if self.compact else "")
+            + "Unblank the beam and hand the scan to the SEM, so it can image from its own computer.")
 
     def text(self) -> str:  # noqa: D102 - the big line (the button's own text is empty)
         return self.l_main.text()

@@ -60,6 +60,24 @@ def _unscroll(w: QtWidgets.QWidget) -> QtWidgets.QWidget:
     return w
 
 
+class _MinimumWidth(QtCore.QObject):
+    """Event filter: keeps a widget fixed at its layout's minimum width (again on every layout change)."""
+
+    EVENTS = (QtCore.QEvent.LayoutRequest, QtCore.QEvent.Show, QtCore.QEvent.StyleChange,
+              QtCore.QEvent.FontChange)
+
+    def fit(self, w: QtWidgets.QWidget) -> None:
+        lay = w.layout()
+        width = lay.minimumSize().width() if lay is not None else w.minimumSizeHint().width()
+        if width > 0 and (w.minimumWidth() != width or w.maximumWidth() != width):
+            w.setFixedWidth(width)
+
+    def eventFilter(self, obj, ev):  # noqa: N802
+        if ev.type() in self.EVENTS and isinstance(obj, QtWidgets.QWidget):
+            self.fit(obj)
+        return False
+
+
 def _dock_named(win: QtWidgets.QMainWindow, name: str) -> QtWidgets.QDockWidget | None:
     for d in win.findChildren(QtWidgets.QDockWidget):
         if d.objectName() == name:
@@ -222,6 +240,9 @@ class MainWindow(QtWidgets.QMainWindow):
     creates the subsystems from its backend, :meth:`teardown` closes them (before a reconnect)."""
 
     STATE_VERSION = 2
+    #: the Release Beam Blanker button's height (px): one line (its hint in the tooltip), so Column and
+    #: Stage fits the side bar without a scroll bar
+    RELEASE_HEIGHT = 44
 
     def __init__(self, app, settings_path: str | None = None):
         super().__init__()
@@ -255,41 +276,55 @@ class MainWindow(QtWidgets.QMainWindow):
         self.left_dock = self._dock("Microscope", "main_left", QtCore.Qt.LeftDockWidgetArea)
         self.right_dock = self._dock("Settings", "main_right", QtCore.Qt.RightDockWidgetArea)
         self.bottom_dock = self._dock("Data", "main_bottom", QtCore.Qt.BottomDockWidgetArea)
-        # left: the microscope's tools, Column / Stage (with the stage positions), Release Beam Blanker,
-        # the beam monitor
+        # left: the microscope's tools, the Column group (Release Beam Blanker at its bottom), the Stage
+        # group (with the stage positions), the beam monitor
         self.left = QtWidgets.QWidget()
         lv = QtWidgets.QVBoxLayout(self.left)
         lv.setContentsMargins(2, 2, 2, 2)
         lv.setSpacing(2)
-        self.left_tabs = QtWidgets.QTabWidget()
-        self.monitor_box = QtWidgets.QGroupBox("Beam monitor")  # fixed size, under the tabs
+        self.left_panel = QtWidgets.QWidget()  # the microscope's Column and Stage groups (or a placeholder)
+        QtWidgets.QVBoxLayout(self.left_panel).setContentsMargins(0, 0, 0, 0)
+        self.left_panel.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
+        self.monitor_box = QtWidgets.QGroupBox("Beam monitor")  # the height left under the panel
         QtWidgets.QVBoxLayout(self.monitor_box).setContentsMargins(*_BOX_MARGINS)
-        self.monitor_box.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
-        # the global beam current (picoammeter), live, above the scan monitor
-        self.l_beam_current = QtWidgets.QLabel("Beam current —")
-        self.l_beam_current.setObjectName("beam_current")
-        self.l_beam_current.setStyleSheet("font-weight:bold;color:#7fd7ff")
+        self.monitor_box.layout().setSpacing(2)
+        self.monitor_box.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+        # above the scan monitor, two lines, the values as readouts (DRO): the global beam current
+        # (picoammeter, live), then the one read last in the Faraday cup by the Lithography (litho.json)
+        readings = QtWidgets.QGridLayout()
+        readings.setHorizontalSpacing(6)
+        readings.setVerticalSpacing(2)
+        self.l_beam_current = self._dro("beam_current", "#7fd7ff")
         self.l_beam_current.setToolTip("absolute beam current read by the picoammeter (Hardware → Hardware Debug…)")
-        self.monitor_box.layout().addWidget(self.l_beam_current)
-        # the beam current read last in the Faraday cup by the Lithography (kept in litho.json)
-        self.l_cup_current = QtWidgets.QLabel("Last measured at Faraday cup —")
-        self.l_cup_current.setObjectName("cup_current")
-        self.l_cup_current.setStyleSheet("font-weight:bold;color:#ffa040")
-        self.monitor_box.layout().addWidget(self.l_cup_current)
+        self.l_cup_current = self._dro("cup_current", "#ffa040")
+        self.l_cup_name = QtWidgets.QLabel("Last measured:")  # "Last measured (when):"
+        for r, (lab, val) in enumerate(((QtWidgets.QLabel("Beam current:"), self.l_beam_current),
+                                        (self.l_cup_name, self.l_cup_current))):
+            lab.setStyleSheet("font-weight:bold")
+            readings.addWidget(lab, r, 0)
+            readings.addWidget(val, r, 1)
+        readings.setColumnStretch(1, 1)
+        self.monitor_box.layout().addLayout(readings)
         self._beam_timer = QtCore.QTimer(self)
         self._beam_timer.setInterval(200)
         self._beam_timer.timeout.connect(self.update_beam_current)
         self._beam_timer.start()
-        # the Release Beam Blanker button: the side bar's full width, between the tabs and the beam monitor
+        # the Release Beam Blanker button: at the bottom of the Column group (without a microscope: under
+        # the placeholder, above the beam monitor)
         from .hwdebug import BlankerReleaseButton
 
         self.b_release = BlankerReleaseButton(notify=self.notify)
         self.b_release.prepare = self._stop_sem_scan
-        self.b_release.setFixedHeight(100)
+        self.b_release.set_compact(True)
+        self.b_release.setFixedHeight(self.RELEASE_HEIGHT)  # (low: Column and Stage is laid out without a scroll bar)
         self.b_release.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
-        lv.addWidget(self.left_tabs, 1)
+        for lab in (self.b_release.l_main, self.b_release.l_hint):  # (its big text never widens the side bar)
+            lab.setSizePolicy(QtWidgets.QSizePolicy.Ignored, lab.sizePolicy().verticalPolicy())
+        lv.addWidget(self.left_panel)
         lv.addWidget(self.b_release)
-        lv.addWidget(self.monitor_box, 0, QtCore.Qt.AlignHCenter)
+        lv.addWidget(self.monitor_box, 1)
+        self._left_fit = _MinimumWidth(self)  # the side bar: fixed at its minimum width
+        self.left.installEventFilter(self._left_fit)
         self.left_dock.setWidget(self.left)
         # right: the active subsystem's settings
         self.right_stack = QtWidgets.QStackedWidget()
@@ -315,6 +350,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_status()
 
     # ------------------------------------------------------------------ construction
+    @staticmethod
+    def _dro(name: str, color: str) -> QtWidgets.QLabel:
+        """A readout (DRO) value as the stage's: bold monospace on black, right-aligned."""
+        val = QtWidgets.QLabel("—")
+        val.setObjectName(name)
+        val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        f = QtGui.QFont(val.font())
+        f.setFamily("Consolas")
+        f.setBold(True)
+        f.setPointSizeF(f.pointSizeF() * 1.25)
+        val.setFont(f)
+        val.setProperty("keep_font", True)
+        val.setStyleSheet(f"background:#111;color:{color};border:1px solid #333;padding:0px 4px")
+        val.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        return val
+
     @staticmethod
     def _box(title: str, widget) -> QtWidgets.QGroupBox:
         g = QtWidgets.QGroupBox(title)
@@ -535,6 +586,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._install(key, title, win, why)
         self._install_microscope(st)
         self._install_monitor()
+        self._fit_left()
         if self.mic is not None and self.sem is not None:  # the column's AGA: the SEM tab's (scan handed back)
             self.mic.aga_handler = self.sem.auto_gun_alignment
         self._connect_run_lock()
@@ -666,36 +718,37 @@ class MainWindow(QtWidgets.QMainWindow):
         m = b.microscope
         if not ok or m is None or not m.connected:
             lab = _placeholder(f"Microscope not available.\n\n{why or 'not connected'}")
-            self.left_tabs.addTab(lab, "Microscope")
+            self.left_panel.layout().addWidget(lab)
             return
         from ..microscope.gui import MicroscopeWindow
 
         try:
             mic = MicroscopeWindow(m.link, m.sem, m.stage, m.settings, owns_link=False)
         except Exception as e:  # noqa: BLE001
-            self.left_tabs.addTab(_placeholder(f"Microscope: {type(e).__name__}: {e}"), "Microscope")
+            self.left_panel.layout().addWidget(_placeholder(f"Microscope: {type(e).__name__}: {e}"))
             return
         self.mic = mic
         mic.setParent(self)
         mic.setWindowFlags(QtCore.Qt.Widget)
         mic.hide()  # never shown: its panels are here
-        split = mic.centralWidget()
-        panels = [_unscroll(split.widget(i)) for i in range(split.count())]
-        for p in panels:
-            p.setParent(None)
-        for p, title in zip(panels, ("Column", "Stage")):
-            self.left_tabs.addTab(p, title)
-        for tb in mic.findChildren(QtWidgets.QToolBar):
-            if tb.parent() is mic:
-                mic.removeToolBar(tb)
-                tb.setParent(None)
-                tb.setIconSize(QtCore.QSize(12, 12))
-                self.left.layout().insertWidget(0, tb)
-                tb.show()
-                self._mic_toolbar = tb
-                if getattr(mic, "sem_poll", None) is not None:  # into the Hardware menu
-                    tb.removeAction(mic.sem_poll)
-                    self.m_hardware.insertAction(self._hw_mic_end, mic.sem_poll)
+        panel = _unscroll(mic.centralWidget())  # the Column and Stage groups: laid out to fit, no scroll bar
+        panel.setParent(None)
+        self.left_panel.layout().addWidget(panel)
+        mic.column_box.layout().addWidget(self.b_release)  # Release Beam Blanker: the Column group's bottom
+        # its toolbar is not taken (it stays in the hidden window; the link state: the status bar; Resync:
+        # the Hardware menu; Beam presets: the Column group): Read SEM / Read stage / Read SEM in background
+        # into the Hardware menu (the actions the microscope window's: gone with it)
+        self._mic_actions = []
+        for text, tip, fn in (("Read SEM", "Read All: every SEM setting", mic.refresh_sem),
+                              ("Read stage", "the stage's position now", mic.refresh_stage)):
+            a = QtGui.QAction(text, mic)
+            a.setToolTip(tip)
+            a.triggered.connect(lambda _=False, f=fn: f())
+            self._mic_actions.append(a)
+        if getattr(mic, "sem_poll", None) is not None:
+            self._mic_actions.append(mic.sem_poll)
+        for a in self._mic_actions:
+            self.m_hardware.insertAction(self._hw_mic_end, a)
         mic_log = getattr(mic, "log", None)  # its messages (not the port log)
         if isinstance(mic_log, QtWidgets.QPlainTextEdit):
             self.log.follow("Microscope", mic_log)
@@ -706,7 +759,6 @@ class MainWindow(QtWidgets.QMainWindow):
         for lab in self._mic_status:
             self.statusBar().addWidget(lab)
             lab.show()
-        self.left_tabs.setCurrentIndex(0)
 
     def update_beam_current(self) -> None:
         """The beam monitor's beam current readout (the timer's)."""
@@ -714,12 +766,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         m = getattr(self.app.backend, "beam_current", None)
         if m is None:
-            text, tip = "Beam current —", "no picoammeter configured (Hardware → Hardware…)"
+            text, tip = "—", "no picoammeter configured (Hardware → Hardware…)"
         elif not m.connected:
-            text, tip = "Beam current —", f"{m.description}: {m.error or 'not connected'}"
+            text, tip = "—", f"{m.description}: {m.error or 'not connected'}"
         else:
             r = m.last
-            text = f"Beam current {format_current(r.current_a)}"
+            text = format_current(r.current_a)
             tip = r.error or f"{m.description} (absolute value)"
         if self.l_beam_current.text() != text:
             self.l_beam_current.setText(text)
@@ -740,18 +792,26 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:  # noqa: BLE001 - the settings cannot be read: shown as not measured
             pa = when = None
         if pa is None:
-            text = "Last measured at Faraday cup —"
+            text, at = "—", ""
             tip = "the beam current the Lithography's Measure beam current reads in the Faraday cup: not measured yet"
         else:
             t = _time.localtime(when) if when else None
-            at = "" if t is None else f" · {_time.strftime('%H:%M', t)}, {t.tm_mday} {_time.strftime('%b', t)}"
-            text = f"Last measured at Faraday cup: {format_current(pa * 1e-12)}{at}"
+            at = "" if t is None else f"{_time.strftime('%H:%M', t)}, {t.tm_mday} {_time.strftime('%b', t)}"
+            text = format_current(pa * 1e-12)
             tip = ("the beam current the Lithography's Measure beam current (or a Map beam current's centre) read "
                    "with the beam parked in the Faraday cup" + ("" if t is None else
                                                                f", {_time.strftime('%Y-%m-%d %H:%M:%S', t)}"))
-        if self.l_cup_current.text() != text:
+        name = f"Last measured ({at}):" if at else "Last measured:"
+        if self.l_cup_current.text() != text or self.l_cup_name.text() != name:
             self.l_cup_current.setText(text)
-            self.l_cup_current.setToolTip(tip)
+            self.l_cup_name.setText(name)
+            for lab in (self.l_cup_current, self.l_cup_name):
+                lab.setToolTip(tip)
+
+    def _fit_left(self) -> None:
+        """The left side bar at its minimum width, fixed (the widest of Column, Stage and the beam monitor);
+        again whenever its layout changes (_MinimumWidth)."""
+        self._left_fit.fit(self.left)
 
     def _install_monitor(self) -> None:
         from ..gui.scanmonitor import ScanMonitorWidget
@@ -762,7 +822,6 @@ class MainWindow(QtWidgets.QMainWindow):
                                          on_settings=app.set_monitor_settings,
                                          orientation=(d.invert_x, d.invert_y, d.swap_xy))
         self.monitor_box.layout().addWidget(self.monitor)
-        self.monitor_box.setFixedSize(self.monitor_box.sizeHint())  # not resizable (the Column / Stage tabs are)
 
     def _pick_started(self) -> None:
         """A marker pick (lithography alignment) waits: the SEM tab forward (the pick is there)."""
@@ -805,19 +864,21 @@ class MainWindow(QtWidgets.QMainWindow):
             self.monitor.stop()
             self.monitor.deleteLater()
             self.monitor = None
-        tabs = self.left_tabs
-        while tabs.count():
-            w = tabs.widget(tabs.count() - 1)
-            tabs.removeTab(tabs.count() - 1)
-            w.deleteLater()
+        lv = self.left.layout()  # Release Beam Blanker back under the panel (it outlives the Column group)
+        lv.insertWidget(lv.indexOf(self.left_panel) + 1, self.b_release)
+        pl = self.left_panel.layout()
+        while pl.count():
+            w = pl.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
         for lab in getattr(self, "_mic_status", []):
             self.statusBar().removeWidget(lab)
             lab.deleteLater()
         self._mic_status = []
-        tb = getattr(self, "_mic_toolbar", None)
-        if tb is not None:
-            tb.deleteLater()
-            self._mic_toolbar = None
+        for a in getattr(self, "_mic_actions", []):
+            self.m_hardware.removeAction(a)
+        self._mic_actions = []
         return True
 
     def window_of(self, key: str):

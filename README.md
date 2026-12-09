@@ -69,12 +69,16 @@ window of the program, which runs in the foreground:
   - *EDS*: the electron-image tools Pan, Point, Rectangle, Ellipse, Line, Map area;
   - *Lithography*: Zoom to pattern, Move pattern, Move stage, Show Stage, Color by Field, Color by
     Dose, Simulate write, Show dots.
-* **Left – the microscope**: *Column* (one setting per line: Acceleration with HV ON / OFF,
-  Magnification, Focus (WD), Stigmation X and Y, Beam Preset… and Auto Gun Alignment; under the
-  *Advanced* rollout coarse / fine focus, contrast / brightness, scan, detector, beam coarse / fine,
-  Freeze and Scan rotation), *Stage* (STOP ALL AXES, one readout per axis, and the **stage positions**:
-  Calibration Position, Faraday Cup and your own, each *(x, y)* with Set and Goto) and the **beam
-  monitor** (its settings on the left, the screen on the right; the scan monitor described below).
+* **Left – the microscope**: three groups, laid out without a scroll bar, the side bar fixed at the
+  width they need: **Column** (Acceleration with HV ON / OFF, Magnification, Focus (WD), then Beam
+  Preset…, AGA and **Advanced…** – a floating window, not modal, with Read All, stigmation, coarse /
+  fine focus, contrast / brightness, scan, detector, beam coarse / fine, Freeze and Scan rotation –
+  and Release Beam Blanker at its bottom), **Stage** (STOP ALL AXES, the X / Y / Z / T readouts in
+  two columns, R, Auto-read and the approaches, and the **stage positions**: Calibration Position,
+  Faraday Cup and Stage Center always shown, your own under them – one line each, a scroll bar once
+  there are more than one – then Add Custom Location and Align Rotation using Faraday Cup), and the
+  **Beam monitor** in the height left (the scan monitor described below).  *Read SEM*, *Read stage*
+  and *Read SEM in background* are in the Hardware menu.
 * **Right – the active tab's settings**: SEM scan / capture / image / field of view; EDS acquire /
   map / composition with the **Data Manager** under them; lithography chips and exposure schedule.
 * **Bottom – side by side**: **Messages** of every subsystem in one list (the source in its
@@ -133,16 +137,20 @@ window of the program, which runs in the foreground:
 
   It goes through the HAL like every module, so claims and leases apply: while a scan runs the
   inputs read *busy* and the deflection columns show the live beam position.
-* **Release Beam Blanker** (the big orange button of the side bar, between the Column / Stage tabs and the beam monitor) unblanks the beam
+* **Release Beam Blanker** (the orange button at the bottom of the side bar's Column group; one line – what it is
+  for in its tooltip) unblanks the beam
   and hands the scan back to the SEM, so you can image from the SEM's own computer while easyEBL is idle.
   It is grey while the blanker is released.  Anything in easyEBL that uses the beam engages the blanker
   again and the button lights up for the next release: a live scan or capture, an exposure, an EDS
   acquisition, a static beam move, a scan-source switch or a reconnect.  It is refused, with a message
   in the Messages box, while a scan or a lease is running or another module holds the external scan.
-* **Beam monitor** (the left side bar): above it the live **Beam current** (the picoammeter) and, in
-  orange, **Last measured at Faraday cup** – the current the Lithography's Measure beam current step (or
-  a Map beam current's centre point) read with the beam parked in the cup, and when; kept in
-  `litho.json`, so it is there after a restart.  Then the X/Y deflection as an oscilloscope in XY mode with
+* **Beam monitor** (the left side bar, the height the Column and Stage groups leave): two readouts at
+  its top, the live **Beam current** (the picoammeter) and, in orange, **Last measured (when)** – the
+  current the Lithography's Measure beam current step (or a Map beam current's centre point) read with
+  the beam parked in the cup; kept in `litho.json`, so it is there after a restart.  Then a square
+  screen (at least 256 px, larger when there is room; the stream rate, unblanked share and the beam
+  position over its top-left corner) and under it, on one line, Resolution, Persistence, Fade and
+  Clear.  The screen shows the X/Y deflection as an oscilloscope in XY mode with
   persistence, over the full ±10 V field, in the same image coordinates as the other windows (the
   scan orientation's invert X/Y and swap X/Y are undone).  A bright dot always marks where the beam
   is now (solid: beam on, hollow ring: blanked), following the samples the DAQ has actually generated
@@ -233,11 +241,11 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   another chip; the button stays live, so you can pick another view or *Off* for the rest of the run;
   afterwards the choice from before the run again.  The button reads *Corrected View (Stage)* / *Corrected View (Chip 1)*, the status bar
   *Corrected View: Stage (STS)* / *Chip 1 (CCS)* (or *Raw view (beam)*).
-* **Align R** (toolbar; also the Stage tab's Faraday Cup row) – **Align Rotation**: with the Faraday cup in
+* **Align R** (toolbar; also *Align Rotation using Faraday Cup* in the side bar's Stage group) – **Align Rotation**: with the Faraday cup in
   view, it is found in an image of the full field (the same finder as Measure beam current; not found:
   you click its centre in the image, the progress window steps aside meanwhile) and the stage centres it;
   with a picoammeter the beam parked there reads the reference current.  Then the stage's R turns the
-  sample about the **Stage Center** (Stage tab) by the angle between where the cup is and where it was
+  sample about the **Stage Center** (the Stage group) by the angle between where the cup is and where it was
   recorded (*Faraday Cup*, as seen from the centre), the stage goes to where the cup should now be, finds
   and centres it again, and so on until the turn left would move the cup less than **100 µm** (with the
   stage at the recorded Faraday Cup position the cup is then within 100 µm of the centre of the field of
@@ -272,7 +280,7 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
 * **Data bar** with the scale bar, the image magnification (the column's magnification is that of the
   full field of view; zooming in multiplies it by full field / scan width) and date. There is also a
   scan-line marker during slow scans.
-* **Magnification, focus/WD, stigmation, gun alignment** go to the SEM over RS-232 (the side bar's Column tab); the
+* **Magnification, focus/WD, stigmation, gun alignment** go to the SEM over RS-232 (the side bar's Column group); the
   field follows the column magnification (see *Field calibration* below).  The data bar shows the SEM's kV and WD, and captures
   store the column and stage readbacks in their metadata.
 * **A. F.** (auto focus; fine / coarse / with stigmation in its menu) and **A. Stig** (SEM toolbar) are easyEBL's own searches
@@ -491,27 +499,33 @@ S-3000. On top of it:
   (`microscope/coupling.py`) keeps the DAQ field at `K / magnification` (the global field calibration,
   see the SEM window); zooming keeps the scan's share of the field.  EDS takes the
   SEM's kV as the nominal beam energy, and spectra and images carry the column and stage readbacks.
-* The side bar's **Column** tab: one setting per line – Acceleration (kV, with the HV ON / OFF
-  button), Magnification (the combo box shows and sets it), Focus (WD), Stigmation X, Stigmation Y,
-  then Beam Preset… and Auto Gun Alignment; the **Advanced** rollout (remembered) holds coarse /
+* The side bar's **Column** group: one setting per line – Acceleration (kV,
+  with the HV ON / OFF button), Magnification (the combo box shows and sets it), Focus (WD), then
+  Beam Preset…, AGA (Auto Gun Alignment) and **Advanced…**: a floating window (not modal: the panel
+  stays usable; clicked again it comes to the front) with Read All, stigmation X / Y, coarse /
   fine focus, contrast / brightness, scan, detector, beam coarse / fine (condenser), Freeze and
   **Scan rotation** – the SEM's raster rotation, whole degrees −180 … 180 (0: off; the SEM takes
   0 … 359: −5° is sent as 355° and 355° read back shows as −5°), read by Read All and not in the
   background like the rest; it turns the external X / Y scan too.
-  *Read SEM in background* is in the Hardware menu.  The **Stage** tab:
+  Release Beam Blanker at its bottom.  *Read SEM in background* is in the Hardware menu.  While a
+  schedule runs, the locked column says so at the right of the Column title.  The **Stage** group,
+  under it:
   - **STOP ALL** (also *Esc*);
-  - one large readout per line for X, Y, Z and T (double-click a value to move that axis to /
+  - large readouts for X, Y, Z and T in two columns, X above Y and Z above T (double-click a value to move that axis to /
     by a value; a value turns orange while its axis moves, red on a limit or fault), then **R** – an
     angle box with Read and Set (not read in the background; it turns endlessly, the short way:
-    359° → 1° is +2°, −5° is 355°) – with Read now, Auto-read and the X/Y and R approach under them;
+    359° → 1° is +2°, −5° is 355°) – with Auto-read and the X/Y and R approach on the line under them
+    (*Read stage* in the Hardware menu reads now);
   - the **stage positions**, one per line: *Calibration Position*, *Faraday Cup* and *Stage
     Center* with *(x, y)*, **Set** (the stage's X, Y now; asks first) and **Goto** (X, Y; Z and the
     focus stay), then your own from **Add Custom Location** (Custom1, Custom2, … at the stage's X, Y)
-    with Set, Goto, **Rename** and **Delete**.  X, Y only – no Z is kept.  Saved at once in
+    one line each with ✎ (rename) and ✕ (delete), Set and Goto – the first shown, a scroll bar once
+    there are more (the fixed ones are always shown).  What Set / Add / Rename did goes to the
+    Messages.  X, Y only – no Z is kept.  Saved at once in
     `litho.json`; the Lithography plot draws them.  The **Stage Center** (60000, 25000 to start with)
     is where the R axis is under the beam: the Lithography plot draws the sample stage around it.
-  - **Align Rotation** (the Faraday Cup's second line): brings the SEM tab forward and runs Align
-    Rotation there (SEM imaging, below).
+  - **Align Rotation using Faraday Cup** (beside Add Custom Location): brings the SEM tab forward and runs
+    Align Rotation there (SEM imaging, below).
 
   When the microscope link fails, the raw TX/RX port traffic and the last jobs are written to
   `%APPDATA%\easyEBL\linklogs\link_<time>.log` (a line in the messages names the file).
@@ -523,7 +537,7 @@ S-3000. On top of it:
   kept, and HV ON switches on at it (at start: **30 kV** unless HV is already on), *HV OFF* while on; the
   emission current (µA) is in the button's tooltip.  Auto focus and stigma are in the SEM imaging window.  The SEM's own scan mode is read back (`R SCAN`: answered by the S-3000
   although its manual does not list it) and shown under Advanced.
-* **Beam presets** (*Beam presets…* in the toolbar or *Presets…* in the beam group): any number of
+* **Beam presets** (*Beam Preset…* in the Column group): any number of
   named settings of beam 1 coarse / fine, stigmator X / Y and contrast / brightness.  *Save current…*
   reads the six values fresh from the SEM; *Recall* (or double-click) sends them, after checking all
   six first.  Names and values can be edited in the table, and rows reordered or deleted.  Presets
@@ -653,7 +667,7 @@ the **focus** does the rest:
    a stored calibration.  When the magnification or Z will change, *Run* asks first.  A run from an
    Exposure sets the column the same way (no focus prompt) before it skips its Field setting's steps.
 2. **Z_cal** needs no recording: it comes from the Field setting's field size.  Stage positions are
-   X, Y only; *Goto* (Stage tab) moves X, Y, and the lithography's own moves to a position
+   X, Y only; *Goto* (the Stage group) moves X, Y, and the lithography's own moves to a position
    (calibration sample, field calibration, Faraday cup) go to its X, Y at Z_cal.
 3. **The chip's focus** (WD2): go to the chip, focus on the corner / first alignment mark with the
    stage at Z_cal, and record it in the chip's **Focus** group (select the chip in the schedule
@@ -817,7 +831,7 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 ### Stage
 
 - X and Y always end travelling in + by at least the *X/Y approach* distance (default 50 µm;
-  Stage tab, beside Auto-read), to clear the backlash.  R likewise ends turning + by at least the
+  the Stage group, beside Auto-read), to clear the backlash.  R likewise ends turning + by at least the
   *R* approach (default 1°, beside it), at any angle.  R turns endlessly (the SEM leaves it in its
   endless mode: the coordinate is signed and does not wrap at 360°): an absolute R target is reached
   the short way (359° → 1° is +2°), and R is shown modulo 360.  The controller's coordinate is never

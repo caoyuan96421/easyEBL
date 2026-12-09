@@ -34,14 +34,14 @@ def _table(t, col):
     return [t.item(r, col).text() if t.item(r, col) else "" for r in range(t.rowCount())]
 
 
-def test_release_button_sits_between_the_side_tabs_and_the_beam_monitor(qtbot, ui):
+def test_release_button_sits_at_the_bottom_of_the_column_group(qtbot, ui):
     mw = ui.main
-    b, lv = mw.b_release, mw.left.layout()
+    b, cl = mw.b_release, mw.mic.column_box.layout()
     qtbot.waitUntil(lambda: b.isVisible())
-    assert b.parent() is mw.left and b.isEnabled() and b.text() == "Release Beam Blanker"
-    order = [lv.itemAt(i).widget() for i in range(lv.count())]
-    assert order.index(mw.left_tabs) + 1 == order.index(b) == order.index(mw.monitor_box) - 1
-    assert b.height() == 100 and b.width() >= mw.left.width() - 10  # the side bar's full width
+    assert b.parent() is mw.mic.column_box and b.isEnabled() and b.text() == "Release Beam Blanker"
+    assert cl.itemAt(cl.count() - 1).widget() is b
+    assert b.height() == mw.RELEASE_HEIGHT and b.width() >= mw.mic.column_box.width() - 16  # the group's full width
+    assert b.compact and b.l_hint.isHidden() and "use SEM computer" in b.toolTip()  # one line: the hint in the tooltip
     assert b.font().pointSizeF() >= 18 or "font-size:20pt" in b.styleSheet()
 
 

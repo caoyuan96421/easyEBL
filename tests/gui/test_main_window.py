@@ -39,28 +39,38 @@ def test_the_main_window_holds_every_subsystem(ui):
     assert mw.isVisible() and not hasattr(ui, "menu") and not hasattr(ui, "tray")  # the one window
     assert [mw.tabs.tabText(i) for i in range(mw.tabs.count())] == ["SEM", "EDS", "Lithography"]
     assert mw.sem is not None and mw.eds is not None and mw.litho is not None and mw.mic is not None
-    assert [mw.left_tabs.tabText(i) for i in range(mw.left_tabs.count())] == ["Column", "Stage"]
+    assert not mw.left.findChildren(QtWidgets.QTabWidget)  # no tab: the Column and Stage groups
+    assert [mw.mic.column_box.title(), mw.mic.stage_box.title()] == ["Column", "Stage"]
     assert mw.mic.sem_poll in mw.m_hardware.actions()  # Read SEM in background: in the Hardware menu
+    assert {"Read SEM", "Read stage"} <= {a.text() for a in mw.m_hardware.actions()}
     assert mw.monitor is not None
     # bottom: messages | EDS live spectrum
     assert mw.bottom_split.count() == 2 and mw.bottom_split.widget(0) is mw.messages_box
     assert mw.bottom_split.widget(1) is mw.spectrum_box
     assert mw.live_spectrum is not None and mw.live_spectrum.parent() is mw.spectrum_box
-    # left: the microscope toolbar, Column / Stage (with the stage positions), the beam monitor;
-    # not in the Lithography's tabs
+    # left: the Column group (Release Beam Blanker at its bottom), the Stage group (with the stage
+    # positions), the beam monitor; no toolbar; not in the Lithography's tabs
     lv = mw.left.layout()
-    assert [lv.itemAt(i).widget() for i in range(lv.count())] == [mw._mic_toolbar, mw.left_tabs, mw.b_release,
-                                                                  mw.monitor_box]
-    # the beam monitor has a fixed size: the screen is 256 px (1:1 at the default resolution)
-    box = mw.monitor_box
-    assert box.minimumSize() == box.maximumSize() == box.size()
-    assert mw.monitor.screen.screen_rect().width() == mw.monitor.screen.SCREEN_PX
-    before = box.size()
-    mw.resize(mw.width() + 200, mw.height() + 200)
+    assert [lv.itemAt(i).widget() for i in range(lv.count())] == [mw.left_panel, mw.monitor_box]
+    cl = mw.mic.column_box.layout()
+    assert cl.itemAt(cl.count() - 1).widget() is mw.b_release
+    # the beam monitor: the height left, the side bar's width; the two readouts above a square screen, at
+    # least 256 px (1:1 at the default resolution), its status over the top-left corner, the controls in a
+    # line under it
+    box, mon = mw.monitor_box, mw.monitor
     QtWidgets.QApplication.processEvents()
-    assert box.size() == before
-    stage_tab = mw.left_tabs.widget(1)
-    assert mw.mic.positions.isVisibleTo(stage_tab)
+    r = mon.screen.screen_rect()
+    assert r.width() == r.height() >= mon.screen.SCREEN_PX
+    assert box.width() >= mw.left.width() - 10
+    assert mw.l_beam_current.geometry().bottom() < mon.geometry().top()
+    assert mon.controls.geometry().top() > mon.screen.geometry().bottom()
+    assert mon.l_stats.parent() is mon.screen and mon.l_stats.pos() == r.topLeft() + QtCore.QPoint(5, 4)
+    assert {mon.res, mon.retention, mon.fade} <= set(mon.controls.findChildren(QtWidgets.QWidget))
+    # the side bar: fixed at its minimum width
+    assert mw.left.width() == mw.left.minimumWidth() == mw.left.maximumWidth()
+    panel = mw.left_panel  # one panel, no scroll bar: the column, then the stage
+    assert mw.mic.positions.isVisibleTo(panel) and mw.mic.mag_combo.isVisibleTo(panel)
+    assert not panel.findChildren(QtWidgets.QScrollArea)[0].isVisibleTo(panel)  # (no custom positions)
     assert not hasattr(mw.litho, "tab_positions")  # the stage positions are in the Stage tab only
     # the EDS Data Manager under the EDS settings (right)
     assert mw.eds.data_tabs.parent() is mw.eds_right
@@ -300,7 +310,7 @@ def test_reconnect_rebuilds_the_subsystems(ui):
     old = mw.sem
     assert ui.restart_backend(ask=False)
     assert mw.sem is not None and mw.sem is not old and mw.sem.engine is ui.backend.engine
-    assert mw.tabs.count() == 3 and mw.left_tabs.count() == 2 and mw.bottom_split.count() == 2
+    assert mw.tabs.count() == 3 and mw.left_panel.layout().count() == 1 and mw.bottom_split.count() == 2
     assert mw.mic.positions is not None and mw.live_spectrum.parent() is mw.spectrum_box
     assert sum(1 for a in mw.menuBar().actions() if a.text() == "&Schedule") == 1
 
@@ -550,7 +560,7 @@ def test_resync_from_the_hardware_menu(ui, monkeypatch):
 
 
 def test_align_rotation_in_the_stage_tab_runs_in_the_sem_tab(ui):
-    """The Stage tab's Faraday Cup row: Align Rotation brings the SEM tab forward and starts it there (the SEM
+    """The Stage group's Align Rotation using Faraday Cup brings the SEM tab forward and starts it there (the SEM
     window's)."""
     mw = ui.main
     ui.open("litho")
@@ -560,7 +570,7 @@ def test_align_rotation_in_the_stage_tab_runs_in_the_sem_tab(ui):
     calls = []
     sem.align_rotation = lambda: calls.append(1) or True
     pp = mw.mic.positions
-    pp.rows["Faraday cup"]["align"].click()
+    pp.b_align.click()
     assert calls == [1] and mw.tabs.currentWidget() is mw._pages["sem"]
 
 
@@ -575,11 +585,11 @@ def test_the_beam_monitor_shows_the_last_faraday_cup_reading(ui):
     st = LithoSettings.shared()
     st.cup_current_pa = st.cup_current_time = None
     mw.update_beam_current()
-    assert mw.l_cup_current.text() == "Last measured at Faraday cup —"
+    assert mw.l_cup_current.text() == "—" and mw.l_cup_name.text() == "Last measured:"
     assert "#ffa040" in mw.l_cup_current.styleSheet()
     when = _time.mktime((2026, 12, 8, 21, 42, 0, 0, 0, -1))
     st.set_cup_current(205.0, when=when)
     mw.update_beam_current()
-    assert mw.l_cup_current.text() == "Last measured at Faraday cup: 205 pA · 21:42, 8 Dec"
+    assert mw.l_cup_current.text() == "205 pA" and mw.l_cup_name.text() == "Last measured (21:42, 8 Dec):"
     assert "2026-12-08 21:42:00" in mw.l_cup_current.toolTip()
-    assert mw.l_cup_current.parent() is mw.monitor_box
+    assert mw.l_cup_current.parent() is mw.monitor_box  # (a readout above the screen)

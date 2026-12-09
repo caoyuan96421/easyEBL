@@ -54,7 +54,7 @@ def test_beam_current_in_the_beam_monitor_and_hardware_debug(qtbot, ui):
     try:
         qtbot.waitUntil(lambda: m.current_a is not None and m.current_a > 90e-12, timeout=5000)
         mw.update_beam_current()
-        num, unit = lab.text().removeprefix("Beam current ").split()
+        num, unit = lab.text().split()
         assert unit == "pA" and float(num) == pytest.approx(100.0, abs=1.0)
         mw.a_hw_debug.trigger()
         d = mw.hw_debug

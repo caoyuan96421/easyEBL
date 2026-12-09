@@ -14,7 +14,7 @@ from easyebl.imaging.engine import EngineOptions, ImagingEngine  # noqa: E402
 from easyebl.microscope import MicroscopeLink, SEMControl, StageControl  # noqa: E402
 from easyebl.microscope.bundle import MicroscopeBundle  # noqa: E402
 from easyebl.microscope.settings import MicroscopeSettings  # noqa: E402
-from PySide6 import QtCore  # noqa: E402
+from PySide6 import QtCore, QtWidgets  # noqa: E402
 from easyebl.microscope.gui import MoveDialog  # noqa: E402
 
 
@@ -38,10 +38,13 @@ def test_microscope_window(qtbot, bundle):
     w.show()
     qtbot.waitUntil(lambda: w.mag_combo.currentText() == "×1k" and w.hv_set.value() == 20.0
                     and w.b_hv.text() == "HV OFF", timeout=3000)
-    # one setting per line; the rarer ones under Advanced (closed at first, remembered)
-    assert not w.adv.isVisibleTo(w) and not bundle.settings.column_advanced
-    w.b_adv.setChecked(True)
-    assert w.adv.isVisibleTo(w) and bundle.settings.column_advanced
+    # one setting per line; the rarer ones in the Advanced window (floating, not modal)
+    assert not w.adv.isVisible() and w.b_adv.text() == "Advanced…" and w.b_aga.text() == "AGA"
+    w.b_adv.click()
+    assert w.adv.isVisible() and not w.adv.isModal() and w.adv.isWindow()
+    w.b_adv.click()  # again: brought to the front, still one
+    assert w.adv.isVisible() and len(w.findChildren(QtWidgets.QDialog, options=QtCore.Qt.FindDirectChildrenOnly)) <= 1
+    w.adv.close()
     assert not hasattr(w, "b_mag_up") and not hasattr(w, "l_hv")
     assert "CONNECTED" in w.l_link.text() and w.dro["X"].text() not in ("", "—")
     # SEM settings from the controls
@@ -312,13 +315,14 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
     assert pp.settings is shared
     assert [r["label"].text() for r in pp.rows.values()] == ["Calibration Position:", "Faraday Cup:",
                                                              "Stage Center:"]
-    assert set(pp.rows["Faraday cup"]) == {"label", "value", "set", "goto", "align"}  # no Rename / Delete
+    assert set(pp.rows["Faraday cup"]) == {"label", "value", "set", "goto"}  # no Rename / Delete
     assert set(pp.rows["Stage center"]) == {"label", "value", "set", "goto"}
     assert pp.rows["Stage center"]["value"].text() == "(60000.0, 25000.0)"  # to start with
     asked = []
     pp.alignRotationRequested.connect(lambda: asked.append(1))
-    pp.rows["Faraday cup"]["align"].click()
-    assert asked == [1] and pp.rows["Faraday cup"]["align"].text() == "Align Rotation"
+    pp.b_align.click()  # beside Add Custom Location
+    assert asked == [1] and pp.b_align.text() == "Align Rotation using Faraday Cup"
+    assert pp.add_row.indexOf(pp.b_align) == pp.add_row.indexOf(pp.b_add) + 1
     x, y = bundle.stage.positions["X"], bundle.stage.positions["Y"]
     hub = []
     PositionsHub.instance().changed.connect(lambda st: hub.append(st))
@@ -331,6 +335,19 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
     pp.b_add.click()
     pp.b_add.click()
     assert list(pp.rows)[3:] == ["Custom1", "Custom2"] and set(pp.rows["Custom1"]) >= {"rename", "delete"}
+    # the fixed positions always shown; the custom ones (a line each) in their own list, scrolled past
+    # CUSTOM_SHOWN (1)
+    sc = pp.custom_scroll
+    assert pp.CUSTOM_SHOWN == 1 and sc.isVisibleTo(pp) and sc.isAncestorOf(pp.rows["Custom1"]["label"])
+    assert not sc.isAncestorOf(pp.rows["Stage center"]["label"])
+    assert sc.verticalScrollBarPolicy() == QtCore.Qt.ScrollBarAlwaysOn
+    g = pp.custom_grid
+    assert g.getItemPosition(g.indexOf(pp.rows["Custom1"]["goto"]))[:2] == (0, 3)  # one line, Goto as the fixed ones'
+    assert pp.rows["Custom1"]["delete"].isVisibleTo(pp) and pp.rows["Custom1"]["delete"].text() == "✕"
+    h = sc.height()
+    pp.delete("Custom2")
+    assert sc.verticalScrollBarPolicy() == QtCore.Qt.ScrollBarAlwaysOff and sc.height() == h
+    pp.b_add.click()
     pp.rename("Custom1", "Grid")
     assert list(pp.rows)[3:] == ["Grid", "Custom2"] and pp.rows["Grid"]["label"].text() == "Grid:"
     pp.rename("Grid", "Custom2")  # taken

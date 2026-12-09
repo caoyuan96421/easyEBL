@@ -29,9 +29,11 @@ def frame_to_qimage(frame: np.ndarray) -> QtGui.QImage:
 
 
 class ScopeScreen(QtWidgets.QWidget):
-    """Fixed-size square screen: the latest frame (nearest-neighbour, pixelated) under a 10×10 graticule."""
+    """Square screen: the latest frame (nearest-neighbour, pixelated) under a 10×10 graticule; at least
+    SCREEN_PX, grown with its place (the square centred in it).  ``overlay``: a child kept at the square's
+    top-left corner."""
 
-    #: screen size in pixels inside the 1-px frame: the default 256² resolution maps 1:1
+    #: the smallest screen in pixels inside the 1-px frame: the default 256² resolution maps 1:1
     SCREEN_PX = 256
 
     def __init__(self, parent=None):
@@ -39,8 +41,20 @@ class ScopeScreen(QtWidgets.QWidget):
         self.image: QtGui.QImage | None = None
         #: the beam now: (x, y field volts, blanked); drawn as a solid (beam on) or hollow (blanked) dot
         self.spot: tuple[float, float, bool] | None = None
-        self.setFixedSize(self.SCREEN_PX + 2, self.SCREEN_PX + 2)
+        self.setMinimumSize(self.SCREEN_PX + 2, self.SCREEN_PX + 2)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent, True)
+        self.overlay: QtWidgets.QWidget | None = None
+
+    def sizeHint(self):  # noqa: N802
+        return QtCore.QSize(self.SCREEN_PX + 2, self.SCREEN_PX + 2)
+
+    def resizeEvent(self, ev):  # noqa: N802
+        super().resizeEvent(ev)
+        if self.overlay is not None:
+            r = self.screen_rect()
+            self.overlay.move(r.left() + 5, r.top() + 4)
+            self.overlay.resize(r.width() - 10, r.height() // 2)
 
     def screen_rect(self) -> QtCore.QRect:
         s = min(self.width(), self.height()) - 2
@@ -112,7 +126,8 @@ class ScopeScreen(QtWidgets.QWidget):
 
 
 class ScanMonitorWidget(QtWidgets.QWidget):
-    """Screen + resolution / retention controls, at a fixed size.  ``on_settings(resolution,
+    """A square screen (its status over the top-left corner), the resolution / persistence controls in
+    one line under it; the screen grows with its place, square.  ``on_settings(resolution,
     retention_s, fade)`` is called when the user changes a setting (to save it)."""
 
     _frame = QtCore.Signal(QtGui.QImage, object)
@@ -130,8 +145,9 @@ class ScanMonitorWidget(QtWidgets.QWidget):
         self.worker.skip_frame = lambda: self._busy
         self._frame.connect(self._show_frame, QtCore.Qt.QueuedConnection)
 
-        lay = QtWidgets.QHBoxLayout(self)  # the controls on the left, the screen on the right
+        lay = QtWidgets.QVBoxLayout(self)  # the screen, then the controls in one line under it
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
         self.screen = ScopeScreen()
         self.res = QtWidgets.QComboBox()
         for r in RESOLUTIONS:
@@ -153,28 +169,27 @@ class ScanMonitorWidget(QtWidgets.QWidget):
         self.fade.setToolTip("older samples fade out over the persistence time")
         b = QtWidgets.QToolButton()
         b.setText("Clear")
+        b.setToolTip("clear the screen")
         b.clicked.connect(self.clear)
-        col = QtWidgets.QVBoxLayout()
-        col.setSpacing(3)
-        col.addWidget(QtWidgets.QLabel("Resolution"))
-        col.addWidget(self.res)
-        col.addWidget(QtWidgets.QLabel("Persistence"))
-        col.addWidget(self.retention)
-        col.addWidget(self.fade)
-        col.addWidget(b)
-        self.l_stats = QtWidgets.QLabel("idle")
-        self.l_stats.setStyleSheet("color:#9aa")
-        self.l_stats.setWordWrap(True)
+        #: rate, unblanked share, the beam now: over the screen's top-left corner
+        self.l_stats = QtWidgets.QLabel("idle", self.screen)
+        self.l_stats.setStyleSheet("color:#9c9;background:transparent")
         self.l_stats.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
-        col.addWidget(self.l_stats, 1)
+        self.l_stats.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.screen.overlay = self.l_stats  # (kept at the square's corner as the screen grows)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(4)
+        for w in (QtWidgets.QLabel("Resolution"), self.res, QtWidgets.QLabel("Persistence"), self.retention,
+                  self.fade, b):
+            row.addWidget(w)
+        row.addStretch(1)
         self.controls = QtWidgets.QWidget()
-        self.controls.setLayout(col)
-        self.controls.setFixedWidth(110)
-        col.setContentsMargins(0, 0, 0, 0)
+        self.controls.setLayout(row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.controls.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        lay.addWidget(self.screen, 1)
         lay.addWidget(self.controls)
-        lay.addWidget(self.screen)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
-        self.setFixedSize(lay.sizeHint())  # the stats lines never grow it: the screen sets the height
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.res.currentIndexChanged.connect(self._changed)
         self.retention.valueChanged.connect(self._changed)
         self.fade.toggled.connect(self._changed)
@@ -222,7 +237,7 @@ class ScanMonitorWidget(QtWidgets.QWidget):
             txt = f"{stats.rate / 1e3:.0f} kS/s\n{stats.unblanked * 100:.0f}% unblanked"
         else:
             txt = "no stream"
-        if stats.spot is not None:  # one item per line (the column is narrow)
+        if stats.spot is not None:  # one item per line (over the screen's corner)
             x, y, b = stats.spot
             txt += f"\nbeam {'blanked' if b else 'ON'}\n({x:+.2f}, {y:+.2f}) V"
         if stats.dropped:

@@ -63,6 +63,34 @@ def _dspin(lo, hi, dec, value=0.0, step=1.0, suffix=""):
     return s
 
 
+#: the axis readouts' font (× the normal size)
+DRO_FONT = 1.25
+
+
+class _TitleCorner(QtCore.QObject):
+    """Keeps a label (a child of a group box, in no layout) at the right end of the box's title line."""
+
+    def __init__(self, label: QtWidgets.QLabel):
+        super().__init__(label)
+        self.label = label
+        label.parentWidget().installEventFilter(self)
+        self.place(label)
+
+    @staticmethod
+    def place(label: QtWidgets.QLabel) -> None:
+        box = label.parentWidget()
+        if not isinstance(box, QtWidgets.QGroupBox):
+            return
+        label.adjustSize()
+        label.move(max(0, box.width() - label.width() - 6), 0)
+        label.raise_()
+
+    def eventFilter(self, obj, ev):  # noqa: N802
+        if ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show):
+            self.place(self.label)
+        return False
+
+
 class MicroscopeWindow(QtWidgets.QMainWindow):
     TICK_MS = 200
 
@@ -79,11 +107,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.move_dialog = None  # the Stage moving window of the move in progress
         self.setWindowTitle(f"easyEBL Microscope – {sem.name}")
 
-        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
-        split.addWidget(self._scroll(self._sem_panel()))
-        split.addWidget(self._scroll(self._stage_panel()))
-        split.setSizes([520, 620])
-        self.setCentralWidget(split)
+        self.setCentralWidget(self._scroll(self._panel()))
 
         #: the messages (the main window's message list follows it; the raw port traffic is
         #: written to a file when the link fails – easyebl.microscope.link)
@@ -150,12 +174,15 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         for w in self.focus_controls():
             w.setEnabled(mode != "run")
         if mode == "focus":
-            self.l_lock.setText("Schedule running – focus and stigmate by hand now; the rest of the column is "
-                                "locked (brightness / contrast free)")
+            self.l_lock.setText("Schedule: focus and stigmate by hand")  # (short: in the Column title line)
+            self.l_lock.setToolTip("a schedule is running: focus and stigmate by hand now; the rest of the column "
+                                   "is locked (brightness / contrast free)")
         elif mode:
-            self.l_lock.setText("Schedule running – the column is locked (brightness / contrast, ABC and zoom by "
-                                "beam free)")
+            self.l_lock.setText("Schedule: column locked")
+            self.l_lock.setToolTip("a schedule is running: the column is locked (brightness / contrast, ABC and "
+                                   "zoom by beam stay free)")
         self.l_lock.setVisible(bool(mode))
+        _TitleCorner.place(self.l_lock)
 
     def _hv_button(self, hv_on) -> None:
         """The HV button offers the other state: OFF (red) while on, ON (green) while off or unknown."""
@@ -236,21 +263,49 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         dlg.show_busy()
         check()
 
+    #: margins inside the Column / Stage group boxes: the top one clears the title (as the main window's)
+    BOX_MARGINS = (3, 12, 3, 3)
+
+    def _panel(self):
+        """The Column group (its everyday settings, the rest in the Advanced… window), then the Stage
+        group – laid out without a scroll bar (only a long list of custom stage positions scrolls).  The
+        main window adds Release Beam Blanker at the bottom of the Column group (``column_box``)."""
+        w = QtWidgets.QWidget()
+        w.setObjectName("microscope_panel")
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        for attr, title, inner in (("column_box", "Column", self._sem_panel()),
+                                   ("stage_box", "Stage", self._stage_panel())):
+            box = QtWidgets.QGroupBox(title)
+            bl = QtWidgets.QVBoxLayout(box)
+            bl.setContentsMargins(*self.BOX_MARGINS)
+            bl.setSpacing(4)
+            bl.addWidget(inner)
+            setattr(self, attr, box)
+            lay.addWidget(box)
+        self.l_lock.setParent(self.column_box)  # the lock note: the Column title line's right end
+        self.l_lock.setVisible(bool(self.run_lock))
+        self._lock_corner = _TitleCorner(self.l_lock)
+        self.adv.setParent(w, self.adv.windowFlags())  # (shown from the panel, wherever it is)
+        lay.addStretch(1)
+        return w
+
     def _sem_panel(self):
-        """The column: one setting per line (label, control, its button); the rarer settings under
-        Advanced (a rollout, remembered).  Explanations in the tooltips."""
+        """The column: Acceleration, Magnification, Focus (WD) – label, control, its button – and Beam
+        Preset… / AGA / Advanced…; the rarer settings in the Advanced window (floating, not modal).
+        Explanations in the tooltips."""
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
-        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         sem = self.sem
 
-        #: shown while a lithography schedule runs (set_run_lock)
+        #: shown while a lithography schedule runs (set_run_lock): in the Column group's title line, at its
+        #: right (_panel; no line of its own)
         self.l_lock = QtWidgets.QLabel("")
-        self.l_lock.setWordWrap(True)
         self.l_lock.setStyleSheet("color:#f84;font-weight:bold")
         self.l_lock.hide()
-        lay.addWidget(self.l_lock)
         self.run_lock = ""
 
         f = QtWidgets.QGridLayout()
@@ -304,33 +359,30 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         b.setToolTip("save and recall named settings: beam coarse / fine, stigmator, contrast / brightness")
         b.clicked.connect(self.open_presets)
         self.b_presets = b
-        self.b_aga = QtWidgets.QPushButton("Auto Gun Alignment")
-        self.b_aga.setToolTip("AGA ON: the SEM's automatic gun alignment (holds the port until it ends)")
+        self.b_aga = QtWidgets.QPushButton("AGA")
+        self.b_aga.setToolTip("Auto Gun Alignment – AGA ON: the SEM's automatic gun alignment (holds the port "
+                              "until it ends)")
         #: what the button runs instead (the main window: the SEM tab's, which hands the scan to the SEM)
         self.aga_handler = None
         self.b_aga.clicked.connect(lambda: self.aga_handler() if self.aga_handler is not None else self._confirmed(
             "Run the SEM's automatic gun alignment? It takes the port until the SEM has finished.",
             lambda: sem.alignment("gun"), "auto gun alignment"))
+        self.b_adv = QtWidgets.QPushButton("Advanced…")
+        self.b_adv.setToolTip("the rarer column settings (Read All, stigmation, focus coarse / fine, contrast / "
+                              "brightness, scan, detector, beam, freeze, scan rotation) in their own window")
+        self.b_adv.clicked.connect(self.open_advanced)
         h = QtWidgets.QHBoxLayout()
-        h.setSpacing(6)
-        h.addWidget(self.b_presets, 1)
-        h.addWidget(self.b_aga, 1)
+        h.setSpacing(4)
+        for b in (self.b_presets, self.b_aga, self.b_adv):
+            h.addWidget(b, 1)
         f.addLayout(h, next(rows), 0, 1, 3)
 
-        # --- Advanced: its own group, the header rolls it out / in (remembered)
-        self.g_adv = QtWidgets.QGroupBox()
-        gv = QtWidgets.QVBoxLayout(self.g_adv)
-        gv.setContentsMargins(6, 2, 6, 6)
-        gv.setSpacing(4)
-        self.b_adv = QtWidgets.QToolButton()
-        self.b_adv.setText("Advanced")
-        self.b_adv.setCheckable(True)
-        self.b_adv.setAutoRaise(True)
-        self.b_adv.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-        gv.addWidget(self.b_adv)
-        self.adv = QtWidgets.QWidget()
+        # --- Advanced: a floating window, not modal (the panel stays usable)
+        self.adv = QtWidgets.QDialog(self)
+        self.adv.setWindowTitle(f"Column – Advanced ({sem.name})")
+        self.adv.setModal(False)
         av = QtWidgets.QVBoxLayout(self.adv)
-        av.setContentsMargins(0, 0, 0, 0)
+        av.setContentsMargins(8, 8, 8, 8)
         av.setSpacing(6)
         self.b_read_all = QtWidgets.QPushButton("Read All")
         self.b_read_all.setMinimumHeight(34)
@@ -349,8 +401,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
         av.addLayout(g)
-        gv.addWidget(self.adv)
-        lay.addWidget(self.g_adv)
+        av.addStretch(1)
 
         self.stig_x = _spin(0, 4095, 2048, sem.stig_step)
         self.stig_x.valueChanged.connect(lambda v: self._user(sem.set_stigmator, "X", v))
@@ -406,22 +457,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         g.addWidget(QtWidgets.QLabel("Scan rotation"), 5, 2)
         g.addWidget(self.rotation, 5, 3)
 
-        def show_advanced(on: bool) -> None:
-            self.adv.setVisible(on)
-            self.b_adv.setArrowType(QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow)
-            if bool(self.settings.column_advanced) != on:
-                self.settings.column_advanced = on
-                try:
-                    self.settings.save()
-                except OSError:
-                    pass
-
-        self.b_adv.toggled.connect(show_advanced)
-        on = bool(self.settings.column_advanced)
-        self.b_adv.setChecked(on)
-        self.adv.setVisible(on)
-        self.b_adv.setArrowType(QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow)
-
         #: the background read of the SEM settings (in the toolbar; the main window: its Hardware menu)
         self.sem_poll = QtGui.QAction("Read SEM in background", self)
         self.sem_poll.setCheckable(True)
@@ -429,16 +464,22 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.sem_poll.setToolTip("Reads MAG and the focus (WD) all the time and HV every few seconds, so "
                                  "changes on the SEM panel reach imaging and EDS; the rest: Read All")
         self.sem_poll.toggled.connect(self._sem_poll_changed)
-        lay.addStretch(1)
         return w
+
+    def open_advanced(self) -> None:
+        """The Advanced window: shown (not modal), or brought to the front."""
+        self.adv.show()
+        self.adv.raise_()
+        self.adv.activateWindow()
 
     # ================================================================ stage panel
     def _stage_panel(self):
         """STOP ALL, one readout per axis (double-click: move it), then the stage positions."""
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
         st = self.stage
-        lay.setSpacing(6)
+        lay.setSpacing(3)
         self.b_stop = QtWidgets.QPushButton("STOP ALL AXES")
         self.b_stop.setMinimumHeight(32)
         self.b_stop.setStyleSheet("QPushButton{background:#c62828;color:white;font-weight:bold}"
@@ -448,15 +489,15 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         QtGui.QShortcut(QtGui.QKeySequence("Esc"), self, activated=self.stop_all)
         lay.addWidget(self.b_stop)
 
-        # --- DRO: one axis per line
+        # --- DRO: two columns, X above Y, Z above T
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(2)
         self.dro, self.dro_state = {}, {}  # dro_state: the axis's motion state (the value's colour)
         for i, a in enumerate(DRO_AXES):
             name = QtWidgets.QLabel(a)
             fn = QtGui.QFont(name.font())
-            fn.setPointSizeF(fn.pointSizeF() * 1.5)
+            fn.setPointSizeF(fn.pointSizeF() * DRO_FONT)
             fn.setBold(True)
             name.setFont(fn)
             name.setProperty("keep_font", True)
@@ -466,7 +507,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             fv = QtGui.QFont(val.font())
             fv.setFamily("Consolas")
             fv.setBold(True)
-            fv.setPointSizeF(fv.pointSizeF() * 1.5)
+            fv.setPointSizeF(fv.pointSizeF() * DRO_FONT)
             val.setFont(fv)
             val.setProperty("keep_font", True)
             val.setStyleSheet(_DRO_STYLE % "#7f7")
@@ -475,11 +516,13 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             val.double_clicked.connect(lambda a=a: self.open_move_dialog(a))
             unit = QtWidgets.QLabel(st.unit(a))
             unit.setMinimumWidth(22)
-            grid.addWidget(name, i, 0)
-            grid.addWidget(val, i, 1)
-            grid.addWidget(unit, i, 2)
+            row, c0 = i % 2, 3 * (i // 2)
+            grid.addWidget(name, row, c0)
+            grid.addWidget(val, row, c0 + 1)
+            grid.addWidget(unit, row, c0 + 2)
             self.dro[a], self.dro_state[a] = val, "—"
         grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(4, 1)
         lay.addLayout(grid)
         # R: not polled – read and set by hand
         r = QtWidgets.QHBoxLayout()
@@ -501,17 +544,17 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.b_r_set)
         lay.addLayout(r)
         self._r_shown = None  # the time of the R read shown in the box
+        # Auto-read and the approaches on one line, the full width (Read stage: the toolbar's / the main
+        # window's Hardware menu)
         r = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Read now")
-        b.clicked.connect(self.refresh_stage)
-        r.addWidget(b)
         self.cb_poll = QtWidgets.QCheckBox("Auto-read")
         self.cb_poll.setChecked(st.polling)
         self.cb_poll.setToolTip("Read the stage positions in the background, with the SEM readbacks "
-                                "(X/Y and Z/T after MAG / HV and the column settings, R least often)")
+                                "(X/Y and Z/T after MAG / HV and the column settings, R least often); "
+                                "Read stage (toolbar / Hardware menu): now")
         self.cb_poll.toggled.connect(self._stage_poll_changed)
         r.addWidget(self.cb_poll)
-        r.addSpacing(8)
+        r.addSpacing(6)
         r.addWidget(QtWidgets.QLabel("X/Y approach"))
         self.backlash = _dspin(0, 1000, 1, self.settings.stage_backlash_um, 10, " µm")
         self.backlash.setToolTip("X / Y always end a move travelling in + by at least this much "
@@ -524,23 +567,18 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                                    "a move ending in − overshoots and comes back), at any angle; 0: off")
         self.r_backlash.valueChanged.connect(self._r_backlash_changed)
         r.addWidget(self.r_backlash)
-        r.addStretch(1)
-        self.l_read = QtWidgets.QLabel("")
-        self.l_read.setStyleSheet(_NOTE)
-        r.addWidget(self.l_read)
+        for box in (self.backlash, self.r_backlash):
+            box.setSizePolicy(QtWidgets.QSizePolicy.Expanding, box.sizePolicy().verticalPolicy())
         lay.addLayout(r)
 
         # --- the stage positions (shared with the Lithography window: litho.json)
-        line = QtWidgets.QFrame()
-        line.setFrameShape(QtWidgets.QFrame.HLine)
-        line.setFrameShadow(QtWidgets.QFrame.Sunken)
-        lay.addWidget(line)
         from ..litho.settings import LithoSettings
 
         self.positions = StagePositionsPanel(LithoSettings.shared(), self._stage_xy, self.confirm)
         self.positions.gotoRequested.connect(self.goto_position)
         lay.addWidget(self.positions)
-        lay.addStretch(1)
+        self.positions.inline_messages = False  # (its messages: this window's – no line of their own)
+        self.positions.messaged.connect(self.notify)
         self._show_move_state()
         return w
 
@@ -791,8 +829,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                 self.dro[a].setStyleSheet(_DRO_STYLE % _STATE_COLOR.get(state, "#7f7"))
                 self.dro[a].setToolTip(f"{a}: {state} – double-click: move {a}")
         self._show_move_state()
-        t = max((v for v in st.t_read.values() if v), default=None)
-        self.l_read.setText("read " + time.strftime("%H:%M:%S", time.localtime(t)) if t else "not read yet")
         state = self.link.state
         self.l_link.setText(f"<b style='color:{STATE_COLORS.get(state, '#ccc')}'>{state.upper()}</b> "
                             f"{self.link.port}" + (f" – {self.link.error}" if self.link.error else ""))
@@ -832,15 +868,17 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 # ==================================================================== stage widgets
 class StagePositionsPanel(QtWidgets.QWidget):
     """The named stage positions, one per line: ``Name: (x, y)  [Set] [Goto]`` – the calibration
-    sample, the Faraday cup (with [Align Rotation]) and the Stage center first, then the user's own
-    (with [Rename] [Delete]).  *Set*: the
+    sample, the Faraday cup and the Stage center first, then the user's own (with [Rename] [Delete]);
+    under them [Add Custom Location] [Align Rotation using Faraday Cup].  *Set*: the
     stage's X, Y now (asks first); *Goto*: X, Y (Z and the focus stay).  No Z is kept: the
     Lithography runs at the field size's Z.  Saved at once (``litho.json``, shared with the
     Lithography window, which draws them)."""
 
     gotoRequested = QtCore.Signal(float, float)
-    #: Align Rotation (the Faraday cup's row): the SEM window turns R until the cup is where recorded
+    #: Align Rotation using Faraday Cup (beside Add Custom Location): the SEM window turns R until the cup
+    #: is where recorded
     alignRotationRequested = QtCore.Signal()
+    messaged = QtCore.Signal(str)  # what an action did (also in msg)
     LABELS = {"calibration": "Calibration Position", "faraday": "Faraday Cup", "centre": "Stage Center"}
 
     def __init__(self, settings, stage_position=None, confirm: bool = True, parent=None):
@@ -854,22 +892,42 @@ class StagePositionsPanel(QtWidgets.QWidget):
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(4)
+        # the fixed positions, always shown; the custom ones under them, scrolled past CUSTOM_SHOWN
         self._rows = QtWidgets.QWidget()
         self.grid = QtWidgets.QGridLayout(self._rows)
-        self.grid.setContentsMargins(0, 0, 0, 0)
-        self.grid.setHorizontalSpacing(6)
-        self.grid.setVerticalSpacing(3)
+        self._custom_rows = QtWidgets.QWidget()
+        self.custom_grid = QtWidgets.QGridLayout(self._custom_rows)
+        for g in (self.grid, self.custom_grid):
+            g.setContentsMargins(0, 0, 0, 0)
+            g.setHorizontalSpacing(6)
+            g.setVerticalSpacing(2)
         v.addWidget(self._rows)
+        self.custom_scroll = QtWidgets.QScrollArea()
+        self.custom_scroll.setWidget(self._custom_rows)
+        self.custom_scroll.setWidgetResizable(True)
+        self.custom_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.custom_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.custom_scroll.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+        v.addWidget(self.custom_scroll)
         h = QtWidgets.QHBoxLayout()
         self.b_add = QtWidgets.QPushButton("Add Custom Location")
         self.b_add.setToolTip("a new position at the stage's X, Y now")
         self.b_add.clicked.connect(self.add_custom)
         h.addWidget(self.b_add)
-        h.addStretch(1)
+        self.b_align = QtWidgets.QPushButton("Align Rotation using Faraday Cup")
+        self.b_align.setToolTip("with the Faraday cup in view: centre it from an image, then turn R about the Stage "
+                                "center until the cup is where it was recorded (repeated until centred)")
+        self.b_align.clicked.connect(lambda _=False: self.alignRotationRequested.emit())
+        h.addWidget(self.b_align)  # (the two: the full width)
         v.addLayout(h)
+        self.add_row = h
+        #: what the last action did; shown here while it has text, unless inline_messages is False (the
+        #: Microscope window: its messages instead – messaged)
         self.msg = QtWidgets.QLabel()
         self.msg.setWordWrap(True)
         self.msg.setStyleSheet(_NOTE)
+        self.msg.hide()
+        self.inline_messages = True
         v.addWidget(self.msg)
         self.rows: dict = {}  # name -> {"label", "value", "set", "goto", ("rename", "delete")}
         PositionsHub.instance().changed.connect(self._hub_changed)
@@ -879,52 +937,107 @@ class StagePositionsPanel(QtWidgets.QWidget):
     def label(self, p) -> str:
         return self.LABELS.get(p.role, p.name)
 
+    #: custom positions shown before their list scrolls
+    CUSTOM_SHOWN = 1
+
     def refresh(self) -> None:
-        while self.grid.count():
-            it = self.grid.takeAt(0)
-            w = it.widget()
-            if w is not None:  # off the panel at once (deleteLater alone leaves it shown until then)
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
+        for grid in (self.grid, self.custom_grid):
+            while grid.count():
+                it = grid.takeAt(0)
+                w = it.widget()
+                if w is not None:  # off the panel at once (deleteLater alone leaves it shown until then)
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
         self.rows = {}
-        r = 0
+        rows = {True: 0, False: 0}  # the next line of the fixed / the custom grid
+        custom_lines = []  # the first line of each custom position
         for p in self.settings.stage_positions:
+            grid = self.grid if p.fixed else self.custom_grid
+            r = rows[bool(p.fixed)]
+            if not p.fixed:
+                custom_lines.append(r)
             row = {"label": QtWidgets.QLabel(self.label(p) + ":"),
                    "value": QtWidgets.QLabel(f"({p.x:.1f}, {p.y:.1f})")}
             row["value"].setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
             buttons = [("set", "Set", f"{self.label(p)}: the stage's X, Y now", lambda _=False, n=p.name: self.set_here(n)),
                        ("goto", "Goto", f"move X, Y to {self.label(p)} (Z and the focus stay)",
                         lambda _=False, n=p.name: self.goto(n))]
-            if not p.fixed:
-                buttons += [("rename", "Rename", "", lambda _=False, n=p.name: self.rename(n)),
-                            ("delete", "Delete", "", lambda _=False, n=p.name: self.delete(n))]
-            elif p.role == "faraday":
-                buttons.append(("align", "Align Rotation",
-                                "with the Faraday cup in view: centre it from an image, then turn R about the Stage "
-                                "center until the cup is where it was recorded (repeated until centred)",
-                                lambda _=False: self.alignRotationRequested.emit()))
-            self.grid.addWidget(row["label"], r, 0)
-            self.grid.addWidget(row["value"], r, 1)
-            for k, (key, text, tip, fn) in enumerate(buttons):  # Set, Goto; Rename, Delete on a second line
-                b = QtWidgets.QPushButton(text)
+            if not p.fixed:  # (small: a custom position is one line)
+                buttons += [("rename", "✎", f"rename {p.name}", lambda _=False, n=p.name: self.rename(n)),
+                            ("delete", "✕", f"delete {p.name}", lambda _=False, n=p.name: self.delete(n))]
+            cell = row["label"]
+            if not p.fixed:  # a custom position: one line – its name, ✎ ✕, then as the fixed ones
+                cell = QtWidgets.QWidget()
+                ch = QtWidgets.QHBoxLayout(cell)
+                ch.setContentsMargins(0, 0, 0, 0)
+                ch.setSpacing(2)
+                ch.addWidget(row["label"])
+            grid.addWidget(cell, r, 0)
+            grid.addWidget(row["value"], r, 1)
+            for k, (key, text, tip, fn) in enumerate(buttons):  # Set, Goto: one line, sharing the width left
+                b = QtWidgets.QToolButton() if key in ("rename", "delete") else QtWidgets.QPushButton()
+                b.setText(text)
                 b.setToolTip(tip)
                 b.clicked.connect(fn)
                 row[key] = b
-                self.grid.addWidget(b, r + k // 2, 2 + k % 2)
-            r += 1 + (len(buttons) - 1) // 2
+                if key in ("rename", "delete"):
+                    b.setAutoRaise(True)
+                    ch.addWidget(b)
+                else:
+                    b.setMinimumWidth(b.fontMetrics().horizontalAdvance(text) + 18)  # (not the style's minimum)
+                    b.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+                    grid.addWidget(b, r, 2 + k)
+            if not p.fixed:
+                ch.addStretch(1)
+            rows[bool(p.fixed)] = r + 1
             self.rows[p.name] = row
-        self.grid.setColumnStretch(1, 1)
+        for grid in (self.grid, self.custom_grid):  # the width left: Set and Goto's, evenly
+            grid.setColumnStretch(4, 0)
+            grid.setColumnStretch(2, 1)
+            grid.setColumnStretch(3, 1)
+        self._fit_custom(custom_lines, rows[False])
         self.set_motion_enabled(self._motion)
+
+    def _fit_custom(self, starts: list, n_lines: int) -> None:
+        """The custom positions' list as tall as its first CUSTOM_SHOWN positions (none: hidden); more
+        scroll.  Its columns line up with the fixed positions' (theirs: a column as wide as the scroll bar at
+        the end while it is shown)."""
+        sc = self.custom_scroll
+        sc.setVisible(bool(starts))
+        g, fg = self.custom_grid, self.grid
+        more = len(starts) > self.CUSTOM_SHOWN
+        sbw = self.style().pixelMetric(QtWidgets.QStyle.PM_ScrollBarExtent)
+        fg.setColumnMinimumWidth(4, sbw if more and starts else 0)  # (an empty column: no spacing before it)
+        for c in range(4):
+            w = max((it.widget().minimumWidth() if c >= 2  # (Set / Goto: their narrow minimum, stretched)
+                     else min(it.widget().sizeHint().width(), it.widget().maximumWidth())
+                     for grid in (fg, g) for i in range(grid.count())
+                     for it in (grid.itemAt(i),) if it.widget() is not None
+                     and grid.getItemPosition(i)[1] == c and grid.getItemPosition(i)[3] == 1), default=0)
+            for grid in (fg, g):
+                grid.setColumnMinimumWidth(c, w)
+        if not starts:
+            return
+        self._custom_rows.adjustSize()
+        shown = starts[self.CUSTOM_SHOWN] if len(starts) > self.CUSTOM_SHOWN else n_lines
+        h = 0
+        for r in range(shown):
+            h += max((g.itemAtPosition(r, c).widget().sizeHint().height()
+                      for c in range(4) if g.itemAtPosition(r, c) is not None), default=0)
+        h += g.verticalSpacing() * max(0, shown - 1)
+        sc.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn if more else QtCore.Qt.ScrollBarAlwaysOff)
+        sc.setFixedHeight(h + 2 * sc.frameWidth())
 
     def set_motion_enabled(self, on: bool) -> None:
         """Set / Goto / Add only while no move is in progress."""
         self._motion = bool(on)
         for row in self.rows.values():
-            for key in ("set", "goto", "align"):
+            for key in ("set", "goto"):
                 if key in row:
                     row[key].setEnabled(self._motion)
         self.b_add.setEnabled(self._motion)
+        self.b_align.setEnabled(self._motion)
 
     def _hub_changed(self, settings) -> None:
         if settings is self.settings:
@@ -940,7 +1053,7 @@ class StagePositionsPanel(QtWidgets.QWidget):
     def _here(self):
         xy = self.stage_position()
         if xy is None:
-            self.msg.setText("the stage position is not known (microscope not connected?)")
+            self._say("the stage position is not known (microscope not connected?)")
         return xy
 
     def _save(self, text: str) -> None:
@@ -950,8 +1063,14 @@ class StagePositionsPanel(QtWidgets.QWidget):
             self.settings.save()
         except OSError as e:
             text = f"{text} – not saved: {e}"
-        self.msg.setText(text)
+        self._say(text)
         PositionsHub.instance().changed.emit(self.settings)  # this panel and the Lithography window
+
+    def _say(self, text: str) -> None:
+        self.msg.setText(text)
+        self.msg.setVisible(bool(text) and self.inline_messages)
+        if text:
+            self.messaged.emit(text)
 
     def set_here(self, name: str) -> None:
         p, xy = self._position(name), self._here()
@@ -983,7 +1102,7 @@ class StagePositionsPanel(QtWidgets.QWidget):
         try:
             self.settings.rename_position(name, new)
         except ValueError as e:
-            self.msg.setText(str(e))
+            self._say(str(e))
             return
         self._save(f"{name} renamed {new.strip()}")
 
