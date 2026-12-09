@@ -102,3 +102,55 @@ def test_the_poller_skips_the_stage_while_waiting(mic):
     stage.clear_recovery()
     stage.set_polling(True)
     assert task.is_enabled()
+
+
+def test_the_sem_not_answering_stage_off_is_a_failed_check_too(mic):
+    """Seen on the S-3000: a stage read gets no reply, and the SEM – still relaying it – does not answer
+    the #STAGE OFF after it either.  That is one failed check (the SEM's side resynchronised quietly,
+    the next check after the wait), not the link uncertain at once; the check then recovers."""
+    link, sem, stage = mic
+    link.session.sem.timeouts.by_command["#STAGE"] = 0.3
+    sub = link.events.subscribe()
+    faults = link.session.simulator.faults
+    faults.drop_stage_replies, faults.sem_silent_after_stage_drop = 1, 1
+    n = len(link.session.simulator.received)
+    with pytest.raises(StageRecovering):
+        stage.refresh(("X",)).result(10)
+    assert link.state == "connected" and link.session.sem.uncertain is None
+    assert stage.recovering[0] == 1  # one failed check, the next one after the wait
+    assert _sent(link, n) == ["#STAGE ON", "#00R3", "#STAGE OFF"]  # no check back to back
+    assert link.submit(lambda s: s.sem.read("MAG"), POLL, "read").result(10)  # the SEM answers again
+    msgs = [e.message for e in sub.drain() if e.kind == "stage" and e.message]
+    assert any("SEM did not answer either" in m for m in msgs)
+    _wait(lambda: stage.recovering is None)  # the check: #STAGE ON (afresh), the read, #STAGE OFF
+    assert link.state == "connected" and _sent(link, n)[3:7] == ["R MAG", "#STAGE ON", "#00R3", "#STAGE OFF"]
+
+
+def test_the_sem_silent_on_every_check_ends_uncertain(mic):
+    """The stage and the SEM silent on the read and on every check: uncertain after the last check."""
+    link, sem, stage = mic
+    link.session.sem.timeouts.by_command["#STAGE"] = 0.3
+    faults = link.session.simulator.faults
+    faults.drop_stage_replies, faults.sem_silent_after_stage_drop = 3, 3
+    with pytest.raises(StageRecovering):
+        stage.refresh(("X",)).result(10)
+    _wait(lambda: link.state == "uncertain", timeout=15)
+    assert stage.recovering is None and "3 checks" in link.session.stage.uncertain
+
+
+def test_the_sem_not_answering_an_answered_read_is_uncertain_at_once(mic):
+    """The read answered but #STAGE OFF not: a real SEM problem – the usual handling (uncertain at once)."""
+    link, sem, stage = mic
+    link.session.sem.timeouts.by_command["#STAGE"] = 0.3
+    link.session.simulator.faults.drop_next_reply = 0
+    orig = link.session.sem.stage_control
+
+    def off_silent(on):
+        if not on:
+            link.session.simulator.faults.drop_next_reply = 1
+        return orig(on)
+
+    link.session.sem.stage_control = off_silent
+    with pytest.raises(Exception):
+        stage.refresh(("X",)).result(10)
+    assert link.state == "uncertain" and stage.recovering is None

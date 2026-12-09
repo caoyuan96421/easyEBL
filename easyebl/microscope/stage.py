@@ -61,7 +61,10 @@ T 3528 /°).
   read checked at once (``#STAGE ON``, the read, ``#STAGE OFF``).  A failed check waits
   :attr:`StageControl.recover_wait_s` (15 s) for the next – the port carries the SEM reads
   meanwhile, the stage reads pause and a move is refused (:class:`StageRecovering`) – up to
-  :attr:`StageControl.recover_checks` (3) checks; then the link is uncertain (Resync).  Moves
+  :attr:`StageControl.recover_checks` (3) checks; then the link is uncertain (Resync).  The SEM
+  not answering that ``#STAGE OFF`` (or a check's ``#STAGE ON`` / ``OFF``) either – observed: still
+  relaying the unanswered stage request, the stage's replies ~10 s late – is one failed check too:
+  the SEM's side is resynchronised quietly and the next check waits (never uncertain at once).  Moves
   and stops are never resent: a lost reply there makes the link uncertain at once.
 * **Stop** never waits in the queue: S0 goes out at once (also during the move job)
   and a queued move is cancelled.
@@ -79,7 +82,7 @@ import time
 from .link import READ, STAGE_CMD, MicroscopeLink
 from .s3000 import (Axis, MotionError, MotionState, StageNoResponse, StageRejectedBySem, axis_unit, from_pulses,
                     to_pulses)
-from .s3000.errors import CommandFailed
+from .s3000.errors import CommandFailed, ConnectionUncertain
 from .s3000.stage import AxisEvent
 
 __all__ = ["StageControl", "StageBusy", "StageRecovering", "AXES", "ZT_PERIOD_S"]
@@ -334,21 +337,16 @@ class StageControl:
                     return self._stage_call(session, fn)  # #STAGE OFF follows also when it fails
                 except StageNoResponse as e:
                     self.link.events.emit("stage", f"stage: {e} – relay switched off, checking again")
+                except ConnectionUncertain as e:
+                    if not self._sem_silent_too(session, e, checking=False):
+                        raise
+                    raise self._failed_check(session, e, u) from e  # (the SEM busy relaying: no check at once)
             try:
                 r = self._stage_call(session, fn)  # the check: #STAGE ON, the read, #STAGE OFF
-            except StageNoResponse as e:
-                failed = (rec[0] if rec else 0) + 1
-                if failed >= self.recover_checks:
-                    self.clear_recovery()
-                    raise session.stage.mark_uncertain(
-                        f"{e} ({failed} checks, {self.recover_wait_s:g} s apart)") from e
-                with self._lock:
-                    self._recover = (failed, time.monotonic() + self.recover_wait_s)
-                    self._schedule_check(u)
-                msg = (f"stage not responding (check {failed}/{self.recover_checks} failed) – "
-                       f"next check in {self.recover_wait_s:g} s")
-                self.link.events.emit("stage", msg, recovering=failed)
-                raise StageRecovering(msg) from e
+            except ConnectionUncertain as e:
+                if not isinstance(e, StageNoResponse) and not self._sem_silent_too(session, e, checking=True):
+                    raise
+                raise self._failed_check(session, e, u) from e
         except StageRecovering:
             raise
         except BaseException:
@@ -357,6 +355,41 @@ class StageControl:
         self.clear_recovery()
         self.link.events.emit("stage", "stage link recovered: the read was answered", recovered=True)
         return r
+
+    def _sem_silent_too(self, session, e: ConnectionUncertain, checking: bool) -> bool:
+        """The SEM did not answer ``#STAGE ON`` / ``#STAGE OFF`` (*e*) while the stage was not answering
+        either (the read had no response, or this is a recovery check): seen on the S-3000 – the SEM still
+        relaying the unanswered stage request, its replies ~10 s late.  Then it is part of the recovery,
+        not a lost link: the SEM's side is resynchronised quietly (late lines set aside), the relay state
+        forgotten (the next check switches it on afresh) – True.  Any other SEM failure: False."""
+        if isinstance(e, StageNoResponse):
+            return False
+        if not checking and not isinstance(e.__context__, StageNoResponse):
+            return False  # the read was answered (or failed otherwise): a real SEM problem
+        try:
+            late = session.sem.resync(confirm=True)
+        except Exception:  # noqa: BLE001 - not resynchronised: the usual handling
+            return False
+        self._stage_on = False
+        self.link.events.emit("stage", f"stage: the SEM did not answer either ({e}) – checking again later"
+                              + (f"; {len(late)} late line(s) set aside" if late else ""))
+        return True
+
+    def _failed_check(self, session, e, u: int) -> BaseException:
+        """One more failed check (*e*): :class:`StageRecovering` with the next check scheduled, or – after
+        :attr:`recover_checks` – the link uncertain."""
+        rec = self._recover
+        failed = (rec[0] if rec else 0) + 1
+        if failed >= self.recover_checks:
+            self.clear_recovery()
+            return session.stage.mark_uncertain(f"{e} ({failed} checks, {self.recover_wait_s:g} s apart)")
+        with self._lock:
+            self._recover = (failed, time.monotonic() + self.recover_wait_s)
+            self._schedule_check(u)
+        msg = (f"stage not responding (check {failed}/{self.recover_checks} failed) – "
+               f"next check in {self.recover_wait_s:g} s")
+        self.link.events.emit("stage", msg, recovering=failed)
+        return StageRecovering(msg)
 
     def _schedule_check(self, u: int) -> None:
         """(under _lock) The next check as a read job once the wait is over (polling or not)."""

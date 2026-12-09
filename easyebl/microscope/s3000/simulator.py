@@ -73,6 +73,9 @@ class SimOptions:
 class _Faults:
     drop_next_reply: int = 0
     drop_stage_replies: int = 0  # stage-controller lines only (the SEM's own replies still come)
+    #: after a dropped stage line, the SEM's next own reply is lost too (this many times) – seen on the
+    #: S-3000: still relaying the unanswered stage request, it did not answer #STAGE OFF
+    sem_silent_after_stage_drop: int = 0
     garble_next_echo: int = 0
     delay_next_reply: float = 0.0
 
@@ -177,6 +180,12 @@ class SimulatedInstrument:
         with self._lock:
             if not sem_reply and text[:1].isdigit() and self.faults.drop_stage_replies:
                 self.faults.drop_stage_replies -= 1
+                if self.faults.sem_silent_after_stage_drop:
+                    self.faults.sem_silent_after_stage_drop -= 1
+                    self._sem_silent = True
+                return
+            if sem_reply and getattr(self, "_sem_silent", False):
+                self._sem_silent = False
                 return
             if sem_reply or text[:1].isdigit():
                 if self.faults.drop_next_reply:

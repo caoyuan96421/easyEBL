@@ -441,7 +441,10 @@ S-3000. On top of it:
   to three tries; only then is the link *uncertain*.  A **stage position read** is sent once: with
   no reply in 2 s the relay is switched off (`#STAGE OFF`) and the read checked again at once
   (`#STAGE ON`, the read, `#STAGE OFF`); a failed check waits 15 s for the next, up to three checks,
-  before the link is *uncertain*.  Meanwhile the SEM reads go on, the status bar shows *stage not
+  before the link is *uncertain*.  When the SEM does not answer that `#STAGE OFF` either (seen on the
+  S-3000: it is still relaying the unanswered read, the stage's replies ~10 s late), that is one failed
+  check too – the SEM's side is resynchronised by itself and the next check, with a fresh `#STAGE ON`,
+  follows after the 15 s – not *uncertain* at once.  Meanwhile the SEM reads go on, the status bar shows *stage not
   responding – retrying (n/3)* and a move is refused (`stage_recover_checks` / `stage_recover_wait_s`
   in `microscope.json`).  Reads inside a move keep the three tries.  A setting or a move is never
   resent: after its reply times out the link stops at once.  Uncertain: check the SEM and the stage,
