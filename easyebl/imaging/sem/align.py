@@ -152,10 +152,11 @@ class SEMAlignRig(AlignRig):
         e = self.engine
         w = float(e.calibration.field_size_um)
         geo = dict(nx=ALIGN_PIXELS, ny=ALIGN_PIXELS, center_um=(0.0, 0.0), rotation_rad=0.0)
-        fit = float(e.fit_width(w, **geo))
-        w = min(w, fit)
+        w = min(w, float(e.capture_width(w, **geo)))  # checked on this capture's own waveform
+        if w <= 0:
+            raise AlignError("no scan fits the deflection range")
         with self._reads_held():  # nothing moves while the image is taken
-            f = e.capture(frames=1, width_um=w, **geo)
+            f = e.capture(frames=1, width_um=w, narrow=True, **geo)
             frame = None
             t0 = time.monotonic()
             while frame is None:
@@ -168,7 +169,7 @@ class SEMAlignRig(AlignRig):
                     if time.monotonic() - t0 > 300:
                         raise AlignError("the image was not taken")
             e.stop()
-        return frame.image, tuple(frame.config.pixel_size_um), w
+        return frame.image, tuple(frame.config.pixel_size_um), float(frame.config.width_um)
 
     def find_cup(self, label, click):
         from ...litho.faraday import FaradayCupError, find_cup_centre

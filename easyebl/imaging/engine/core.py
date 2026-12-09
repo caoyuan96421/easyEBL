@@ -81,15 +81,9 @@ SATURATION_WARN = 0.02
 
 def _boost_thread_priority() -> None:
     """Raise the calling thread's OS priority (Windows) – the scan thread feeds the DAQ."""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
+    from ...hal.priority import set_thread_priority
 
-        k32 = ctypes.windll.kernel32
-        k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
-    except Exception:  # noqa: BLE001
-        pass
+    set_thread_priority()  # THREAD_PRIORITY_HIGHEST (the handle typed: untyped, the call failed)
 
 
 def _explicit_geometry(changes: dict) -> bool:
@@ -563,6 +557,9 @@ class ImagingEngine:
         ``W``; µm → volts is affine (``A·p + b``), so each output component gives
         ``|W·(A q)_j + (A c + b)_j| ≤ limit`` – a bound on ``W`` – and the smallest wins."""
         changes = dict(changes)
+        if changes.get("speed") is not None:  # a speed preset: its dwell and line / frame timing
+            changes.update(_speed(changes.pop("speed")).fields())
+        changes.pop("speed", None)
         center = np.asarray(changes.pop("center_um", self.config.center_um), float)
         changes.pop("width_um", None)
         h = changes.pop("height_um", None)
@@ -586,8 +583,33 @@ class ImagingEngine:
         return float(w) * (1 - 1e-9)  # a hair inside: the stream is checked with no tolerance
 
     def fit_width(self, width_um: float, **changes) -> float:
-        """*width_um*, or :meth:`max_scan_width` if that is smaller."""
+        """*width_um*, or :meth:`max_scan_width` if that is smaller (*changes* may name a ``speed``).
+        For a capture use :meth:`capture_width`: it checks the capture's own samples."""
         return min(float(width_um), self.max_scan_width(**changes))
+
+    def _capture_candidate(self, config: RasterConfig | None, speed, changes: dict) -> RasterConfig:
+        """The configuration a :meth:`capture` with these arguments scans (before it is checked)."""
+        changes = dict(changes)
+        if speed is not None:
+            changes.update(_speed(speed).fields())
+        if "nx" in changes or "ny" in changes:
+            changes.setdefault("height_um", None)
+        changes.pop("rate", None)
+        base = config.with_(rate=self._cfg.rate) if config is not None else self._cfg
+        return base.with_(**changes)
+
+    def capture_width(self, width_um: float, speed=None, config: RasterConfig | None = None, **changes) -> float:
+        """The widest scan, at most *width_um*, that :meth:`capture` with the same *speed*, *config* and
+        *changes* takes: every sample of that capture's own waveform (its dwell, line start and flyback)
+        checked against the AO limit, with no tolerance.  0 when not even a tiny scan fits."""
+        with self._lock:
+            cand = self._capture_candidate(config, speed, dict(changes, width_um=float(width_um)))
+            w = self._fit_width(cand, cand.width_um)
+            try:
+                self._normalize(cand.with_(width_um=w), self._cal)
+            except (ValueError, OutOfFieldError):
+                return 0.0
+            return float(w)
 
     def _fit_width(self, cfg: RasterConfig, width_um: float) -> float:
         """*width_um*, or the largest width below it at which *cfg* fits the field."""
@@ -824,6 +846,7 @@ class ImagingEngine:
         frames: int = 1,
         config: RasterConfig | None = None,
         speed=None,
+        narrow: bool = False,
         **changes,
     ) -> concurrent.futures.Future:
         """Photo scan: *frames* frames integrated with the given settings, then freeze.
@@ -831,25 +854,21 @@ class ImagingEngine:
         Returns a ``Future`` resolving to the integrated :class:`Frame` (or
         raising ``RuntimeError`` if the capture was stopped).  Overrides such
         as ``nx=2560, ny=1920`` or ``speed="Photo 1"`` apply to the capture
-        only; the live settings are kept.
+        only; the live settings are kept.  An explicit size or position that does not fit the
+        deflection range raises :class:`OutOfFieldError` – unless *narrow*: then the scan is narrowed
+        to the widest that fits (:meth:`capture_width`; the Frame's config says what was scanned).
         """
-        if speed is not None:
-            changes.update(_speed(speed).fields())
-        if "nx" in changes or "ny" in changes:
-            changes.setdefault("height_um", None)
-        changes.pop("rate", None)
         frames = int(frames)
         if not 1 <= frames <= 1024:
             raise ValueError("frames must be 1…1024")
         fut: concurrent.futures.Future = concurrent.futures.Future()
         with self._lock:
             self._check_open()
-            base = config.with_(rate=self._cfg.rate) if config is not None else self._cfg
-            cand = base.with_(**changes)
+            cand = self._capture_candidate(config, speed, changes)
             try:
                 cfg = self._normalize(cand, self._cal)
             except OutOfFieldError:
-                if config is not None or _explicit_geometry(changes):
+                if not narrow and (config is not None or _explicit_geometry(changes)):
                     raise  # an explicit geometry that does not fit
                 cfg = self._normalize(cand.with_(width_um=self._fit_width(cand, cand.width_um)), self._cal)
             old = self._capture

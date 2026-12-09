@@ -118,6 +118,32 @@ def test_max_scan_width_is_exact(make_engine, changes):
     assert fr.config.width_um == pytest.approx(w)
 
 
+@pytest.mark.parametrize("live, capture", [("Photo 1", "Fast 2"), ("Slow 2", "TV"), ("TV", "Photo 1"), ("Fast 2", None)])
+def test_a_capture_at_another_speed_is_sized_on_its_own_waveform(make_engine, live, capture):
+    """Full-field capture at a speed other than the live one (the beam calibration's: live slower than
+    Fast 2 failed with 'outside ±10 V'): capture_width checks the capture's own dwell, line start and
+    flyback – it fits, 0.1 % more does not; *narrow* narrows instead of failing; without it an explicit
+    width too wide still raises."""
+    from easyebl.core import OutOfFieldError
+
+    eng, _ = make_engine()
+    eng.set_speed(live)
+    geo = dict(nx=1000, ny=1000, center_um=(0.0, 0.0), rotation_rad=0.0)
+    w = eng.capture_width(100.0, speed=capture, **geo)
+    cand = eng._capture_candidate(None, capture, dict(geo, width_um=w))
+    assert 0 < w <= 100.0 and eng._fits(cand)
+    if w < 99.9:
+        assert not eng._fits(cand.with_(width_um=w * 1.001))
+    assert eng.max_scan_width(speed=capture, **geo) == pytest.approx(w, rel=1e-6)  # (computed, not searched)
+    fr = eng.capture(frames=1, width_um=w, speed=capture, **geo).result(60)
+    assert fr.config.width_um == pytest.approx(w)
+    if w < 99.9:
+        with pytest.raises(OutOfFieldError):
+            eng.capture(frames=1, width_um=100.0, speed=capture, **geo)
+        fr = eng.capture(frames=1, width_um=100.0, speed=capture, narrow=True, **geo).result(60)
+        assert fr.config.width_um <= w * (1 + 1e-9)
+
+
 def test_beam_shift_is_clamped_to_the_field(make_engine):
     eng, _ = make_engine()
     assert eng.set_beam_shift(1e4, 0).center_um[0] < 5  # the scan starts at (nearly) the full field

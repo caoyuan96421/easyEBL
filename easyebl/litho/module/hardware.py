@@ -317,14 +317,19 @@ class BackendHardware(LithoHardware):
         n = int(px)
         geo = dict(nx=n, ny=n, center_um=(0.0, 0.0), rotation_rad=0.0)
         w = float(width_um)
-        fit = float(self.engine.fit_width(w, **geo))
+        # the widest this very capture can scan: checked on its own waveform – the speed's dwell, line
+        # start and flyback – not the live scan's
+        fit = float(self.engine.capture_width(w, speed=speed, **geo))
+        if fit <= 0:
+            raise RuntimeError(f"no {n} px scan fits the deflection range at this speed")
         if fit < w * (1 - 1e-6):
             self.status(f"imaging {fit:.4g} µm: {w:.4g} µm does not fit the deflection range")
             w = fit
         else:
             self.status(f"imaging {w:.4g} µm at {n} px")
         with self._reads_held():  # nothing moves while the image is taken: no background SEM / stage reads
-            f = self.engine.capture(frames=int(frames), width_um=w, speed=speed, **geo)
+            # narrow: should the live settings change meanwhile, the capture still narrows rather than fail
+            f = self.engine.capture(frames=int(frames), width_um=w, speed=speed, narrow=True, **geo)
             c = self.engine.config
             per_frame = self.engine.frame_time_s() * n * n / max(1, c.nx * c.ny)  # this capture's pixels
             frame = f.result(max(60.0, 4 * frames * per_frame + 30.0))
