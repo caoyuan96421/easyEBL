@@ -1289,8 +1289,9 @@ class SEMWindow(QtWidgets.QMainWindow):
                 except OSError:
                     pass
             self.notify(f"Align Rotation: turned {res['turned_deg']:+.3f}°, {res['left_deg']:+.3f}° left "
-                        f"({res['stopped']}); the cup {res['radial_um']:+.1f} µm "
-                        f"{'farther from' if res['radial_um'] >= 0 else 'nearer to'} the Stage center than recorded")
+                        f"({res['stopped']}); the cup {res['miss_um']:.0f} µm from where it was recorded "
+                        f"({res['radial_um']:+.1f} µm {'farther from' if res['radial_um'] >= 0 else 'nearer to'} "
+                        "the Stage center)")
         elif isinstance(res, AlignCancelled):
             self.notify("Align Rotation: cancelled")
         else:

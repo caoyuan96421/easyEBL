@@ -236,8 +236,10 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   with a picoammeter the beam parked there reads the reference current.  Then the stage's R turns the
   sample about the **Stage Center** (Stage tab) by the angle between where the cup is and where it was
   recorded (*Faraday Cup*, as seen from the centre), the stage goes to where the cup should now be, finds
-  and centres it again, and so on until the turn left is below 0.01° (at most 6 turns), or a turn did
-  not at least halve it (R's backlash / repeatability); R turns the short way, across 0° too.  With a
+  and centres it again, and so on until the turn left would move the cup less than **100 µm** (with the
+  stage at the recorded Faraday Cup position the cup is then within 100 µm of the centre of the field of
+  view, plus any difference in its distance from the centre), at most 6 turns, or until a turn did not
+  at least halve the angle (R's backlash / repeatability); R turns the short way, across 0° too.  With a
   picoammeter a cup found must read at least half the reference current; when it is not where the turn
   should put it, the other R direction is tried – the one that works is kept (`r_direction` in
   `litho.json`).  A difference in the cup's distance from the centre cannot be turned away: it is

@@ -2,8 +2,10 @@
 
 The Faraday cup in view is centred from an image, then R turns the sample about the **Stage center**
 by the angle between where the cup is and where it was recorded (as seen from the centre); the stage
-goes to where the cup should now be, finds and centres it again – until the turn left is below
-:data:`ALIGN_TOL_DEG`, after :data:`ALIGN_ROUNDS` turns, or when a turn did not at least halve it
+goes to where the cup should now be, finds and centres it again – until the turn left moves the cup
+less than :data:`ALIGN_TOL_UM` (the arc at its distance from the centre: with the stage at the recorded
+position the cup is then that close to the centre of the field of view, plus any radial difference a
+turn cannot change), after :data:`ALIGN_ROUNDS` turns, or when a turn did not at least halve the angle
 (:data:`ALIGN_PROGRESS`: R's backlash / repeatability).  R turns the short way (the stage's R is
 endless).  When a picoammeter is there, a cup found counts only when the beam parked in it reads at
 least :data:`ALIGN_CURRENT_FRACTION` of the first reading; when it is not where the turn should put
@@ -18,11 +20,12 @@ import math
 
 import numpy as np
 
-__all__ = ["ALIGN_TOL_DEG", "ALIGN_ROUNDS", "ALIGN_CURRENT_FRACTION", "ALIGN_PROGRESS", "AlignRig",
+__all__ = ["ALIGN_TOL_UM", "ALIGN_ROUNDS", "ALIGN_CURRENT_FRACTION", "ALIGN_PROGRESS", "AlignRig",
            "AlignCancelled", "AlignError", "CupNotFound", "align_rotation", "SimulatedRig"]
 
-#: Align Rotation stops when the turn left is below this (degrees: about R's step) …
-ALIGN_TOL_DEG = 0.01
+#: Align Rotation stops when the turn left would move the cup less than this (µm, the arc at the cup:
+#: the cup is then within it of the field's centre with the stage at its recorded position) …
+ALIGN_TOL_UM = 100.0
 #: … or after this many turns
 ALIGN_ROUNDS = 6
 #: a cup found is the cup when the beam parked in it reads at least this fraction of the first reading
@@ -103,8 +106,10 @@ def _current(rig: AlignRig) -> float | None:
 def align_rotation(rig: AlignRig, cup, centre, r_direction: int = 1) -> dict:
     """Align Rotation (module docstring): the cup recorded at stage X / Y *cup*, R's axis at *centre*.
     *r_direction*: the way + R turns the sample in stage X / Y (+1: counter-clockwise).  Returns
-    ``{"turned_deg", "left_deg", "radial_um", "r_direction", "rounds", "stopped"}`` (*radial_um*: how much
-    farther from the centre the cup is than recorded – a turn cannot change it; *stopped*: why it ended)."""
+    ``{"turned_deg", "left_deg", "arc_um", "miss_um", "radial_um", "r_direction", "rounds", "stopped"}``
+    (*arc_um*: how far the turn left would move the cup; *miss_um*: how far the cup is from where it was
+    recorded – off the field's centre with the stage there; *radial_um*: how much farther from the centre
+    the cup is than recorded – a turn cannot change it; *stopped*: why it ended)."""
     f, c = np.asarray(cup, float), np.asarray(centre, float)
     if np.hypot(*(f - c)) < 1.0:
         raise AlignError("the Faraday cup is recorded at the Stage center: a turn cannot move it")
@@ -114,6 +119,9 @@ def align_rotation(rig: AlignRig, cup, centre, r_direction: int = 1) -> dict:
     def left_of(p_):
         return math.degrees(math.remainder(want - math.atan2(*(p_ - c)[::-1]), 2 * math.pi))
 
+    def arc_of(p_, left_):  # how far a turn by left_ moves the cup at p_
+        return abs(math.radians(left_)) * float(np.hypot(*(p_ - c)))
+
     p = _cup_here(rig, " (centring)")
     ref = _current(rig)  # in the cup: what it reads there
     if ref is not None and not ref > 0:
@@ -122,9 +130,11 @@ def align_rotation(rig: AlignRig, cup, centre, r_direction: int = 1) -> dict:
     stopped = f"{ALIGN_ROUNDS} turns made"
     for rnd in range(1, ALIGN_ROUNDS + 1):
         left = left_of(p)
-        rig.log(f"Align Rotation: the cup is {left:+.4f}° from where it was recorded (about the Stage center)")
-        if abs(left) < ALIGN_TOL_DEG:
-            stopped = f"within {ALIGN_TOL_DEG:g}°"
+        arc = arc_of(p, left)
+        rig.log(f"Align Rotation: the cup is {left:+.4f}° ({arc:.0f} µm) from where it was recorded (about the "
+                f"Stage center), {np.hypot(*(p - f)):.0f} µm off it")
+        if arc < ALIGN_TOL_UM:
+            stopped = f"within {ALIGN_TOL_UM:g} µm"
             break
         if prev is not None and abs(left) > ALIGN_PROGRESS * abs(prev):
             stopped = (f"the last turn did not bring it much closer ({prev:+.4f}° → {left:+.4f}°: R's backlash / "
@@ -163,11 +173,12 @@ def align_rotation(rig: AlignRig, cup, centre, r_direction: int = 1) -> dict:
         rounds = rnd
     left = left_of(p)
     radial = float(np.hypot(*(p - c)) - np.hypot(*(f - c)))
-    out = {"turned_deg": turned, "left_deg": left, "radial_um": radial, "r_direction": sign, "rounds": rounds,
-           "stopped": stopped}
+    miss = float(np.hypot(*(p - f)))
+    out = {"turned_deg": turned, "left_deg": left, "arc_um": arc_of(p, left), "miss_um": miss, "radial_um": radial,
+           "r_direction": sign, "rounds": rounds, "stopped": stopped}
     rig.log(f"Align Rotation: turned {turned:+.4f}° in {rounds} step(s), {left:+.4f}° left ({stopped}); the "
-            f"cup is {radial:+.1f} µm {'farther from' if radial >= 0 else 'nearer to'} the Stage center than "
-            "recorded (a turn cannot change that)")
+            f"cup is {miss:.0f} µm from where it was recorded, {radial:+.1f} µm "
+            f"{'farther from' if radial >= 0 else 'nearer to'} the Stage center (a turn cannot change that)")
     return out
 
 

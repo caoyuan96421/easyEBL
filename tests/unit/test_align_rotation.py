@@ -25,14 +25,15 @@ def _turns(rig):
     return [c[1] for c in rig.calls if c[0] == "rotate"]
 
 
-@pytest.mark.parametrize("true_dir, guess, turned", [(1, 1, 2.0), (-1, 1, 2.0), (1, -1, -3.0), (-1, -1, 0.7)])
+@pytest.mark.parametrize("true_dir, guess, turned", [(1, 1, 2.0), (-1, 1, 2.0), (1, -1, -3.0), (-1, -1, 1.5)])
 def test_turns_r_until_the_cup_is_where_recorded(true_dir, guess, turned):
     """The cup in view (not centred) after the sample turned by *turned*° about the Stage center: centred from
     an image, R turned back – the R direction tried both ways when the cup is not where the remembered one
     puts it."""
     rig = _rig(turned, true_dir)
     out = align_rotation(rig, F, C, r_direction=guess)
-    assert out["r_direction"] == true_dir and abs(out["left_deg"]) < 0.01 and abs(out["radial_um"]) < 1.0
+    assert out["r_direction"] == true_dir and out["arc_um"] < 100.0 and out["miss_um"] < 100.0
+    assert abs(out["left_deg"]) < 0.01 and abs(out["radial_um"]) < 1.0  # (the simulated R lands exactly)
     assert out["turned_deg"] == pytest.approx(-true_dir * turned, abs=0.01)  # (in stage X / Y)
     assert abs(math.remainder(rig.r_deg, 360.0)) < 0.01 and np.hypot(*(rig.stage - F)) < 1.0
     assert len(_turns(rig)) == (1 if guess == true_dir else 2)
@@ -53,19 +54,35 @@ def test_reports_what_a_turn_cannot_fix():
 
 
 def test_turns_across_zero_the_short_way():
-    """R at 359.8°, aligned at 0.1°: one +0.3° turn across 0° (R is endless), done."""
-    rig = _rig(359.8, aligned=0.1)
+    """R at 358.5°, aligned at 0.5°: one +2° turn across 0° (R is endless), done."""
+    rig = _rig(358.5, aligned=0.5)
     out = align_rotation(rig, F, C)
-    assert _turns(rig) == [pytest.approx(0.1, abs=0.003)]
-    assert out["turned_deg"] == pytest.approx(0.3, abs=0.003) and abs(out["left_deg"]) < 0.01
+    assert _turns(rig) == [pytest.approx(0.5, abs=0.003)]
+    assert out["turned_deg"] == pytest.approx(2.0, abs=0.003) and abs(out["left_deg"]) < 0.01
+
+
+def test_within_100_um_at_the_cup_is_enough():
+    """The cup 0.8° off (88 µm at its 6.3 mm from the Stage center): no turn at all; 1° off (110 µm): one."""
+    rig = _rig(0.8)
+    out = align_rotation(rig, F, C)
+    assert not _turns(rig) and "within 100 µm" in out["stopped"]
+    assert out["arc_um"] == pytest.approx(math.radians(0.8) * math.hypot(2000.0, 6000.0), rel=0.01)
+    assert out["miss_um"] < 100.0
+    rig = _rig(1.0)
+    out = align_rotation(rig, F, C)
+    assert len(_turns(rig)) == 1 and out["miss_um"] < 1.0
 
 
 def test_stops_when_a_turn_does_not_help():
-    """R always lands 0.3° past its target: the second turn is no better than the first – stopped there."""
-    rig = _rig(10.0, aligned=5.0, r_errors=[0.3] * 6)
+    """R always lands 1.5° past its target (166 µm at the cup): the second turn is no better than the first –
+    stopped there; landing 0.5° past (55 µm) is good enough after one turn."""
+    rig = _rig(10.0, aligned=5.0, r_errors=[1.5] * 6, view_um=300.0)  # (in view: a field is ~500 µm)
     out = align_rotation(rig, F, C)
     assert len(_turns(rig)) == 2 and "closer" in out["stopped"]
-    assert out["left_deg"] == pytest.approx(-0.3, abs=0.01)
+    assert out["left_deg"] == pytest.approx(-1.5, abs=0.01)
+    rig = _rig(10.0, aligned=5.0, r_errors=[0.5] * 6)
+    out = align_rotation(rig, F, C)
+    assert len(_turns(rig)) == 1 and "within 100 µm" in out["stopped"]
 
 
 def test_without_a_picoammeter_the_wrong_way_is_found_by_the_image():
