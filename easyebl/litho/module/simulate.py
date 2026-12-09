@@ -22,7 +22,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..geometry import Dot, element_sizes
+from ..geometry import Shapes, as_shapes
 
 __all__ = ["WriteSimulator", "SimField", "FieldTrack", "field_track", "SimLayer", "SPEEDS", "DEFAULT_SPEED"]
 
@@ -31,6 +31,8 @@ SPEEDS = (1, 10, 100, 1000)
 DEFAULT_SPEED = 100
 #: frames per second while simulating (each paints only the shapes written since the last)
 FPS = 60
+#: the shapes painted with one path at most (a frame of a huge pattern at a high speed: millions)
+PAINT_CHUNK = 20_000
 
 C_CURRENT = (255, 60, 60)
 #: the fill of a written shape (its outline in its colour)
@@ -52,15 +54,15 @@ class SimField:
 def element_times(elements: list, params) -> np.ndarray:
     """The writing time (s) of each element at *params*: area × area dwell / step², length × line dwell
     per µm, a dot's dwell – each × its dose factor (whole-sample rounding of the dwell not included)."""
-    if not elements:
+    sh = as_shapes(elements)
+    if not len(sh):
         return np.zeros(0)
-    size = element_sizes(elements)
-    f = np.fromiter((float(e.dose_factor) for e in elements), float, len(elements))
-    kind = np.array([e.kind for e in elements])
+    size = sh.sizes()
+    f = sh.dose
     a = params.area_dwell(1.0) / params.area_step_um ** 2
     ln = params.line_dwell_per_um(1.0)
-    t = np.where(kind == "area", size * a, np.where(kind == "line", size * ln, 0.0)) * f
-    for k in np.flatnonzero(kind == "dot"):
+    t = np.where(sh.kind == 0, size * a, np.where(sh.kind == 1, size * ln, 0.0)) * f
+    for k in np.flatnonzero(sh.kind == 2):
         t[k] = params.dot_dwell(f[k]) if f[k] > 0 else 0.0
     return t
 
@@ -73,12 +75,13 @@ class FieldTrack:
     def __init__(self, elements, times, to_scs, centre, colours):
         from .view import Outline
 
-        self.elements = list(elements)
+        self.elements = elements if isinstance(elements, Shapes) else list(elements)
+        sh = as_shapes(self.elements)
         self.t_end = np.cumsum(np.asarray(times, float)) if len(times) else np.zeros(0)
-        ol = Outline(self.elements, to_scs, centre)
+        ol = Outline(sh, to_scs, centre)
         self.xy, self.off, self.polygon = ol.xy, ol.off, ol.polygon
-        self.dot = np.fromiter((isinstance(e, Dot) for e in self.elements), bool, len(self.elements))
-        self.colours = list(colours)
+        self.dot = sh.kind == 2
+        self.colours = colours if isinstance(colours, _Colours) else list(colours)
 
     @property
     def n(self) -> int:
@@ -108,8 +111,49 @@ class FieldTrack:
 def field_track(f: SimField) -> FieldTrack:
     """The shapes of field *f* in the writing order, with their writing times."""
     params = f.params()
-    els = [e for e in params.ordered(f.pattern) if e.dose_factor > 0]
-    return FieldTrack(els, element_times(els, params), f.chip.to_scs, f.centre, [f.colour(e) for e in els])
+    sh = as_shapes(f.pattern)
+    order = params.order_index(sh)
+    els = sh.take(order[sh.dose[order] > 0])
+    return FieldTrack(els, element_times(els, params), f.chip.to_scs, f.centre, _Colours(els, f.colour))
+
+
+class _Colours:
+    """The fill colour key of each element of *els* (``colour(element)``), worked out when asked.  A
+    *colour* with ``constant`` set: one key for all; with ``by_dose``: one per dose factor."""
+
+    def __init__(self, els, colour):
+        self.els, self.colour = els, colour
+
+    def __len__(self) -> int:
+        return len(self.els)
+
+    def __getitem__(self, j):
+        return self.colour(self.els[int(j)])
+
+    def groups(self, sel: np.ndarray):
+        """(key, the elements of *sel* with it) for each key among *sel*."""
+        fn = self.colour
+        if getattr(fn, "constant", False):
+            yield self[sel[0]], sel
+        elif getattr(fn, "by_dose", False):
+            d = as_shapes(self.els).dose[sel]
+            for v in np.unique(d):
+                part = sel[d == v]
+                yield self[part[0]], part
+        else:
+            yield from _key_groups([self[j] for j in sel], sel)
+
+
+def _key_groups(keys: list, sel: np.ndarray):
+    for key in dict.fromkeys(keys):
+        yield key, sel[[kk == key for kk in keys]]
+
+
+def _colour_groups(tr, sel: np.ndarray):
+    """(colour key, elements of *sel*) of the field track *tr*."""
+    if isinstance(tr.colours, _Colours):
+        return tr.colours.groups(sel)
+    return _key_groups([tr.colours[j] for j in sel], sel)
 
 
 class SimLayer(QtWidgets.QWidget):
@@ -362,10 +406,11 @@ class WriteSimulator(QtCore.QObject):
             sel = ks[kinds == code]
             if not len(sel):
                 continue
-            keys = [tr.colours[j] for j in sel]
-            for key in dict.fromkeys(keys):
-                part = sel[[kk == key for kk in keys]]
-                layer.add(tr.rows(part), self.fill_color(key), kind, len(part))
+            for key, part in _colour_groups(tr, sel):
+                col = self.fill_color(key)
+                for a in range(0, len(part), PAINT_CHUNK):  # a path of at most so many shapes at a time
+                    q = part[a:a + PAINT_CHUNK]
+                    layer.add(tr.rows(q), col, kind, len(q))
                 if kind == "area":
                     self._n_filled += len(part)
 

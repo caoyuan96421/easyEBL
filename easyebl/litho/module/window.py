@@ -42,6 +42,12 @@ GDS_FILTER = "GDSII (*.gds *.gds2 *.gdsii);;All files (*)"
 class _RunSignals(QtCore.QObject):
     event = QtCore.Signal(str, object)
     progress = QtCore.Signal(float)
+    loaded = QtCore.Signal(object, object)  # (load token, error | None): GDS files read in the background
+
+
+#: a GDS file at least this large (bytes) is read in the background when the schedule is planned on
+#: an edit (or set): the window stays live; smaller ones are read on the spot
+BACKGROUND_GDS_BYTES = 20_000_000
 
 
 def _set_text(label, text: str) -> None:
@@ -66,6 +72,8 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.bridge = GuiBridge(self)
         self.sig = _RunSignals(self)
         self.sig.event.connect(self._on_event)
+        self.sig.loaded.connect(self._gds_loaded)
+        self._loading = None  # (token, paths) of the GDS files being read in the background
         self.measured_pa = None  # the beam current measured last (pA), for a run after the fixed steps
         self.measured_map = None  # the beam current map measured last (CurrentMap; Map beam current)
         if hardware is not None and not isinstance(hardware, LithoHardware) and callable(hardware):
@@ -185,7 +193,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._replan_timer = QtCore.QTimer(self)
         self._replan_timer.setSingleShot(True)
         self._replan_timer.setInterval(120)
-        self._replan_timer.timeout.connect(self.replan)
+        self._replan_timer.timeout.connect(self._replan_live)
         self._timer = QtCore.QTimer(self)
         self._live_key = None  # what the plot shows of the stage, the FoV and the scan (_tick)
         self._timer.timeout.connect(self._tick)
@@ -637,6 +645,73 @@ class LithoWindow(QtWidgets.QMainWindow):
     def _replan_soon(self):
         self._replan_timer.start()
 
+    # ---------------------------------------------------------------- large GDS files: read in the background
+    def _unread_gds(self) -> list:
+        """The large GDS files of the schedule's Exposures not read yet (:data:`BACKGROUND_GDS_BYTES`)."""
+        out = []
+        for op in self.schedule.operations:
+            path = getattr(op, "path", "") if isinstance(op, Exposure) else ""
+            if not path or path in out or self.library.is_loaded(path):
+                continue
+            try:
+                if os.path.getsize(path) >= BACKGROUND_GDS_BYTES:
+                    out.append(path)
+            except OSError:
+                continue  # not there: the plan says so
+        return out
+
+    @property
+    def loading(self) -> bool:
+        """GDS files are being read in the background (the plan follows)."""
+        return self._loading is not None
+
+    def _replan_live(self) -> None:
+        """Plan again – once the large GDS files are read, in the background (the window stays live;
+        the plan follows when they are in)."""
+        paths = self._unread_gds()
+        if not paths:
+            self.replan()
+            return
+        if self._loading is not None and set(paths) <= set(self._loading[1]):
+            return  # on its way: planned when read
+        token = object()
+        self._loading = (token, paths)
+        ops = [op for op in self.schedule.operations if isinstance(op, Exposure) and op.path in paths]
+        size = sum(os.path.getsize(q) for q in paths) / 1e6
+        names = ", ".join(os.path.basename(q) for q in paths)
+        self.log(f"reading {names} ({size:.0f} MB) in the background …")
+        self.statusBar().showMessage(f"Reading {names} …")
+        lib = self.library
+        t0 = time.perf_counter()
+
+        def job():
+            err = None
+            try:
+                for q in paths:
+                    lib.library(q)
+                for op in ops:  # the fields of each (their extents: the cells flattened, kept)
+                    try:
+                        exposure_fields(op, lib)
+                    except Exception:  # noqa: BLE001 - the plan says what is wrong
+                        pass
+            except Exception as e:  # noqa: BLE001
+                err = e
+            self.sig.loaded.emit((token, time.perf_counter() - t0, names), err)
+
+        threading.Thread(target=job, name="litho-gds-read", daemon=True).start()
+
+    def _gds_loaded(self, info, err) -> None:
+        token, dt, names = info
+        if self._loading is None or self._loading[0] is not token:
+            return  # a later read took over
+        self._loading = None
+        self.statusBar().clearMessage()
+        if err is not None:
+            self.log(f"reading {names} failed: {type(err).__name__}: {err}")
+        else:
+            self.log(f"{names} read in {dt:.1f} s")
+        self._replan_live()
+
     def replan(self):
         self.plans = self._plan()
         self.tab_schedule.set_plans(self.plans)
@@ -706,7 +781,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.view._fitted = False
         self.tab_schedule.set_schedule(schedule)
         self._title()
-        self.replan()
+        self._replan_live()
 
     # ================================================================ files
     def _confirm_discard(self) -> bool:

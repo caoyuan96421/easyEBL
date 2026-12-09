@@ -46,6 +46,10 @@ def _row_spans(px: np.ndarray, py: np.ndarray, y: float) -> np.ndarray:
     return xs.reshape(-1, 2) if len(xs) % 2 == 0 else xs[: len(xs) - 1].reshape(-1, 2)
 
 
+#: :func:`raster_spans_arrays` fills this many polygons at a time (a few million at once: GBs of temporaries)
+SPAN_CHUNK = 250_000
+
+
 @dataclass
 class Spans:
     """Scan-line runs of raster fills, as descriptors (no points): run *r* is the grid points
@@ -96,6 +100,16 @@ def raster_spans_arrays(allp: np.ndarray, nv: np.ndarray, step_um, origin_um=(0.
     s_p = np.broadcast_to(np.asarray(step_um, float), (m,)).copy()
     if not np.all(s_p > 0):
         raise ValueError("step_um must be positive")
+    if m > SPAN_CHUNK:  # each polygon's runs are its own: a chunk of them at a time (the temporaries small)
+        ends = np.cumsum(nv)
+        parts = []
+        for a in range(0, m, SPAN_CHUNK):
+            b = min(m, a + SPAN_CHUNK)
+            v0 = int(ends[a - 1]) if a else 0
+            sp = raster_spans_arrays(allp[v0:int(ends[b - 1])], nv[a:b], s_p[a:b], origin_um, direction, serpentine,
+                                     reverse, window)
+            parts.append(Spans(sp.poly + a, sp.j, sp.i0, sp.n, sp.flip))
+        return Spans(*(np.concatenate([getattr(q, f) for q in parts]) for f in ("poly", "j", "i0", "n", "flip")))
     gx, gy = (float(origin_um[0]), float(origin_um[1]))
     k = 1 if direction == "x" else 0  # the row axis
     if direction == "y":

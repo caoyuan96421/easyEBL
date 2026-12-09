@@ -558,6 +558,23 @@ image*).  It shows:
 - the named stage positions, and the stage with its current field of view: the full deflection
   field (green) and, when the SEM imaging window scans a reduced or shifted area, that area (red).
 
+**Reading a large GDS.** A GDS file is read once and held **packed**: each cell's shapes as a few
+large arrays (every vertex in one, one dose / layer / datatype per shape), not one object per shape;
+references (arrays too) are flattened as one transform of those arrays, and the gdstk library is let
+go once read.  The planner, the writer (order, fill, shots) and the plot all work on the arrays.  A
+fractured file of 4.8 million polygons (296 MB) reads in about 5 s into about 0.4 GB (it took over
+5.5 GB and was still not done).  A file of 20 MB or more is read in the background when the schedule
+is set or edited: the window stays live ("Reading …" in the status bar) and the plan follows.
+
+A field (or the gray whole GDS) of more than 2 million outline points is drawn at a **level of
+detail**: zoomed out, the outline of a 512 × 512 coverage grid of its shapes (Color by dose: one per
+dose level); zoomed in to at most 1.5 million points in view, the shapes in view themselves – drawn
+again 150 ms after a pan / zoom changes which.  The gray whole GDS is left out when it is just the
+fields again (the top cell only places them, every layer written).  The fill works through 250 000
+polygons at a time, and Simulate write paints at most 20 000 shapes per path.  On that 4.8 million
+polygon file the window reads, plans and draws it in about 12 s at about 1 GB more than an empty
+window (Simulate write: about 1.2 GB more again).
+
 **Drawing a large GDS.** The GDS is read once and kept in memory; panning and zooming never read it
 again.  The static drawing – the gray GDS outlines, the patterns (plain, by field, by dose, the
 selected step's) and the written fills – is not painted by Qt on every repaint: a **frame buffer**
@@ -827,7 +844,9 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     field; its centre is the cell's bounding-box centre, or (checkbox) the cell's origin.
     **Writing order** (combo box, the shapes in each field): *Least travel* (default – from the field
     centre, always the nearest shape next, from where the beam left the last one to where the next
-    starts: the shortest blanked jumps, about 1.5 s to order 77 000 shapes), *As in file* (the GDS
+    starts: the shortest blanked jumps, about 1.5 s to order 77 000 shapes; above 200 000 shapes –
+    a minute for millions – rows of the typical shape's height back and forth instead, from the end
+    nearer the start: about 1.5 s for 4.8 million), *As in file* (the GDS
     order), *By Y position (CCS)* (rows from bottom to top, a row the typical shape's height, back and
     forth across), *By size* (dots, lines, then areas from small to large), *By dose factor* (low to
     high) and *By layer* (low to high); in the last three, shapes alike are written in least travel.

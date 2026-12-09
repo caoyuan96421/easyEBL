@@ -74,6 +74,7 @@ from .compiler import VectorScanSettings, scan_settings
 from .coords import ChipTransform, FieldMap, StageAxes, check_field, fit_chip, stage_rotation
 from .fieldcal import (Condition, FieldCalConfig, FieldCalError, FieldCalResult, measure_field_calibration,
                        shift_pattern)
+from .geometry import as_shapes
 from .height import Z_MATCH_UM
 from .schedule import (FIXED_STEPS, field_pattern, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary,
                        Schedule,
@@ -675,7 +676,7 @@ class SimulatedHardware(LithoHardware):
     def placement_error(self, rec, centre_ccs, chip_nominal: ChipTransform) -> float:
         """Max distance (true stage µm) between where an exposure was written and where its FCS really
         is (*centre_ccs*: the field centre, *chip_nominal*: the chip's nominal CCS → SCS map)."""
-        pts = np.vstack([np.atleast_2d(e.points) for e in rec["pattern"]])
+        pts = as_shapes(rec["pattern"]).xy
         xcs = rec["transform"].apply(pts)
         written = self.beam.to_bcs(xcs) @ np.linalg.inv(self.B).T + np.asarray(rec["stage"], float)
         true = self.true_position(chip_nominal.to_scs(pts + np.asarray(centre_ccs, float)))

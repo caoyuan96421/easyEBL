@@ -20,7 +20,7 @@ import os
 import numpy as np
 
 from ..core.transforms import AffineTransform
-from .gds import GDSError
+from .gds import GDSError, reference_transform  # noqa: F401 - reference_transform: kept here too
 from .schedule import PatternLibrary, PatternSpec
 
 __all__ = ["FractureField", "ImportOptions", "find_fields", "order_fields", "reference_transform"]
@@ -54,62 +54,48 @@ class ImportOptions:
     layers: list | None = None
 
 
-def reference_transform(ref) -> AffineTransform:
-    """gdstk reference placement (x reflection, magnification, rotation, then origin) as a transform."""
-    m = AffineTransform.translation(*ref.origin) @ AffineTransform.rotation(ref.rotation or 0.0) \
-        @ AffineTransform.scaling(ref.magnification or 1.0)
-    if ref.x_reflection:
-        m = m @ AffineTransform.scaling(1.0, -1.0)
-    return m
-
-
 def _placements(ref) -> list:
-    """Cell → layout transform of every placement of *ref* (arrays: one per element; the library is not modified)."""
-    t = reference_transform(ref)
-    rep = ref.repetition
-    if rep is None or rep.size <= 1:
-        return [t]
-    return [AffineTransform.translation(float(x), float(y)) @ t for x, y in rep.get_offsets()]
+    """Cell → layout transform of every placement of *ref* (a :class:`~easyebl.litho.gds.CellRef`)."""
+    return ref.placements()
 
 
 def find_fields(path: str, options: ImportOptions | None = None, library: PatternLibrary | None = None) -> list:
     """The non-empty fields of a fractured GDS file (see module docstring), in file order."""
     o = options or ImportOptions()
     library = library or PatternLibrary()
-    lib = library.library(path)
-    tops = lib.top_level()
+    gf = library.library(path)
+    tops = gf.tops
     source = o.source
     top = None
     if source in ("auto", "references"):
         if o.top:
-            top = next((c for c in lib.cells if c.name == o.top), None)
-            if top is None:
+            if o.top not in gf.cells:
                 raise GDSError(f"cell {o.top!r} not found")
+            top = o.top
         elif len(tops) == 1:
             top = tops[0]
         if source == "auto":
-            source = "references" if top is not None and top.references else "cells"
+            source = "references" if top is not None and gf.refs.get(top) else "cells"
         elif top is None:
             raise GDSError(f"file has {len(tops)} top cells; name the one that places the fields")
     path = os.path.abspath(path)
     items = []
     if source == "references":
         k = 0
-        for r in top.references:
-            name = r.cell.name if hasattr(r.cell, "name") else str(r.cell)
+        for r in gf.refs.get(top, []):
             for t in _placements(r):
                 k += 1
-                items.append((f"{name} #{k}", name, t))
+                items.append((f"{r.cell} #{k}", r.cell, t))
     elif source == "cells":
-        for name in (o.cells if o.cells is not None else [c.name for c in tops]):
+        for name in (o.cells if o.cells is not None else list(tops)):
             items.append((name, name, AffineTransform.identity()))
     else:
         raise ValueError("source must be 'auto', 'references' or 'cells'")
     out = []
     for label, cell, t in items:
-        pat = library.get(PatternSpec("gds", path, cell, o.layers, t))
-        if len(pat):
-            out.append(FractureField(label, path, cell, t, pat.bbox, len(pat)))
+        n, bbox = library.extent(PatternSpec("gds", path, cell, o.layers, t))
+        if n:
+            out.append(FractureField(label, path, cell, t, bbox, n))
     return out
 
 

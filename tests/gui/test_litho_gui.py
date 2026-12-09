@@ -1030,6 +1030,25 @@ def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     assert win.a_move.text() == "Move pattern…"
 
 
+def test_a_large_gds_is_read_in_the_background(win, tmp_path, qtbot, monkeypatch):
+    """A GDS of BACKGROUND_GDS_BYTES or more: set_schedule returns at once, the file is read on a thread
+    (the window stays live) and the plan follows; a file read already is planned on the spot."""
+    from easyebl.litho.module import window as wmod
+
+    monkeypatch.setattr(wmod, "BACKGROUND_GDS_BYTES", 1)
+    path = _dose_gds(tmp_path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    assert win.loading or win.library.is_loaded(path)
+    qtbot.waitUntil(lambda: bool(not win.loading and win.plans and win.plans[-1].fields), timeout=20000)
+    assert win.library.is_loaded(path) and "read in" in win.log_box.toPlainText()
+    assert len(win.view.sim_fields) == 2
+    win.plans = None
+    win.set_schedule(s)  # read already: planned at once
+    assert not win.loading and win.plans
+
+
 def test_simulate_write_plays_shape_by_shape_in_order(win, tmp_path, qtbot):
     """Simulate write: the fields in the run's order, each field's shapes in the writer's order, each
     taking its writing time, painted into a frame buffer over the frozen plot; the one being written
@@ -1051,7 +1070,8 @@ def test_simulate_write_plays_shape_by_shape_in_order(win, tmp_path, qtbot):
     f = fields[0]
     p = f.params()
     tr = field_track(f)
-    assert p.order == "least_travel" and [id(e) for e in tr.elements] == [id(e) for e in p.ordered(f.pattern)]
+    assert p.order == "least_travel" and [(e.bbox, e.dose_factor) for e in tr.elements] == \
+        [(e.bbox, e.dose_factor) for e in p.ordered(f.pattern) if e.dose_factor > 0]
     sq = tr.elements[0]  # a 10 µm square at dose factor d: its points × the dwell × d
     t0 = 100.0 / p.area_step_um ** 2 * p.area_dwell(1.0) * sq.dose_factor
     assert t0 == pytest.approx(100e-8 * 300e-6 * sq.dose_factor / 100e-12)  # (= area × dose / 100 pA)

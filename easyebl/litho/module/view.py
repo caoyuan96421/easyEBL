@@ -31,8 +31,8 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..coords import StageAxes
-from ..geometry import Dot, Polygon, Polyline
-from ..gds import _layer_ok
+from ..geometry import Shapes, as_shapes
+from ..gds import layer_mask
 from ...core.transforms import AffineTransform
 from ..schedule import (FIELD0_NAME, Exposure, PatternSpec, exposure_fields, exposure_point_weights,
                         field_pattern)
@@ -240,31 +240,35 @@ class Outline:
     element starts in it (element k: ``xy[off[k]:off[k + 1] - 1]``); *doses* each one's dose factor."""
 
     def __init__(self, pattern, to_scs=None, centre=(0.0, 0.0)):
-        els = list(pattern)
-        self.n = len(els)
-        self.doses = np.fromiter((float(e.dose_factor) for e in els), float, self.n)
-        self.polygon = np.fromiter((isinstance(e, Polygon) for e in els), bool, self.n)
+        s = as_shapes(pattern)
+        self.n = len(s)
+        self.doses = s.dose.astype(float)
+        self.polygon = s.kind == 0
         self._by_dose = None
-        if not els:
+        if not self.n:
             self.xy, self.off = np.zeros((0, 2)), np.zeros(1, int)
             return
-        pts = [np.array([[e.x, e.y]], float) if isinstance(e, Dot) else e.points for e in els]
-        n = np.fromiter((len(q) for q in pts), int, self.n)
-        closed = np.fromiter((not isinstance(e, Polyline) for e in els), int, self.n)  # polygons, dots
-        raw = np.concatenate(pts)
-        raw = np.vstack([raw, [[np.nan, np.nan]]])  # the last row: the separator
-        rs = np.r_[0, np.cumsum(n)[:-1]]
+        n = s.counts
+        closed = s.kind != 1  # polygons, dots: back to the first point
         ln = n + closed + 1
         os_ = np.r_[0, np.cumsum(ln)]
-        j = np.arange(os_[-1]) - np.repeat(os_[:-1], ln)
-        nn, cl, r0 = np.repeat(n, ln), np.repeat(closed, ln), np.repeat(rs, ln)
-        idx = np.where(j < nn, r0 + j, np.where((j == nn) & (cl == 1), r0, len(raw) - 1))
-        xy = raw[idx] + np.asarray(centre, float)
+        xy = np.full((int(os_[-1]), 2), np.nan)
+        xy[np.arange(len(s.xy)) + np.repeat(os_[:-1] - s.off[:-1], n)] = s.xy
+        cl = np.flatnonzero(closed)
+        xy[os_[cl] + n[cl]] = s.xy[s.off[cl]]
+        xy += np.asarray(centre, float)
         self.xy = to_scs(xy) if to_scs is not None else xy
         self.off = os_
 
     def shape(self, k: int) -> np.ndarray:
         return self.xy[self.off[k]:self.off[k + 1] - 1]
+
+    def rings(self, ks) -> tuple:
+        """(points, how many each) of elements *ks*: each one's :meth:`shape` in turn."""
+        ks = np.asarray(ks, np.int64)
+        ln = self.off[ks + 1] - self.off[ks] - 1
+        st = np.repeat(self.off[ks], ln) + (np.arange(int(ln.sum())) - np.repeat(np.cumsum(ln) - ln, ln))
+        return self.xy[st], ln
 
     def written_bounds(self):
         """(x0, y0, x1, y1) around the elements written (dose factor > 0); None: none."""
@@ -298,48 +302,216 @@ class Outline:
         return self._by_dose
 
 
+#: a field (or the whole GDS) with more outline points than this is drawn at a level of detail
+#: (:class:`LodOutline`): its outlines would take GBs and seconds to draw
+LOD_POINTS = 2_000_000
+#: zoomed in to at most this many outline points in view: those shapes themselves
+LOD_VIEW_POINTS = 1_500_000
+#: the coverage drawn zoomed out: a grid of this many cells along the pattern's longer side
+LOD_GRID = 512
+#: Color by dose zoomed out: at most this many dose levels (more: grouped into as many bins)
+LOD_DOSES = 64
+
+
+class _LodPiece:
+    """What a :class:`LodOutline` draws for one view: as an :class:`Outline` – *xy* (NaN-separated),
+    :meth:`by_dose`, :meth:`written_bounds`."""
+
+    def __init__(self, xy, by_dose: dict, wb):
+        self.xy, self._by_dose, self._wb = xy, by_dose, wb
+
+    def by_dose(self) -> dict:
+        return self._by_dose
+
+    def written_bounds(self):
+        return self._wb
+
+
+def _boundary(occ: np.ndarray, x0: float, y0: float, cs: float) -> np.ndarray:
+    """The outline of the occupied cells of the grid *occ* (H, W; cell (0, 0) at *x0*, *y0*, *cs* wide):
+    each straight run of its border one segment, NaN-separated (M, 2)."""
+    p = np.pad(occ, 1)
+    segs = []
+    for horiz in (True, False):
+        # the cell edges between occupied and empty: rows of grid lines (horizontal) or columns (vertical)
+        f = (p[1:, 1:-1] != p[:-1, 1:-1]) if horiz else (p[1:-1, 1:] != p[1:-1, :-1]).T
+        d = np.diff(np.pad(f, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+        k, a = np.nonzero(d == 1)
+        _, b = np.nonzero(d == -1)
+        if not len(k):
+            continue
+        line, s0, s1 = k * cs, a * cs, b * cs
+        if horiz:
+            segs.append(np.column_stack([x0 + s0, y0 + line, x0 + s1, y0 + line]))
+        else:
+            segs.append(np.column_stack([x0 + line, y0 + s0, x0 + line, y0 + s1]))
+    if not segs:
+        return np.zeros((0, 2))
+    s = np.vstack(segs)
+    out = np.full((3 * len(s), 2), np.nan)
+    out[0::3], out[1::3] = s[:, :2], s[:, 2:]
+    return out
+
+
+class LodOutline:
+    """A huge pattern's outlines at a level of detail (more than :data:`LOD_POINTS` points): zoomed out,
+    the outline of the cells of a coverage grid the shapes fall in (:data:`LOD_GRID`; Color by dose:
+    one per dose level); zoomed in to at most :data:`LOD_VIEW_POINTS` points in view, the
+    :class:`Outline` of the shapes in view.  *to_scs* must be affine (a chip map)."""
+
+    def __init__(self, pattern, to_scs=None, centre=(0.0, 0.0)):
+        s = as_shapes(pattern)
+        self.s, self.n = s, len(s)
+        self.to_scs = to_scs if to_scs is not None else (lambda p: np.asarray(p, float))
+        self.centre = np.asarray(centre, float)
+        self.b = s.bounds() + np.r_[self.centre, self.centre]  # each shape's box, field centre added
+        o = np.asarray(self.to_scs(np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])), float)
+        self._a_inv = np.linalg.inv(np.column_stack([o[1] - o[0], o[2] - o[0]]))
+        self._t = o[0]
+        self._pts = s.counts + (s.kind != 1) + 1  # outline rows per shape
+        w = s.dose > 0
+        if w.any():
+            bb = self.b[w]
+            c = np.array([[bb[:, 0].min(), bb[:, 1].min()], [bb[:, 2].max(), bb[:, 1].min()],
+                          [bb[:, 0].min(), bb[:, 3].max()], [bb[:, 2].max(), bb[:, 3].max()]])
+            q = np.asarray(self.to_scs(c), float)
+            lo, hi = q.min(0), q.max(0)
+            self._wb = (float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1]))
+        else:
+            self._wb = None
+        self._cover = None
+        self._last = (None, None)  # (key, piece)
+
+    def written_bounds(self):
+        return self._wb
+
+    def _in_view(self, rect) -> np.ndarray | None:
+        """The shapes whose box meets the SCS rectangle *rect* (x0, y0, x1, y1); None: all."""
+        if rect is None:
+            return None
+        x0, y0, x1, y1 = rect
+        c = (np.array([[x0, y0], [x1, y0], [x0, y1], [x1, y1]], float) - self._t) @ self._a_inv.T
+        lo, hi = c.min(0), c.max(0)
+        b = self.b
+        return np.flatnonzero((b[:, 0] <= hi[0]) & (b[:, 2] >= lo[0]) & (b[:, 1] <= hi[1]) & (b[:, 3] >= lo[1]))
+
+    def key(self, rect) -> tuple:
+        """What :meth:`view` draws for *rect*: ("cover",) or ("in", the shapes in view)."""
+        idx = self._in_view(rect)
+        n = int(self._pts.sum() if idx is None else self._pts[idx].sum())
+        if n > LOD_VIEW_POINTS:
+            return ("cover",)
+        if idx is None:
+            return ("in", self.n, 0, self.n - 1, -1)
+        if not len(idx):
+            return ("in", 0)
+        return ("in", len(idx), int(idx[0]), int(idx[-1]), int(idx.sum()))
+
+    def view(self, rect) -> _LodPiece:
+        """The outlines to draw with the plot showing the SCS rectangle *rect* (None: all)."""
+        k = self.key(rect)
+        if self._last[0] == k:
+            return self._last[1]
+        if k[0] == "cover":
+            piece = self.coverage()
+        else:
+            idx = self._in_view(rect)
+            ol = Outline(self.s if idx is None else self.s.take(idx), self.to_scs, self.centre)
+            piece = _LodPiece(ol.xy, ol.by_dose(), self._wb)
+        self._last = (k, piece)
+        return piece
+
+    def coverage(self) -> _LodPiece:
+        """The outline of the coverage grid (all shapes, and per dose level), kept."""
+        if self._cover is not None:
+            return self._cover
+        b = self.b
+        x0, y0 = b[:, 0].min(), b[:, 1].min()
+        span = max(b[:, 2].max() - x0, b[:, 3].max() - y0, 1e-9)
+        cs = span / LOD_GRID
+        w = h = LOD_GRID
+        i0 = np.clip(((b[:, 0] - x0) / cs).astype(np.int64), 0, w - 1)
+        i1 = np.clip(((b[:, 2] - x0) / cs).astype(np.int64), 0, w - 1)
+        j0 = np.clip(((b[:, 1] - y0) / cs).astype(np.int64), 0, h - 1)
+        j1 = np.clip(((b[:, 3] - y0) / cs).astype(np.int64), 0, h - 1)
+        # every cell each shape's box covers (a shape larger than a cell: several)
+        nx, ny = i1 - i0 + 1, j1 - j0 + 1
+        k = nx * ny
+        cell = np.zeros(0, np.int64)
+        shape = np.zeros(0, np.int64)
+        if len(k):
+            shape = np.repeat(np.arange(len(k)), k)
+            r = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
+            cell = (j0[shape] + r // nx[shape]) * w + i0[shape] + r % nx[shape]
+        occ = np.zeros(w * h, bool)
+        occ[cell] = True
+        xy = self.to_scs(_boundary(occ.reshape(h, w), x0, y0, cs))
+        doses = self.s.dose
+        lv = np.unique(doses)
+        if len(lv) > LOD_DOSES:  # binned: each bin drawn at its shapes' mean dose
+            edges = np.linspace(lv[0], lv[-1], LOD_DOSES + 1)
+            g = np.clip(np.searchsorted(edges, doses, side="right") - 1, 0, LOD_DOSES - 1)
+            rep = np.bincount(g, weights=doses, minlength=LOD_DOSES) / np.maximum(np.bincount(g, minlength=LOD_DOSES), 1)
+        else:
+            g = np.searchsorted(lv, doses)
+            rep = lv
+        by = {}
+        gs = g[shape]
+        for gi in np.unique(g):
+            o = np.zeros(w * h, bool)
+            o[cell[gs == gi]] = True
+            by[float(rep[gi])] = self.to_scs(_boundary(o.reshape(h, w), x0, y0, cs))
+        self._cover = _LodPiece(xy, by, self._wb)
+        return self._cover
+
+
 def _chip_key(g) -> tuple:
     return tuple(np.round(np.asarray(g.linear, float).ravel(), 12)) + tuple(np.round(np.asarray(g.offset, float), 9))
-
-
-def _centroid(ring: np.ndarray) -> np.ndarray:
-    """The area centroid of a closed polygon ring (the vertex mean when it has no area)."""
-    p = np.asarray(ring, float)
-    if len(p) > 1 and np.allclose(p[0], p[-1]):
-        p = p[:-1]
-    q = np.roll(p, -1, axis=0)
-    cross = p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]
-    a = cross.sum() / 2.0
-    if abs(a) < 1e-12:
-        return p.mean(0)
-    return np.array([((p[:, 0] + q[:, 0]) * cross).sum(), ((p[:, 1] + q[:, 1]) * cross).sum()]) / (6.0 * a)
 
 
 def snap_targets(op, library) -> tuple[np.ndarray, list]:
     """Where a marker pick snaps, for the Exposure *op*: every corner and the centre of every polygon of
     its GDS (all layers, also outside its fields), dots and path points – in CCS.  Returns (points
     (N, 2), kinds: "corner" / "centre" / "point")."""
-    pts, kinds = [], []
-    for e in _whole_gds(op, library) if op.path else []:
-        if isinstance(e, Dot):
-            pts.append((e.x, e.y))
-            kinds.append("point")
-        elif isinstance(e, Polygon):
-            ring = np.asarray(e.points, float)
-            pts.extend(map(tuple, ring))
-            kinds.extend(["corner"] * len(ring))
-            pts.append(tuple(_centroid(ring)))
-            kinds.append("centre")
-        else:
-            ring = np.asarray(e.points, float)
-            pts.extend(map(tuple, ring))
-            kinds.extend(["point"] * len(ring))
-    if not pts:
+    sh = as_shapes(_whole_gds(op, library)) if op.path else Shapes.empty()
+    if not len(sh):
         return np.zeros((0, 2)), []
-    a = np.asarray(pts, float)
+    n = sh.counts
+    poly = sh.kind == 0
+    # each element's points (a polygon's: corners, then its centre), element after element
+    cen = np.zeros((len(sh), 2))
+    pi = np.flatnonzero(poly)
+    if len(pi):
+        cen[pi] = _centroids(sh.take(pi))
+    m = n + poly
+    o = np.r_[0, np.cumsum(m)]
+    a = np.empty((int(o[-1]), 2))
+    a[np.arange(len(sh.xy)) + np.repeat(o[:-1] - sh.off[:-1], n)] = sh.xy
+    a[o[1:][pi] - 1] = cen[pi]
+    code = np.repeat(np.where(poly, 0, 2), m)  # 0 corner, 1 centre, 2 point
+    code[o[1:][pi] - 1] = 1
     _, keep = np.unique(np.round(a, 6), axis=0, return_index=True)  # shared corners once
     keep = np.sort(keep)
-    return a[keep], [kinds[i] for i in keep]
+    names = ("corner", "centre", "point")
+    return a[keep], [names[c] for c in code[keep]]
+
+
+def _centroids(sh) -> np.ndarray:
+    """(N, 2) the area centroid of each polygon of *sh* (the vertex mean when it has no area)."""
+    st, n = sh.off[:-1], sh.counts
+    p = sh.xy
+    nxt = np.arange(1, len(p) + 1)
+    nxt[sh.off[1:] - 1] = st
+    q = p[nxt]
+    cross = p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]
+    a = np.add.reduceat(cross, st) / 2.0
+    cx = np.add.reduceat((p[:, 0] + q[:, 0]) * cross, st)
+    cy = np.add.reduceat((p[:, 1] + q[:, 1]) * cross, st)
+    mean = np.add.reduceat(p, st, axis=0) / n[:, None]
+    ok = np.abs(a) >= 1e-12
+    out = mean.copy()
+    out[ok] = np.column_stack([cx[ok], cy[ok]]) / (6.0 * a[ok])[:, None]
+    return out
 
 
 def _whole_gds(op, library):
@@ -356,6 +528,18 @@ def _whole_gds(op, library):
                                        AffineTransform.translation(*map(float, op.offset))))
     except Exception:  # noqa: BLE001 - shown as a warning elsewhere
         return []
+
+
+def _all_in_fields(op, library) -> bool:
+    """Every shape of *op*'s GDS is in its fields, on layers it writes: its top cell places the fields and
+    has no shapes of its own, every layer written, no array (the gray whole GDS would draw them again)."""
+    try:
+        gf = library.library(op.path)
+        top = op.top or (gf.tops[0] if len(gf.tops) == 1 else None)
+        return bool(top is not None and op.layers is None and not getattr(op, "array", None)
+                    and not len(gf.cells.get(top, ())) and gf.refs.get(top))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _same_fields(a: list, b: list) -> bool:
@@ -479,6 +663,13 @@ class StageView(pg.PlotWidget):
         self.getPlotItem().getViewBox().sigRangeChanged.connect(lambda *_: self._dots_timer.start()
                                                                 if self.show_dots else None)
         self.getPlotItem().getViewBox().sigRangeChanged.connect(lambda *_: self._sim_view_changed())
+        self._lod_active: list = []
+        self._lod_timer = QtCore.QTimer(self)
+        self._lod_timer.setSingleShot(True)
+        self._lod_timer.setInterval(150)
+        self._lod_timer.timeout.connect(self._lod_view_changed)
+        self.getPlotItem().getViewBox().sigRangeChanged.connect(
+            lambda *_: self._lod_timer.start() if self._lod_active else None)
         self.dose_range = None  # (lowest, highest) dose factor drawn
         self.legend = QtWidgets.QLabel(self)
         self.legend.setStyleSheet("background:rgba(20,20,26,210);color:#ddd;padding:3px")
@@ -554,6 +745,7 @@ class StageView(pg.PlotWidget):
                      chips: dict | None = None) -> None:
         """*chips*: {chip name: measured ChipTransform} (else nominal)."""
         self._ctx = (schedule, library, plans, axes, selected, chips)
+        self._lod_active = []  # the LodOutlines drawn (pan / zoom: drawn again when their detail changes)
         dot_fields = []
         normal, warned, sel, sel_warned, fovs, origins, glob, loc, axes_lines = [], [], [], [], [], [], [], [], []
         by_field, by_dose = [], []  # (field number, shape), (dose factor, shape)
@@ -603,7 +795,7 @@ class StageView(pg.PlotWidget):
                 except Exception:  # noqa: BLE001
                     pat = []
                 c = np.asarray(fp.centre_ccs, float)
-                ol = self._outline(pat, g, c)
+                ol = self._field_outline(pat, g, c)
                 if ol.written_bounds() is not None:
                     written.append(ol.written_bounds())
                 is_sel = i == selected
@@ -616,8 +808,8 @@ class StageView(pg.PlotWidget):
                 else:
                     (warned if fp.warnings else normal).append(ol.xy)
                 if (i, fp.index) in self._written:  # written (in part): the polygons in the writing order
-                    fill_fields[(i, fp.index)] = self._fill_data(op, schedule, pat, ol, n_field,
-                                                                 fp.warnings, is_sel)
+                    fill_fields[(i, fp.index)] = self._fill_data(op, schedule, pat, self._outline(pat, g, c),
+                                                                 n_field, fp.warnings, is_sel)
                 n_field += 1
                 field_at.append((tgt, p.field_um))
                 sim_fields.append(SimField(i, fp.index, pat, g, c, self._params_fn(op, schedule, i),
@@ -628,7 +820,8 @@ class StageView(pg.PlotWidget):
                     h = half * 1.5  # (a field rotated on the stage: its corners further out)
                     dot_fields.append(((tgt[0] - h, tgt[1] - h, tgt[0] + h, tgt[1] + h), pat, params, g, c,
                                        getattr(schedule, "vector_settings", None)))
-            if op.path:  # the whole GDS, every layer, also what is in no field (e.g. in the top cell itself)
+            if op.path and not _all_in_fields(op, library):  # the whole GDS, every layer, also what is in
+                # no field (e.g. in the top cell itself) – not when it is just the fields again
                 other.append(self._whole_outline(op, library, g))
                 unexposed.append(self._whole_outline(op, library, g, exposed=False))
         self._other.setData(*outline_arrays(other))
@@ -691,17 +884,52 @@ class StageView(pg.PlotWidget):
         key = (id(library), getattr(library, "generation", 0), op.path, op.top, tuple(map(float, op.offset)),
                _chip_key(g), True if exposed else layers)
         hit = memo.get(key)
+        if isinstance(hit, LodOutline):
+            self._lod_active.append(hit)
+            return hit.view(self.view_rect()).xy
         if hit is not None:
             return hit
-        els = _whole_gds(op, library)
+        els = as_shapes(_whole_gds(op, library))
         if not exposed:
-            els = [] if layers is None else [e for e in els if not _layer_ok(getattr(e, "layer", None),
-                                                                              getattr(e, "datatype", None), layers)]
-        xy = Outline(els, g.to_scs).xy
+            els = Shapes.empty() if layers is None else els.take(~layer_mask(els, layers))
         if len(memo) > 256:
             memo.clear()
+        if len(els.xy) > LOD_POINTS:
+            lod = memo[key] = LodOutline(els, g.to_scs)
+            self._lod_active.append(lod)
+            return lod.view(self.view_rect()).xy
+        xy = Outline(els, g.to_scs).xy
         memo[key] = xy
         return xy
+
+    def _field_outline(self, pat, g, c):
+        """A field's outlines to draw: its :class:`Outline` (:meth:`_outline`), or for a huge pattern
+        (more than LOD_POINTS points) its :class:`LodOutline` for the view now."""
+        if len(as_shapes(pat).xy) <= LOD_POINTS:
+            return self._outline(pat, g, c)
+        memo = self.__dict__.setdefault("_lod_memo", {})
+        key = (id(pat), _chip_key(g), tuple(np.round(np.asarray(c, float), 9)))
+        hit = memo.get(key)
+        if hit is None or hit[0] is not pat:
+            if len(memo) > 64:
+                memo.clear()
+            hit = memo[key] = (pat, LodOutline(pat, g.to_scs, c))
+        self._lod_active.append(hit[1])
+        return hit[1].view(self.view_rect())
+
+    def view_rect(self) -> tuple:
+        """The plot's view now (x0, y0, x1, y1), stage µm."""
+        (x0, x1), (y0, y1) = self.getPlotItem().getViewBox().viewRange()
+        return (float(x0), float(y0), float(x1), float(y1))
+
+    def _lod_view_changed(self) -> None:
+        """Panned / zoomed: a huge pattern drawn again when what it shows changes (coverage ↔ shapes in
+        view)."""
+        if self._ctx is None or not self._lod_active:
+            return
+        r = self.view_rect()
+        if any(lod.key(r) != lod._last[0] for lod in self._lod_active):
+            self.set_schedule(*self._ctx)
 
     def set_selected(self, selected: int | None) -> None:
         """Highlight step *selected*'s fields (nothing planned again: the outlines are kept)."""
@@ -728,11 +956,14 @@ class StageView(pg.PlotWidget):
     def _colour_fn(self, n_field: int, warned: bool):
         """(element) → its fill colour key in the colour mode now (as a written field is filled)."""
         mode = self.color_mode
-        if mode == "field":
-            return lambda e: ("field", n_field)
         if mode == "dose":
-            return lambda e: ("dose", float(e.dose_factor))
-        return lambda e: ("plain", warned)
+            fn = lambda e: ("dose", float(e.dose_factor))  # noqa: E731
+            fn.by_dose = True
+            return fn
+        key = ("field", n_field) if mode == "field" else ("plain", warned)
+        fn = lambda e: key  # noqa: E731
+        fn.constant = True
+        return fn
 
     def _params_fn(self, op, schedule, i):
         """() → the exposure parameters of step *i* now (its beam current, the DAQ's rate)."""
@@ -803,8 +1034,15 @@ class StageView(pg.PlotWidget):
                 self.sim_layer.dismissed.connect(self.simulator.clear)
             self.sim_layer.live = True
             self.sim_layer.snapshot()
+            self._sim_frozen = self._sim_view_key()
         finally:
             self._sim_snapping = False
+
+    def _sim_view_key(self) -> tuple:
+        """The view range and the viewport's size (the frozen plot: a change of either is one)."""
+        (x0, x1), (y0, y1) = self.getPlotItem().getViewBox().viewRange()
+        vp = self.viewport().size()
+        return (round(x0, 9), round(x1, 9), round(y0, 9), round(y1, 9), vp.width(), vp.height())
 
     def sim_release(self) -> None:
         """The frame buffer gone: the plot drawn again as usual, the mouse back."""
@@ -824,6 +1062,8 @@ class StageView(pg.PlotWidget):
         is written painted again; finished – the plot back."""
         if self.sim_layer is None or self._sim_snapping:
             return
+        if self._sim_view_key() == getattr(self, "_sim_frozen", None):
+            return  # (the freeze's own zoom, signalled late: nothing moved)
         if not self.simulator.running:
             self.simulator.clear()
             return
@@ -831,6 +1071,7 @@ class StageView(pg.PlotWidget):
         try:
             self.raster.render_now()
             self.sim_layer.snapshot()
+            self._sim_frozen = self._sim_view_key()
             self.simulator.repaint_written()
         finally:
             self._sim_snapping = False
@@ -869,29 +1110,30 @@ class StageView(pg.PlotWidget):
 
     # ---------------------------------------------------------------- written fill
     def _fill_data(self, op, schedule, pat, outline, n_field, warned, is_sel):
-        """One field's polygons in the writing order, the cumulative share of its beam time, and the
-        colour key of each (plain / field number / dose factor)."""
+        """One field's elements in the writing order (indices into *pat* / *outline*), the cumulative
+        share of its beam time, the colour key (plain / field number; ("dose", None): each its own dose
+        factor) and *outline*."""
         step = op.step_nm * 1e-3
+        sh = as_shapes(pat)
         try:
-            order = _exposure_params(op, schedule).ordered(pat)
+            order = _exposure_params(op, schedule).order_index(sh)
         except Exception:  # noqa: BLE001
-            order = list(pat)
-        pos = {id(e): k for k, e in enumerate(pat)}
-        polys, keys = [], []
-        w = exposure_point_weights(order, step)
-        for e in order:
-            if isinstance(e, Polygon):
-                polys.append(outline.shape(pos[id(e)]))
-                keys.append(("field", n_field) if self.color_mode == "field" else
-                            ("dose", float(e.dose_factor)) if self.color_mode == "dose" else
-                            ("plain", bool(warned)))
-            else:
-                polys.append(None)  # a line / dot: no area to fill
-                keys.append(None)
+            order = np.arange(len(sh))
+        w = exposure_point_weights(sh, step)[order]
+        key = (("field", n_field) if self.color_mode == "field" else ("dose", None) if self.color_mode == "dose"
+               else ("plain", bool(warned)))
         cum = np.cumsum(w) if len(w) else np.zeros(0)
         if len(cum) and cum[-1] > 0:
             cum = cum / cum[-1]
-        return polys, cum, keys
+        return order, cum, key, outline
+
+    @staticmethod
+    def _written_polygons(data, frac) -> np.ndarray:
+        """The polygons (indices into the outline) of fill *data* written at *frac*, in the writing order."""
+        order, cum, _, ol = data
+        n = len(order) if frac >= 1.0 else int(np.searchsorted(cum, frac, side="right"))
+        ks = order[:n]
+        return ks[ol.polygon[ks]]
 
     def set_written(self, step: int, field: int, fraction: float) -> None:
         """Field *field* of Exposure *step* is written up to *fraction* (0 … 1; None: forget it): its
@@ -936,12 +1178,17 @@ class StageView(pg.PlotWidget):
             data = self._fill_fields.get(key)
             if data is None or frac <= 0:
                 continue
-            polys, cum, keys = data
-            n = len(polys) if frac >= 1.0 else int(np.searchsorted(cum, frac, side="right"))
-            for poly, ck in zip(polys[:n], keys[:n]):
-                if poly is not None and len(poly):
-                    groups.setdefault(self._fill_color(ck), []).append(poly)
-        self._fill_items = {col: Polys(np.concatenate(ps), np.fromiter((len(q) for q in ps), np.int64, len(ps)))
+            ks = self._written_polygons(data, frac)
+            if not len(ks):
+                continue
+            ck, ol = data[2], data[3]
+            if ck[0] == "dose":
+                d = ol.doses[ks]
+                for v in np.unique(d):
+                    groups.setdefault(self._fill_color(("dose", float(v))), []).append(ol.rings(ks[d == v]))
+            else:
+                groups.setdefault(self._fill_color(ck), []).append(ol.rings(ks))
+        self._fill_items = {col: Polys(np.concatenate([q for q, _ in ps]), np.concatenate([c for _, c in ps]))
                             for col, ps in groups.items()}
         self.raster.request()
 
@@ -952,9 +1199,7 @@ class StageView(pg.PlotWidget):
             data = self._fill_fields.get(key)
             if data is None or frac <= 0:
                 continue
-            polys, cum, _ = data
-            k = len(polys) if frac >= 1.0 else int(np.searchsorted(cum, frac, side="right"))
-            n += sum(p is not None for p in polys[:k])
+            n += len(self._written_polygons(data, frac))
         return n
 
     def _field_shots(self, pat, params, window) -> np.ndarray:
@@ -966,7 +1211,8 @@ class StageView(pg.PlotWidget):
         if hit is None or hit[0] is not pat:  # the library hands out the same pattern while it is cached
             if len(memo) > 256:
                 memo.clear()
-            hit = memo[id(pat)] = (pat, list(pat), element_bounds(list(pat)))
+            sh = as_shapes(pat)
+            hit = memo[id(pat)] = (pat, sh, element_bounds(sh))
         try:
             return shot_points(hit[1], params, window, hit[2])
         except Exception:  # noqa: BLE001

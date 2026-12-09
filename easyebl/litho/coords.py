@@ -260,11 +260,13 @@ class FieldCheck:
 def check_field(pattern, transform, field_um: float) -> FieldCheck:
     """Map every vertex (the field is a convex square, so vertices suffice) through *transform*
     (anything with ``apply``: FCS → XCS) and count those outside ``±field_um / 2``."""
-    pts = [np.atleast_2d(e.points) for e in pattern]
+    from .geometry import as_shapes
+
+    xy = as_shapes(pattern).xy
     half = float(field_um) / 2.0
-    if not pts:
+    if not len(xy):
         return FieldCheck(0, 0, 0.0, half, None)
-    b = np.atleast_2d(transform.apply(np.vstack(pts)))
+    b = np.atleast_2d(transform.apply(xy))
     a = np.abs(b)
     out = np.any(a > half * (1 + 1e-9), axis=1)
     mn, mx = b.min(0), b.max(0)

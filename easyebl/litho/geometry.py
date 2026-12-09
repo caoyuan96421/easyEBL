@@ -2,6 +2,11 @@
 
 Coordinates are µm in design space.  ``dose_factor`` multiplies the base dose
 of the element's kind (area / line / dot).
+
+A large pattern (a GDS field of millions of shapes) is held packed – :class:`Shapes`, every vertex in
+one array – rather than as one object per shape: a :class:`Pattern` holds either a list of elements or
+a :class:`Shapes`, and the work on patterns (bounds, sizes, transforms, the fill, the outlines) runs on
+the packed arrays (:func:`as_shapes`).  Iterating a packed pattern makes its elements one by one.
 """
 from __future__ import annotations
 
@@ -13,7 +18,7 @@ import numpy as np
 from ..core.transforms import AffineTransform
 
 __all__ = ["Polygon", "Polyline", "Dot", "Pattern", "points_in_polygon", "regular_polygon", "rectangle", "clip_pattern",
-           "with_dose_factor", "transform_elements", "element_sizes"]
+           "with_dose_factor", "transform_elements", "element_sizes", "Shapes", "as_shapes", "KIND_CODES"]
 
 
 def _as_points(p) -> np.ndarray:
@@ -128,10 +133,201 @@ class Dot:
 
 Element = Polygon | Polyline | Dot
 
+#: the kind of an element as a code (:attr:`Shapes.kind`)
+KIND_CODES = {"area": 0, "line": 1, "dot": 2}
+KIND_NAMES = ("area", "line", "dot")
+
+
+def _make(cls, **kw):
+    """An element of *cls* with the fields *kw*, not validated (packed shapes are valid already)."""
+    e = object.__new__(cls)
+    e.__dict__.update(kw)
+    return e
+
+
+class Shapes:
+    """Packed elements: *xy* (V, 2) every element's points in turn (a polygon's ring not closed, a line's
+    path, a dot's point), *off* (N + 1) where each starts in *xy*, *kind* (N,) :data:`KIND_CODES`,
+    *dose* (N,) the dose factors, *layer* / *datatype* (N,) int (-1: none).  Treated as immutable
+    (shared between the patterns made from it).  A sequence of elements: ``shapes[k]`` makes element
+    *k* (its points a view into *xy*), ``shapes[idx]`` (an index array, a mask, a slice) the
+    :class:`Shapes` of those."""
+
+    __slots__ = ("xy", "off", "kind", "dose", "layer", "datatype", "_bounds", "__weakref__")
+
+    def __init__(self, xy, off, kind, dose, layer=None, datatype=None):
+        self.xy = np.asarray(xy, float).reshape(-1, 2)
+        self.off = np.asarray(off, np.int64)
+        n = len(self.off) - 1
+        self.kind = np.asarray(kind, np.int8)
+        self.dose = np.asarray(dose, float)
+        self.layer = np.full(n, -1, np.int32) if layer is None else np.asarray(layer, np.int32)
+        self.datatype = np.full(n, -1, np.int32) if datatype is None else np.asarray(datatype, np.int32)
+        self._bounds = None
+
+    # ------------------------------------------------------------ making
+    @classmethod
+    def empty(cls) -> "Shapes":
+        return cls(np.zeros((0, 2)), np.zeros(1, np.int64), np.zeros(0, np.int8), np.zeros(0))
+
+    @classmethod
+    def from_elements(cls, elements) -> "Shapes":
+        if isinstance(elements, Shapes):
+            return elements
+        els = elements if isinstance(elements, list) else list(elements)
+        n = len(els)
+        if not n:
+            return cls.empty()
+        pts = [np.array([[e.x, e.y]], float) if isinstance(e, Dot) else e.points for e in els]
+        cnt = np.fromiter((len(p) for p in pts), np.int64, n)
+        return cls(np.concatenate(pts), np.r_[0, np.cumsum(cnt)],
+                   np.fromiter((KIND_CODES[e.kind] for e in els), np.int8, n),
+                   np.fromiter((float(e.dose_factor) for e in els), float, n),
+                   np.fromiter((-1 if e.layer is None else int(e.layer) for e in els), np.int32, n),
+                   np.fromiter((-1 if e.datatype is None else int(e.datatype) for e in els), np.int32, n))
+
+    @classmethod
+    def concat(cls, parts) -> "Shapes":
+        parts = [p for p in parts if len(p)]
+        if not parts:
+            return cls.empty()
+        if len(parts) == 1:
+            return parts[0]
+        nv = np.cumsum([0] + [len(p.xy) for p in parts[:-1]])
+        return cls(np.concatenate([p.xy for p in parts]),
+                   np.r_[0, np.concatenate([p.off[1:] + k for p, k in zip(parts, nv)])],
+                   np.concatenate([p.kind for p in parts]), np.concatenate([p.dose for p in parts]),
+                   np.concatenate([p.layer for p in parts]), np.concatenate([p.datatype for p in parts]))
+
+    # ------------------------------------------------------------ a sequence of elements
+    def __len__(self) -> int:
+        return len(self.off) - 1
+
+    def __iter__(self) -> Iterator:
+        for k in range(len(self)):
+            yield self.element(k)
+
+    def __getitem__(self, i):
+        if isinstance(i, (int, np.integer)):
+            k = int(i)
+            if k < 0:
+                k += len(self)
+            if not 0 <= k < len(self):
+                raise IndexError(i)
+            return self.element(k)
+        return self.take(i)
+
+    def __repr__(self) -> str:
+        return f"Shapes({len(self)} elements, {len(self.xy)} points)"
+
+    def element(self, k: int):
+        """Element *k* (its points a view into :attr:`xy`)."""
+        kind = int(self.kind[k])
+        lay, dt = int(self.layer[k]), int(self.datatype[k])
+        kw = dict(dose_factor=float(self.dose[k]), layer=None if lay < 0 else lay, datatype=None if dt < 0 else dt,
+                  name="")
+        a, b = int(self.off[k]), int(self.off[k + 1])
+        if kind == 2:
+            return _make(Dot, x=float(self.xy[a, 0]), y=float(self.xy[a, 1]), **kw)
+        return _make(Polygon if kind == 0 else Polyline, points=self.xy[a:b], **kw)
+
+    @property
+    def counts(self) -> np.ndarray:
+        """(N,) how many points each element has."""
+        return np.diff(self.off)
+
+    def take(self, idx) -> "Shapes":
+        """The elements *idx* (indices in any order, a boolean mask or a slice), in that order."""
+        n = len(self)
+        if isinstance(idx, slice):
+            idx = np.arange(n)[idx]
+        idx = np.asarray(idx)
+        if idx.dtype == bool:
+            idx = np.flatnonzero(idx)
+        idx = idx.astype(np.int64, copy=False)
+        if len(idx) == n and (n == 0 or np.array_equal(idx, np.arange(n))):
+            return self
+        cnt = self.off[idx + 1] - self.off[idx]
+        noff = np.r_[0, np.cumsum(cnt)]
+        rows = np.repeat(self.off[idx] - noff[:-1], cnt) + np.arange(int(noff[-1]))
+        out = Shapes(self.xy[rows], noff, self.kind[idx], self.dose[idx], self.layer[idx], self.datatype[idx])
+        if self._bounds is not None:
+            out._bounds = self._bounds[idx]
+        return out
+
+    # ------------------------------------------------------------ derived
+    def bounds(self) -> np.ndarray:
+        """(N, 4) x0, y0, x1, y1 of each element (kept)."""
+        if self._bounds is None:
+            if not len(self):
+                self._bounds = np.zeros((0, 4))
+            else:
+                st = self.off[:-1]
+                x, y = self.xy[:, 0], self.xy[:, 1]
+                self._bounds = np.column_stack([np.minimum.reduceat(x, st), np.minimum.reduceat(y, st),
+                                                np.maximum.reduceat(x, st), np.maximum.reduceat(y, st)])
+        return self._bounds
+
+    @property
+    def bbox(self) -> tuple | None:
+        if not len(self):
+            return None
+        mn, mx = self.xy.min(0), self.xy.max(0)
+        return (float(mn[0]), float(mn[1]), float(mx[0]), float(mx[1]))
+
+    def sizes(self) -> np.ndarray:
+        """Per element: a polygon's area (µm²), a line's length (µm), a dot 1."""
+        n = len(self)
+        out = np.ones(n)
+        if not n:
+            return out
+        st, last = self.off[:-1], self.off[1:] - 1
+        a = self.xy
+        area, line = self.kind == 0, self.kind == 1
+        if area.any():
+            nxt = np.arange(1, len(a) + 1)
+            nxt[last] = st  # each ring closed: its last point to its first
+            cross = a[:, 0] * a[nxt, 1] - a[nxt, 0] * a[:, 1]
+            out[area] = 0.5 * np.abs(np.add.reduceat(cross, st))[area]
+        if line.any():
+            nxt = np.arange(1, len(a) + 1)
+            nxt[last] = last  # no closing segment
+            seg = np.hypot(*(a[nxt] - a).T)
+            out[line] = np.add.reduceat(seg, st)[line]
+        return out
+
+    def transformed(self, t) -> "Shapes":
+        """Every point through *t* (anything with ``apply((N, 2))``)."""
+        xy = np.asarray(t.apply(self.xy), float).reshape(-1, 2) if len(self.xy) else self.xy
+        return Shapes(xy, self.off, self.kind, self.dose, self.layer, self.datatype)
+
+    def with_dose(self, dose) -> "Shapes":
+        """The same shapes with the dose factors *dose* (a number or one per element)."""
+        return Shapes(self.xy, self.off, self.kind, np.broadcast_to(np.asarray(dose, float), (len(self),)).copy(),
+                      self.layer, self.datatype)
+
+    def kinds(self) -> np.ndarray:
+        """(N,) each element's kind name ("area" / "line" / "dot")."""
+        return np.asarray(KIND_NAMES, dtype=object)[self.kind] if len(self) else np.zeros(0, object)
+
+    def first_last(self) -> tuple:
+        """((N, 2) each element's first point, (N, 2) its last)."""
+        return self.xy[self.off[:-1]], self.xy[self.off[1:] - 1]
+
+
+def as_shapes(x) -> Shapes:
+    """*x* packed: a :class:`Shapes` itself, a :class:`Pattern`'s shapes, or a list of elements packed."""
+    if isinstance(x, Shapes):
+        return x
+    if isinstance(x, Pattern):
+        return x.packed()
+    return Shapes.from_elements(x)
+
 
 @dataclass
 class Pattern:
-    """An ordered collection of exposure elements."""
+    """An ordered collection of exposure elements: a list of them, or a :class:`Shapes` (packed: a large
+    pattern – iterating it makes the elements one by one)."""
 
     elements: list = field(default_factory=list)
     name: str = ""
@@ -146,7 +342,17 @@ class Pattern:
     def __getitem__(self, i):
         return self.elements[i]
 
+    @property
+    def is_packed(self) -> bool:
+        return isinstance(self.elements, Shapes)
+
+    def packed(self) -> Shapes:
+        """The elements as a :class:`Shapes` (a list of them packed)."""
+        return self.elements if isinstance(self.elements, Shapes) else Shapes.from_elements(self.elements)
+
     def add(self, *els) -> "Pattern":
+        if isinstance(self.elements, Shapes):
+            self.elements = list(self.elements)
         self.elements.extend(els)
         return self
 
@@ -155,8 +361,10 @@ class Pattern:
 
     @property
     def bbox(self) -> tuple | None:
-        if not self.elements:
+        if not len(self.elements):
             return None
+        if isinstance(self.elements, Shapes):
+            return self.elements.bbox
         b = np.array([e.bbox for e in self.elements])
         return (float(b[:, 0].min()), float(b[:, 1].min()), float(b[:, 2].max()), float(b[:, 3].max()))
 
@@ -172,24 +380,31 @@ class Pattern:
         return self.transformed(AffineTransform.translation(-(b[0] + b[2]) / 2, -(b[1] + b[3]) / 2))
 
     def dose_factors(self) -> np.ndarray:
+        if isinstance(self.elements, Shapes):
+            return self.elements.dose.copy()
         return np.array([e.dose_factor for e in self.elements])
 
     def total_area(self) -> float:
-        return float(sum(e.area for e in self.by_kind("area")))
+        s = self.packed()
+        return float(s.sizes()[s.kind == 0].sum())
 
     def summary(self) -> dict:
-        df = self.dose_factors()
+        s = self.packed()
+        df = s.dose
         return {
-            "polygons": len(self.by_kind("area")),
-            "lines": len(self.by_kind("line")),
-            "dots": len(self.by_kind("dot")),
-            "area_um2": self.total_area(),
-            "bbox": self.bbox,
+            "polygons": int(np.count_nonzero(s.kind == 0)),
+            "lines": int(np.count_nonzero(s.kind == 1)),
+            "dots": int(np.count_nonzero(s.kind == 2)),
+            "area_um2": float(s.sizes()[s.kind == 0].sum()),
+            "bbox": s.bbox,
             "dose_factor_range": (float(df.min()), float(df.max())) if len(df) else None,
         }
 
     @classmethod
     def concat(cls, patterns: Iterable["Pattern"]) -> "Pattern":
+        patterns = list(patterns)
+        if any(isinstance(p.elements, Shapes) for p in patterns):
+            return cls(Shapes.concat([p.packed() for p in patterns]))
         els = []
         for p in patterns:
             els.extend(p.elements)
@@ -298,6 +513,23 @@ def clip_pattern(pattern: "Pattern", box: tuple) -> tuple:
     (a line leaving and re-entering becomes several), dots outside dropped.  Returns (pattern, the
     number of elements that were cut or dropped)."""
     x0, y0, x1, y1 = box
+    if isinstance(pattern.elements, Shapes):  # packed: only the shapes across the edge cut one by one
+        s = pattern.elements
+        b = s.bounds()
+        inside = (b[:, 0] >= x0) & (b[:, 1] >= y0) & (b[:, 2] <= x1) & (b[:, 3] <= y1)
+        if inside.all():
+            return pattern, 0
+        outside = (b[:, 2] < x0) | (b[:, 0] > x1) | (b[:, 3] < y0) | (b[:, 1] > y1)
+        across = np.flatnonzero(~inside & ~outside)
+        pieces, src_p = [], []
+        for k in across:
+            got = clip_pattern(Pattern([s.element(int(k))]), box)[0].elements
+            pieces.extend(got)
+            src_p.extend([int(k)] * len(got))
+        src = np.r_[np.flatnonzero(inside), np.asarray(src_p, np.int64)]  # the file order kept
+        both = Shapes.concat([s.take(inside), Shapes.from_elements(pieces)])
+        return Pattern(both.take(np.argsort(src, kind="stable")), pattern.name, pattern.source), \
+            int(len(s) - np.count_nonzero(inside))
     out, cut = [], 0
     for e in pattern:
         b = e.bbox
@@ -339,7 +571,9 @@ def _moved(e, pts):
 
 def transform_elements(elements: list, t) -> list:
     """*elements* through *t* (``t.apply`` on (N, 2) points), with one ``apply`` for all of them – a large
-    GDS field holds tens of thousands of shapes."""
+    GDS field holds tens of thousands of shapes.  A :class:`Shapes`: its :meth:`Shapes.transformed`."""
+    if isinstance(elements, Shapes):
+        return elements.transformed(t)
     if not elements:
         return []
     pts = [np.array([[e.x, e.y]], float) if isinstance(e, Dot) else e.points for e in elements]
@@ -349,25 +583,6 @@ def transform_elements(elements: list, t) -> list:
     return [_moved(e, moved[b - k:b]) for e, k, b in zip(elements, n, ends)]
 
 
-def element_sizes(elements: list) -> np.ndarray:
+def element_sizes(elements) -> np.ndarray:
     """Per element: a polygon's area (µm²), a line's length (µm), a dot 1 – in one numpy pass."""
-    out = np.ones(len(elements))
-    polys = [i for i, e in enumerate(elements) if isinstance(e, Polygon)]
-    lines = [i for i, e in enumerate(elements) if isinstance(e, Polyline)]
-    for idx, closed in ((polys, True), (lines, False)):
-        if not idx:
-            continue
-        pts = [elements[i].points for i in idx]
-        n = np.fromiter((len(p) for p in pts), int, len(pts))
-        a = np.concatenate(pts)
-        starts = np.r_[0, np.cumsum(n)[:-1]]
-        nxt = np.arange(1, len(a) + 1)
-        if closed:
-            nxt[starts + n - 1] = starts  # the last vertex to the first
-            cross = a[:, 0] * a[nxt, 1] - a[nxt, 0] * a[:, 1]
-            out[idx] = 0.5 * np.abs(np.add.reduceat(cross, starts))
-        else:
-            nxt[starts + n - 1] = starts + n - 1  # no closing segment
-            seg = np.hypot(*(a[nxt] - a).T)
-            out[idx] = np.add.reduceat(seg, starts)
-    return out
+    return as_shapes(elements).sizes()

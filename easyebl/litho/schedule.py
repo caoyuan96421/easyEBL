@@ -36,6 +36,7 @@ from dataclasses import asdict, dataclass, field, fields
 import json
 import os
 import re
+import threading
 from typing import ClassVar
 
 import numpy as np
@@ -45,15 +46,15 @@ from ..microscope.s3000.commands import ALLOWED_MAGNIFICATIONS
 from . import dose as dosemod
 from .beamcal import BeamCalConfig
 from .coords import S3000_AXES, ChipTransform, FieldMap, StageAxes, check_field, stage_rotation
-from .gds import dose_summary, dose_warnings, encoded_layers, load_library, pattern_from_cell
-from .geometry import Dot, Pattern, Polyline, clip_pattern, element_sizes, rectangle, with_dose_factor
+from .gds import GdsFile, dose_summary, dose_warnings, load_library, pattern_from_file
+from .geometry import Dot, Pattern, Polyline, Shapes, as_shapes, clip_pattern, rectangle
 from .height import ChipHeight
 
 __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
            "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
            "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration",
-           "exposure_dose_factors", "written_point", "step_problem", "field_pattern",
+           "exposure_dose_factors", "written_dose_factors", "written_point", "step_problem", "field_pattern",
            "clip_to_field", "MAGNIFICATIONS", "nearest_magnification", "op_from_dict", "find_beamcal",
            "FIXED_STEPS", "FieldSetting", "DEFAULT_FIELD_SIZE", "field_size_of", "calibration_problem", "beam_current_for",
            "faraday_problem"]
@@ -121,105 +122,164 @@ class PatternSpec:
 
 
 class PatternLibrary:
-    """Loads :class:`PatternSpec` patterns, reading each GDS file once."""
+    """Loads :class:`PatternSpec` patterns, reading each GDS file once (held packed: a
+    :class:`~easyebl.litho.gds.GdsFile`).  The patterns it hands out are packed and share their arrays
+    with its cache – not to be changed in place."""
+
+    #: the placed copies kept (a field's pattern in FCS) hold at most this many points in all
+    PLACED_POINTS = 60_000_000
 
     def __init__(self):
         self._libs: dict = {}
-        self._encoded: dict = {}
         self._cells: dict = {}
         self._fields: dict = {}
         self._placed: dict = {}  # a cell's pattern through a placement (a field of a large GDS: kept)
         self.generation = 0  # counts forget / clear: patterns kept elsewhere from before are stale
+        self._lock = threading.RLock()  # the reading thread and the GUI's
+        self._reading: dict = {}  # path key -> Event: being read
 
-    def library(self, path: str):
+    def library(self, path: str) -> GdsFile:
+        """GDS *path* read (once: a second thread asking while it is read waits for it; the lock is not
+        held while reading – a large file takes seconds)."""
         key = os.path.normcase(os.path.abspath(path))
-        if key not in self._libs:
+        with self._lock:
+            hit = self._libs.get(key)
+            if hit is not None:
+                return hit
+            ev = self._reading.get(key)
+            mine = ev is None
+            if mine:
+                ev = self._reading[key] = threading.Event()
+        if not mine:
+            ev.wait()
+            with self._lock:
+                hit = self._libs.get(key)
+            if hit is None:
+                raise ScheduleError(f"GDS file could not be read: {path}")
+            return hit
+        try:
             if not os.path.exists(path):
                 raise ScheduleError(f"GDS file not found: {path}")
-            self._libs[key] = load_library(path)
-        return self._libs[key]
+            gf = load_library(path)
+            with self._lock:
+                self._libs[key] = gf
+            return gf
+        finally:
+            with self._lock:
+                self._reading.pop(key, None)
+            ev.set()
+
+    def is_loaded(self, path: str) -> bool:
+        """GDS *path* is read already (:meth:`library` returns at once)."""
+        with self._lock:
+            return os.path.normcase(os.path.abspath(path)) in self._libs
 
     def cells(self, path: str) -> list:
-        lib = self.library(path)
-        tops = [c.name for c in lib.top_level()]
-        return tops + [c.name for c in lib.cells if c.name not in tops]
+        gf = self.library(path)
+        return gf.tops + [c for c in gf.names if c not in gf.tops]
 
     def encoded(self, path: str) -> frozenset:
         """The layers of GDS *path* whose datatype is the dose (:func:`~easyebl.litho.gds.encoded_layers`)."""
-        key = os.path.normcase(os.path.abspath(path))
-        if key not in self._encoded:
-            self._encoded[key] = encoded_layers(self.library(path))
-        return self._encoded[key]
+        return self.library(path).encoded
 
     def dose_summary(self, path: str, layers=None) -> dict:
         """:func:`~easyebl.litho.gds.dose_summary` of GDS *path* (its layers kept by *layers*)."""
         return dose_summary(self.library(path), layers)
 
     def top_cells(self, path: str) -> list:
-        return [c.name for c in self.library(path).top_level()]
+        return list(self.library(path).tops)
 
     def get(self, spec: PatternSpec) -> Pattern:
         pat = self._get(spec)
         if not spec.copies:
             return pat
-        els = []
+        s = pat.packed()
+        parts = []
         for dx, dy, f in spec.copies:
-            t = AffineTransform.translation(float(dx), float(dy))
-            for e in pat:
-                e = e.transformed(t) if dx or dy else e
-                els.append(with_dose_factor(e, f) if f != 1.0 else e)
-        return Pattern(els, pat.name, pat.source)
+            c = s.transformed(AffineTransform.translation(float(dx), float(dy))) if dx or dy else s
+            parts.append(c.with_dose(c.dose * f) if f != 1.0 else c)
+        return Pattern(Shapes.concat(parts), pat.name, pat.source)
+
+    def _cell(self, spec: PatternSpec) -> tuple:
+        """(cache key, the cell's pattern, untransformed) of a GDS *spec*."""
+        if not spec.path or not spec.cell:
+            raise ScheduleError("no GDS file / cell chosen")
+        key = (os.path.normcase(os.path.abspath(spec.path)), spec.cell,
+               None if spec.layers is None else tuple(spec.layers))
+        with self._lock:
+            pat = self._cells.get(key)
+        if pat is None:
+            gf = self.library(spec.path)
+            if spec.cell not in gf.cells:
+                raise ScheduleError(f"cell {spec.cell!r} not in {os.path.basename(spec.path)}")
+            pat = pattern_from_file(gf, spec.cell, spec.layers)
+            pat.source = spec.path
+            with self._lock:
+                pat = self._cells.setdefault(key, pat)
+        return key, pat
 
     def _get(self, spec: PatternSpec) -> Pattern:
         if spec.kind == "none":
             return Pattern([])
         if spec.kind == "dummy":
             return dummy_pattern(spec.size_um)
-        if not spec.path or not spec.cell:
-            raise ScheduleError("no GDS file / cell chosen")
-        key = (os.path.normcase(os.path.abspath(spec.path)), spec.cell,
-               None if spec.layers is None else tuple(spec.layers))
-        pat = self._cells.get(key)
-        if pat is None:
-            lib = self.library(spec.path)
-            found = [c for c in lib.cells if c.name == spec.cell]
-            if not found:
-                raise ScheduleError(f"cell {spec.cell!r} not in {os.path.basename(spec.path)}")
-            pat = pattern_from_cell(found[0], spec.layers, self.encoded(spec.path))
-            pat.source = spec.path
-            self._cells[key] = pat
+        key, pat = self._cell(spec)
         if not spec.placement.is_identity():
             pk = key + (tuple(np.round(np.asarray(spec.placement.matrix, float).ravel(), 12)),)
-            placed = self._placed.get(pk)
+            with self._lock:
+                placed = self._placed.get(pk)
             if placed is None:
-                if len(self._placed) > 2048:
-                    self._placed.clear()
-                placed = self._placed[pk] = pat.transformed(spec.placement)
+                placed = pat.transformed(spec.placement)
+                with self._lock:
+                    held = sum(len(p.packed().xy) for p in self._placed.values())
+                    if len(self._placed) > 2048 or held + len(placed.packed().xy) > self.PLACED_POINTS:
+                        self._placed.clear()
+                    self._placed[pk] = placed
             pat = placed
-        return Pattern(list(pat.elements), pat.name, pat.source)
+        els = pat.elements
+        return Pattern(els if isinstance(els, Shapes) else list(els), pat.name, pat.source)
+
+    def extent(self, spec: PatternSpec) -> tuple:
+        """(how many elements, bbox) of a GDS *spec*'s pattern – its placement applied, nothing kept."""
+        key, pat = self._cell(spec)
+        s = pat.packed()
+        if not len(s):
+            return 0, None
+        t = spec.placement
+        if t.is_identity():
+            return len(s), s.bbox
+        lo, hi = np.full(2, np.inf), np.full(2, -np.inf)
+        for a in range(0, len(s.xy), 2_000_000):  # a chunk at a time: no copy of it all
+            p = np.atleast_2d(t.apply(s.xy[a:a + 2_000_000]))
+            lo, hi = np.minimum(lo, p.min(0)), np.maximum(hi, p.max(0))
+        return len(s), (float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1]))
 
     def cached_fields(self, key, make):
-        if key not in self._fields:
-            self._fields[key] = make()
-        return self._fields[key]
+        with self._lock:
+            hit = self._fields.get(key)
+        if hit is None:
+            hit = make()
+            with self._lock:
+                self._fields[key] = hit
+        return hit
 
     def forget(self, path: str) -> None:
         """Drop everything cached from the GDS file *path*: the next use reads it again from disk."""
         key = os.path.normcase(os.path.abspath(path))
-        self._libs.pop(key, None)
-        self._encoded.pop(key, None)
-        self.generation += 1
-        for d in (self._cells, self._fields, self._placed):
-            for k in [k for k in d if k[0] == key]:
-                del d[k]
+        with self._lock:
+            self._libs.pop(key, None)
+            self.generation += 1
+            for d in (self._cells, self._fields, self._placed):
+                for k in [k for k in d if k[0] == key]:
+                    del d[k]
 
     def clear(self) -> None:
-        self.generation += 1
-        self._libs.clear()
-        self._encoded.clear()
-        self._cells.clear()
-        self._fields.clear()
-        self._placed.clear()
+        with self._lock:
+            self.generation += 1
+            self._libs.clear()
+            self._cells.clear()
+            self._fields.clear()
+            self._placed.clear()
 
 
 # ====================================================================== chips
@@ -1166,14 +1226,18 @@ def exposure_points(pattern, step_um: float) -> float:
 
 def exposure_point_weights(pattern, step_um: float) -> np.ndarray:
     """:func:`exposure_points` of each element of *pattern* (in its order)."""
-    els = list(pattern)
-    if not els:
+    s = as_shapes(pattern)
+    if not len(s):
         return np.zeros(0)
     st = float(step_um)
-    size = element_sizes(els)
-    kind = np.array([e.kind for e in els])
-    per = np.where(kind == "area", 1.0 / (st * st), np.where(kind == "line", 1.0 / st, 1.0))
-    return size * per * np.fromiter((float(e.dose_factor) for e in els), float, len(els))
+    per = np.where(s.kind == 0, 1.0 / (st * st), np.where(s.kind == 1, 1.0 / st, 1.0))
+    return s.sizes() * per * s.dose
+
+
+def written_dose_factors(pattern) -> set:
+    """The dose factors (> 0) of the areas and lines of *pattern*."""
+    s = as_shapes(pattern)
+    return set(np.unique(s.dose[(s.kind != 2) & (s.dose > 0)]).tolist())
 
 
 def exposure_dose_factors(op, library, flds=None) -> set:
@@ -1182,9 +1246,7 @@ def exposure_dose_factors(op, library, flds=None) -> set:
     for f in (flds if flds is not None else exposure_fields(op, library)):
         if not f.path:
             continue
-        for e in field_pattern(f, op, library):
-            if e.kind in ("area", "line") and e.dose_factor > 0:
-                out.add(float(e.dose_factor))
+        out.update(written_dose_factors(field_pattern(f, op, library)))
     return out
 
 
@@ -1474,8 +1536,7 @@ def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, 
             fp.fov_check = fc
             fp.points = exposure_points(pat, op.step_nm * 1e-3)
             sp.points += fp.points
-            sp.dose_factors.update(float(e.dose_factor) for e in pat
-                                   if e.kind in ("area", "line") and e.dose_factor > 0)
+            sp.dose_factors.update(written_dose_factors(pat))
             if not fc.ok:
                 fp.warnings.append("pattern outside the field of view: " + fc.message())
         sp.fields.append(fp)

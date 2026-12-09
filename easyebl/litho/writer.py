@@ -14,11 +14,11 @@ from ..core.calibration import FieldCalibration
 from ..core.transforms import AffineTransform
 from . import dose as dosemod
 from .compiler import CompiledJob, CompileStats, RunTable, VectorScanCompiler, VectorScanSettings
-from .fill import line_points, raster_spans, span_points
-from .geometry import Dot, Pattern, Polygon, Polyline, element_sizes
+from .fill import line_points, raster_spans_arrays, span_points
+from .geometry import Dot, Pattern, Polygon, Polyline, Shapes, as_shapes
 
 __all__ = ["ExposureParameters", "LithoWriter", "ExposureReport", "build_runs", "build_table", "order_elements",
-           "ORDERS", "order_mode", "entry_exit", "shot_points", "element_bounds", "STEP_WARN_RATIO"]
+           "ORDERS", "order_mode", "entry_exit", "shot_points", "element_bounds", "STEP_WARN_RATIO", "order_index"]
 
 #: the point step actually written is this many times off the nominal one (either way): a warning
 STEP_WARN_RATIO = 2.0
@@ -45,10 +45,14 @@ class ExposureParameters:
     #: samples corrected point by point (whole samples, the step kept); None: no correction
     current_map: object = None
 
-    def ordered(self, elements) -> list:
-        """*elements* in the writing order (:attr:`order`, the area fill's direction)."""
-        return order_elements(list(elements), self.order, direction=self.fill_direction,
-                              serpentine=self.serpentine)
+    def ordered(self, elements):
+        """*elements* in the writing order (:attr:`order`, the area fill's direction): a list, or a
+        :class:`~easyebl.litho.geometry.Shapes` for packed ones."""
+        return order_elements(elements, self.order, direction=self.fill_direction, serpentine=self.serpentine)
+
+    def order_index(self, elements) -> np.ndarray:
+        """The writing order of *elements* as indices into them (see :meth:`ordered`)."""
+        return order_index(elements, self.order, direction=self.fill_direction, serpentine=self.serpentine)
 
     def area_dwell(self, factor: float = 1.0) -> float:
         return dosemod.area_dwell_s(self.area_dose_uC_cm2, self.area_step_um, self.beam_current_a) * factor
@@ -110,6 +114,9 @@ ORDERS = {
 _ALIASES = {"nearest": "least_travel", "kind": "size"}  # older names
 #: shapes whose sizes differ by less than this factor are one size (By size: least travel among them)
 SIZE_BIN = 1.05
+#: least travel among more shapes than this: back-and-forth rows (:func:`_serpentine_rows`) – the greedy
+#: search takes a step per shape in Python (about a minute for 5 million)
+LEAST_TRAVEL_MAX = 200_000
 
 
 def order_mode(mode: str) -> str:
@@ -120,21 +127,21 @@ def order_mode(mode: str) -> str:
     return m
 
 
-def entry_exit(elements: list, direction: str = "x", serpentine: bool = False) -> tuple:
+def entry_exit(elements, direction: str = "x", serpentine: bool = False) -> tuple:
     """((N, 2) where the beam starts each element, (N, 2) where it leaves it), field µm: a dot its point;
     a line its first / last point; an area (scan lines along *direction*, bottom-left first) the corner
     of its first line, and the far corner of its last one (serpentine: that line's middle)."""
-    n = len(elements)
-    b = element_bounds(elements)
+    s = as_shapes(elements)
+    b = s.bounds()
     ent = b[:, :2].copy()
     ext = b[:, 2:].copy()
     if serpentine:
         c = 1 if direction == "x" else 0  # the axis along the scan lines: its middle
         ext[:, 1 - c] = 0.5 * (b[:, 1 - c] + b[:, 3 - c])
-    for k in range(n):
-        e = elements[k]
-        if isinstance(e, Polyline):
-            ent[k], ext[k] = e.points[0], e.points[-1]
+    line = s.kind == 1
+    if line.any():
+        first, last = s.first_last()
+        ent[line], ext[line] = first[line], last[line]
     return ent, ext
 
 
@@ -146,6 +153,8 @@ def _least_travel(ent: np.ndarray, ext: np.ndarray, start) -> np.ndarray:
     if n <= 1:
         out[:] = np.arange(n)
         return out
+    if n > LEAST_TRAVEL_MAX:  # a step per shape in Python: about a minute for millions – rows instead
+        return _serpentine_rows(ent, ext, start)
     from scipy.spatial import cKDTree
 
     left = np.ones(n, bool)
@@ -172,6 +181,29 @@ def _least_travel(ent: np.ndarray, ext: np.ndarray, start) -> np.ndarray:
     return out
 
 
+def _serpentine_rows(ent: np.ndarray, ext: np.ndarray, start) -> np.ndarray:
+    """Least travel for very many shapes (:data:`LEAST_TRAVEL_MAX`): rows of the typical shape's height,
+    back and forth, from the bottom row up or the top row down (whichever is nearer *start*), the first
+    row from its end nearer *start*.  Close to the greedy order for a dense array."""
+    c = 0.5 * (ent + ext)
+    h = np.abs(ext[:, 1] - ent[:, 1])
+    h = float(np.median(h[h > 0])) if np.any(h > 0) else 0.0
+    if not h > 0:
+        span = float(np.ptp(c[:, 1]))
+        h = span / max(1.0, math.sqrt(len(c))) or 1.0
+    row = np.floor((c[:, 1] - c[:, 1].min()) / h).astype(np.int64)
+    rows, row = np.unique(row, return_inverse=True)
+    row = row.ravel()
+    # the rows from the bottom up, or from the top down: whichever starts nearer *start*
+    lo, hi = c[:, 1].min(), c[:, 1].max()
+    down = abs(float(start[1]) - hi) < abs(float(start[1]) - lo)
+    r = (len(rows) - 1 - row) if down else row
+    x = c[:, 0]
+    left = abs(float(start[0]) - x.min()) <= abs(float(start[0]) - x.max())  # the first row from that side
+    x = np.where((r % 2 == 1) == left, -x, x)
+    return np.lexsort((x, r))
+
+
 def _grouped(keys: np.ndarray, ent, ext, start) -> np.ndarray:
     """Groups of equal *keys* in increasing key order, least travel in each (from where the last ended)."""
     out, cur = [], np.asarray(start, float)
@@ -183,7 +215,7 @@ def _grouped(keys: np.ndarray, ent, ext, start) -> np.ndarray:
     return np.concatenate(out) if out else np.zeros(0, np.int64)
 
 
-def _by_y(elements: list, ent, ext) -> np.ndarray:
+def _by_y(elements, ent, ext) -> np.ndarray:
     """Rows from bottom to top (a row: the typical shape's height), back and forth across."""
     b = element_bounds(elements)
     h = b[:, 3] - b[:, 1]
@@ -202,87 +234,106 @@ _order_memo: dict = {}
 _order_lock = threading.Lock()  # the run's thread and the GUI's
 
 
-def order_elements(elements: list, mode: str = "least_travel", start=(0.0, 0.0), direction: str = "x",
-                   serpentine: bool = False) -> list:
+def _packed(elements):
+    """(the elements as Shapes, whether they came packed)."""
+    if isinstance(elements, Shapes):
+        return elements, True
+    if isinstance(elements, Pattern) and elements.is_packed:
+        return elements.elements, True
+    return None, False
+
+
+def order_index(elements, mode: str = "least_travel", start=(0.0, 0.0), direction: str = "x",
+                serpentine: bool = False) -> np.ndarray:
+    """:func:`order_elements` as indices into *elements* (kept for the same elements: a packed
+    :class:`~easyebl.litho.geometry.Shapes` – the same object – or a list of the same elements)."""
+    mode = order_mode(mode)
+    s, packed = _packed(elements)
+    els = None if packed else list(elements)
+    n = len(s) if packed else len(els)
+    if mode == "as_is" or n < 2:
+        return np.arange(n)
+    token = ("shapes", id(s)) if packed else ("ids", tuple(map(id, els)))
+    key = (mode, tuple(start), direction, bool(serpentine), token)
+    with _order_lock:
+        hit = _order_memo.get(key)
+    if hit is not None:  # the memo holds the elements: their ids stay theirs
+        return hit[0]
+    if not packed:
+        s = Shapes.from_elements(els)
+    ent, ext = entry_exit(s, direction, serpentine)
+    if mode == "least_travel":
+        o = _least_travel(ent, ext, start)
+    elif mode == "y":
+        o = _by_y(s, ent, ext)
+    else:
+        if mode == "size":
+            rank = np.array([2, 1, 0], float)  # dots, lines, then areas
+            sz = s.sizes()
+            k = np.floor(np.log(np.maximum(sz, 1e-12)) / math.log(SIZE_BIN))
+            keys = rank[s.kind] * 1e6 + (k - k.min() if len(k) else k)
+        elif mode == "dose":
+            keys = s.dose.astype(float)
+        else:
+            keys = s.layer.astype(float)  # -1: no layer
+        o = _grouped(keys, ent, ext, start)
+    with _order_lock:
+        while len(_order_memo) >= 64:  # the oldest out
+            del _order_memo[next(iter(_order_memo))]
+        _order_memo[key] = (o, s if packed else els)
+    return o
+
+
+def order_elements(elements, mode: str = "least_travel", start=(0.0, 0.0), direction: str = "x",
+                   serpentine: bool = False):
     """*elements* in the writing order *mode* (:data:`ORDERS`): ``least_travel`` – from *start* (the field
     centre), always the nearest next shape (the beam's jump from where the last shape ended to where the
     next starts: see :func:`entry_exit`); ``as_is`` – as given; ``y`` – rows from bottom to top, back and
     forth; ``size`` – dots, lines, then areas, each from small to large (sizes within
     :data:`SIZE_BIN` alike); ``dose`` – dose factor from low to high; ``layer`` – GDS layer from low to
     high.  Those last three: least travel among the shapes alike.  *direction* / *serpentine*: the area
-    fill (where an area ends)."""
-    mode = order_mode(mode)
-    els = list(elements)
-    if mode == "as_is" or len(els) < 2:
-        return els
-    key = (mode, tuple(start), direction, bool(serpentine), tuple(map(id, els)))
-    with _order_lock:
-        hit = _order_memo.get(key)
-    if hit is not None:  # the memo holds the elements: their ids stay theirs
-        return [els[i] for i in hit[0]]
-    ent, ext = entry_exit(els, direction, serpentine)
-    if mode == "least_travel":
-        o = _least_travel(ent, ext, start)
-    elif mode == "y":
-        o = _by_y(els, ent, ext)
-    else:
-        if mode == "size":
-            rank = {"dot": 0, "line": 1, "area": 2}
-            sz = element_sizes(els)
-            k = np.floor(np.log(np.maximum(sz, 1e-12)) / math.log(SIZE_BIN))
-            kind = np.array([rank[e.kind] for e in els], float)
-            keys = kind * 1e6 + (k - k.min() if len(k) else k)
-        elif mode == "dose":
-            keys = np.array([float(e.dose_factor) for e in els])
-        else:
-            keys = np.array([-1 if e.layer is None else int(e.layer) for e in els], float)
-        o = _grouped(keys, ent, ext, start)
-    with _order_lock:
-        while len(_order_memo) >= 64:  # the oldest out
-            del _order_memo[next(iter(_order_memo))]
-        _order_memo[key] = (o, els)
+    fill (where an area ends).  Packed elements (a :class:`~easyebl.litho.geometry.Shapes` or a packed
+    pattern) come back packed; a list as a list."""
+    s, packed = _packed(elements)
+    o = order_index(s if packed else (els := list(elements)), mode, start, direction, serpentine)
+    if packed:
+        return s.take(o)
     return [els[i] for i in o]
 
 
 def build_table(pattern: Pattern, params: ExposureParameters) -> RunTable:
     """The exposure runs of *pattern* (fill / discretise + dwell per point), compact (see
     :class:`~easyebl.litho.compiler.RunTable`; field µm, no transform): every polygon's scan-line
-    runs worked out at once (:func:`~easyebl.litho.fill.raster_spans`), no points yet."""
-    els = params.ordered(pattern)
-    polys, p_idx, p_step, p_dw = [], [], [], []
+    runs worked out at once (:func:`~easyebl.litho.fill.raster_spans_arrays`), no points yet."""
+    s = as_shapes(params.ordered(pattern))
+    written = s.dose != 0
+    pi = np.flatnonzero(written & (s.kind == 0))
     ex_idx, ex_kind, ex_pts, ex_dw = [], [], [], []
-    area_point: dict = {}
-    for idx, e in enumerate(els):
-        if e.dose_factor == 0:
-            continue
-        if isinstance(e, Polygon):
-            hit = area_point.get(e.dose_factor)
-            if hit is None:
-                hit = area_point[e.dose_factor] = params.area_point(e.dose_factor)
-            polys.append(e)
-            p_idx.append(idx)
-            p_step.append(hit[0])
-            p_dw.append(hit[1])
-        elif isinstance(e, Polyline):
+    for idx in np.flatnonzero(written & (s.kind != 0)):  # lines and dots: few
+        e = s.element(int(idx))
+        if isinstance(e, Polyline):
             step, dw, n = params.line_point(e.dose_factor)
             lp = line_points(e, step)
             # whole samples: every point the same dwell (the line's ends fitted: its dose within a point)
-            ex_idx.append(idx)
+            ex_idx.append(int(idx))
             ex_kind.append(1)
             ex_pts.append(lp.points)
             ex_dw.append(np.full(len(lp.points), dw) if n else lp.spacing_um * params.line_dwell_per_um(e.dose_factor))
-        elif isinstance(e, Dot):
-            ex_idx.append(idx)
+        else:
+            ex_idx.append(int(idx))
             ex_kind.append(2)
             ex_pts.append(np.array([[e.x, e.y]]))
             ex_dw.append(np.array([params.dot_dwell(e.dose_factor)]))
-        else:  # pragma: no cover
-            raise TypeError(f"unsupported element {type(e).__name__}")
-    p_step_a = np.asarray(p_step, float)
-    sp = raster_spans(polys, p_step_a, params.grid_origin_um, params.fill_direction, params.serpentine)
+    doses, inv = np.unique(s.dose[pi], return_inverse=True)
+    pts = [params.area_point(float(d)) for d in doses]
+    p_step_a = np.array([p[0] for p in pts], float)[inv.ravel()] if len(pi) else np.zeros(0)
+    p_dw_a = np.array([p[1] for p in pts], float)[inv.ravel()] if len(pi) else np.zeros(0)
+    a = s.take(pi)
+    sp = raster_spans_arrays(a.xy, a.counts, p_step_a, params.grid_origin_um, params.fill_direction,
+                             params.serpentine)
     poly = sp.poly
     na, nx = len(poly), len(ex_idx)
-    p_idx_a, p_dw_a = np.asarray(p_idx, np.int64), np.asarray(p_dw, float)
+    p_idx_a = pi.astype(np.int64)
     n_ex = np.fromiter((len(p) for p in ex_pts), np.int64, nx)
     z = np.zeros(nx, np.int64)
     elem = np.r_[p_idx_a[poly] if na else np.zeros(0, np.int64), np.asarray(ex_idx, np.int64)]
@@ -308,49 +359,36 @@ def build_table(pattern: Pattern, params: ExposureParameters) -> RunTable:
     return tab
 
 
-def element_bounds(elements: list) -> np.ndarray:
+def element_bounds(elements) -> np.ndarray:
     """(N, 4) x0, y0, x1, y1 µm of each element (a dot: its point)."""
-    if not elements:
-        return np.zeros((0, 4))
-    pts = [np.array([[e.x, e.y]], float) if isinstance(e, Dot) else e.points for e in elements]
-    n = np.fromiter((len(q) for q in pts), np.int64, len(pts))
-    allp = np.concatenate(pts)
-    st = np.cumsum(n) - n
-    return np.column_stack([np.minimum.reduceat(allp[:, 0], st), np.minimum.reduceat(allp[:, 1], st),
-                            np.maximum.reduceat(allp[:, 0], st), np.maximum.reduceat(allp[:, 1], st)])
+    return as_shapes(elements).bounds()
 
 
-def shot_points(elements: list, params: ExposureParameters, window, bounds: np.ndarray | None = None) -> np.ndarray:
+def shot_points(elements, params: ExposureParameters, window, bounds: np.ndarray | None = None) -> np.ndarray:
     """The points written of *elements* (dose > 0) inside *window* (x0, y0, x1, y1, field µm) – the
     compiled job's points there (each shape at its whole-sample step, the same global grid), without
     filling more than the window: a large pad gives only its points in view.  *bounds*:
     :func:`element_bounds` of *elements* (else worked out).  Not in the writing order."""
     x0, y0, x1, y1 = (float(v) for v in window)
-    els = list(elements)
-    b = element_bounds(els) if bounds is None else bounds
-    if not len(els):
+    s = as_shapes(elements)
+    if not len(s):
         return np.zeros((0, 2))
-    near = np.flatnonzero((b[:, 0] <= x1) & (b[:, 2] >= x0) & (b[:, 1] <= y1) & (b[:, 3] >= y0))
-    polys, steps, parts = [], [], []
-    area_point: dict = {}
-    for k in near:
-        e = els[k]
-        if e.dose_factor == 0:
-            continue
-        if isinstance(e, Polygon):
-            hit = area_point.get(e.dose_factor)
-            if hit is None:
-                hit = area_point[e.dose_factor] = params.area_point(e.dose_factor)
-            polys.append(e)
-            steps.append(hit[0])
-        elif isinstance(e, Polyline):
+    b = s.bounds() if bounds is None else bounds
+    near = (b[:, 0] <= x1) & (b[:, 2] >= x0) & (b[:, 1] <= y1) & (b[:, 3] >= y0) & (s.dose != 0)
+    parts = []
+    for k in np.flatnonzero(near & (s.kind != 0)):  # lines and dots
+        e = s.element(int(k))
+        if isinstance(e, Polyline):
             parts.append(line_points(e, params.line_point(e.dose_factor)[0]).points)
-        elif isinstance(e, Dot):
+        else:
             parts.append(np.array([[e.x, e.y]]))
-    if polys:
-        st = np.asarray(steps, float)
-        sp = raster_spans(polys, st, params.grid_origin_um, params.fill_direction, params.serpentine,
-                          window=(x0, y0, x1, y1))
+    pi = np.flatnonzero(near & (s.kind == 0))
+    if len(pi):
+        a = s.take(pi)
+        doses, inv = np.unique(a.dose, return_inverse=True)
+        st = np.array([params.area_point(float(d))[0] for d in doses], float)[inv.ravel()]
+        sp = raster_spans_arrays(a.xy, a.counts, st, params.grid_origin_um, params.fill_direction, params.serpentine,
+                                 window=(x0, y0, x1, y1))
         parts.append(span_points(sp, st, params.grid_origin_um, params.fill_direction))
     if not parts:
         return np.zeros((0, 2))
