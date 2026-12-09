@@ -508,7 +508,7 @@ class Exposure(Operation):
     cell_origin: bool = False  # field centre = the cell's origin (else its bounding-box centre)
     dose_uC_cm2: float = 300.0  # area dose (× the GDS dose factor); dwell = dose · step² / beam current
     step_nm: float = 20.0  # point spacing (area fill and lines)
-    order: str = "least_travel"  # the shapes' writing order in each field (writer.ORDERS)
+    order: str = "serpentine"  # the shapes' writing order in each field (writer.ORDERS)
     global_align: bool = False
     global_markers: list = field(default_factory=list)  # 2–4 CCS points, inside one field
     local_align: bool = False

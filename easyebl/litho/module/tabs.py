@@ -18,6 +18,8 @@ STATE_COLORS = {"pending": None, "running": "#fd4", "waiting": "#f6f", "done": "
                 "failed": "#f55", "aborted": "#f95"}
 #: the tooltip of each writing order (writer.ORDERS)
 ORDER_TIPS = {
+    "serpentine": "rows of the typical shape's height, back and forth, starting from the end nearer the field "
+                  "centre: one sweep across the field",
     "least_travel": "from the field centre, always the nearest shape next (from where the beam left the last "
                     "one to where the next starts): the shortest blanked jumps",
     "as_is": "the order of the shapes in the GDS file",

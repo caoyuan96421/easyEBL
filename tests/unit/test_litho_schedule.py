@@ -328,13 +328,13 @@ def test_schedule_chips_roundtrip_and_errors(tmp_path, frac_gds):
         Schedule.from_dict({"format": "other"})
     with pytest.raises(ScheduleError, match="tolerance"):
         Exposure(align_tolerance_um=0.0)
-    # the writing order: per Exposure, Least travel by default (older files: too); older names mapped
-    assert Exposure().order == "least_travel"
+    # the writing order: per Exposure, Serpentine by default (files without one: too); older names mapped
+    assert Exposure().order == "serpentine"
     e = Exposure(order="dose")
     assert Exposure.from_dict(e.to_dict()).order == "dose"
     d = e.to_dict()
     del d["order"]
-    assert Exposure.from_dict(d).order == "least_travel" and Exposure(order="kind").order == "size"
+    assert Exposure.from_dict(d).order == "serpentine" and Exposure(order="kind").order == "size"
     with pytest.raises(ScheduleError, match="order"):
         Exposure(order="random")
     # dwell = dose · step² / I: 300 µC/cm² at 20 nm and 100 pA → 12 µs

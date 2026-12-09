@@ -890,11 +890,13 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
     Each top-level cell (the references placed by the top cell, array elements included) is one
     field; its centre is the cell's bounding-box centre, or (checkbox) the cell's origin.
-    **Writing order** (combo box, the shapes in each field): *Least travel* (default – from the field
+    **Writing order** (combo box, the shapes in each field): *Serpentine* (default – rows of the
+    typical shape's height, back and forth, from the end nearer the field centre: one sweep across the
+    field, about 1.5 s for 4.8 million shapes; best for dense arrays), *Least travel* (from the field
     centre, always the nearest shape next, from where the beam left the last one to where the next
-    starts: the shortest blanked jumps, about 1.5 s to order 77 000 shapes; above 200 000 shapes –
-    a minute for millions – rows of the typical shape's height back and forth instead, from the end
-    nearer the start: about 1.5 s for 4.8 million), *As in file* (the GDS
+    starts: the shortest blanked jumps; best for scattered shapes; a compiled (numba) search, about
+    2 s for 4.8 million shapes – without numba a minute for millions, so above 200 000 shapes it
+    falls back to the serpentine rows), *As in file* (the GDS
     order), *By Y position (CCS)* (rows from bottom to top, a row the typical shape's height, back and
     forth across), *By size* (dots, lines, then areas from small to large), *By dose factor* (low to
     high) and *By layer* (low to high); in the last three, shapes alike are written in least travel.

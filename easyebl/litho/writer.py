@@ -36,7 +36,7 @@ class ExposureParameters:
     fill_direction: str = "x"
     serpentine: bool = False
     grid_origin_um: tuple = (0.0, 0.0)
-    order: str = "least_travel"  # the shapes' writing order in a field: see ORDERS / order_elements
+    order: str = "serpentine"  # the shapes' writing order in a field: see ORDERS / order_elements
     #: the DAC's sample rate (S/s): every point's dwell is a whole number of samples (at least
     #: *min_samples*) and the point step is scaled so the dose stays exact – area: step ∝ √dwell,
     #: line: step ∝ dwell; a dot's dose is rounded.  None: the nominal step and the exact dwell.
@@ -105,6 +105,7 @@ class ExposureReport:
 
 #: the writing orders of the shapes in a field: mode → label
 ORDERS = {
+    "serpentine": "Serpentine",
     "least_travel": "Least travel",
     "as_is": "As in file",
     "y": "By Y position (CCS)",
@@ -115,9 +116,12 @@ ORDERS = {
 _ALIASES = {"nearest": "least_travel", "kind": "size"}  # older names
 #: shapes whose sizes differ by less than this factor are one size (By size: least travel among them)
 SIZE_BIN = 1.05
-#: least travel among more shapes than this: back-and-forth rows (:func:`_serpentine_rows`) – the greedy
-#: search takes a step per shape in Python (about a minute for 5 million)
+#: without numba, least travel among more shapes than this: back-and-forth rows (:func:`_serpentine_rows`)
+#: – the search then takes a step per shape in Python (about a minute for 5 million); compiled (numba) it
+#: takes a few seconds for millions and has no limit
 LEAST_TRAVEL_MAX = 200_000
+#: least travel by the compiled search (numba) when it is there
+USE_JIT = True
 
 
 def order_mode(mode: str) -> str:
@@ -148,12 +152,19 @@ def entry_exit(elements, direction: str = "x", serpentine: bool = False) -> tupl
 
 def _least_travel(ent: np.ndarray, ext: np.ndarray, start) -> np.ndarray:
     """Greedy shortest jumps: from *start*, always the element whose entry is nearest the beam (where
-    the last one left it).  A k-d tree of the entries, rebuilt as they are used up."""
+    the last one left it); equally near ones: the lower index first.  Compiled (numba: a grid of the
+    entries) when it is there, else a k-d tree of the entries, rebuilt as they are used up."""
     n = len(ent)
     out = np.empty(n, np.int64)
     if n <= 1:
         out[:] = np.arange(n)
         return out
+    if USE_JIT:
+        from . import _jit
+
+        if _jit.AVAILABLE:
+            return _jit.greedy_order(np.ascontiguousarray(ent, float), np.ascontiguousarray(ext, float),
+                                     float(start[0]), float(start[1]))
     if n > LEAST_TRAVEL_MAX:  # a step per shape in Python: about a minute for millions – rows instead
         return _serpentine_rows(ent, ext, start)
     from scipy.spatial import cKDTree
@@ -183,9 +194,10 @@ def _least_travel(ent: np.ndarray, ext: np.ndarray, start) -> np.ndarray:
 
 
 def _serpentine_rows(ent: np.ndarray, ext: np.ndarray, start) -> np.ndarray:
-    """Least travel for very many shapes (:data:`LEAST_TRAVEL_MAX`): rows of the typical shape's height,
-    back and forth, from the bottom row up or the top row down (whichever is nearer *start*), the first
-    row from its end nearer *start*.  Close to the greedy order for a dense array."""
+    """The Serpentine order (and least travel for very many shapes without numba:
+    :data:`LEAST_TRAVEL_MAX`): rows of the typical shape's height, back and forth, from the bottom row up
+    or the top row down (whichever is nearer *start*), the first row from its end nearer *start*.  Close
+    to the greedy order for a dense array."""
     c = 0.5 * (ent + ext)
     h = np.abs(ext[:, 1] - ent[:, 1])
     h = float(np.median(h[h > 0])) if np.any(h > 0) else 0.0
@@ -244,7 +256,7 @@ def _packed(elements):
     return None, False
 
 
-def order_index(elements, mode: str = "least_travel", start=(0.0, 0.0), direction: str = "x",
+def order_index(elements, mode: str = "serpentine", start=(0.0, 0.0), direction: str = "x",
                 serpentine: bool = False) -> np.ndarray:
     """:func:`order_elements` as indices into *elements* (kept for the same elements: a packed
     :class:`~easyebl.litho.geometry.Shapes` – the same object – or a list of the same elements)."""
@@ -265,6 +277,8 @@ def order_index(elements, mode: str = "least_travel", start=(0.0, 0.0), directio
     ent, ext = entry_exit(s, direction, serpentine)
     if mode == "least_travel":
         o = _least_travel(ent, ext, start)
+    elif mode == "serpentine":
+        o = _serpentine_rows(ent, ext, start)
     elif mode == "y":
         o = _by_y(s, ent, ext)
     else:
@@ -285,10 +299,11 @@ def order_index(elements, mode: str = "least_travel", start=(0.0, 0.0), directio
     return o
 
 
-def order_elements(elements, mode: str = "least_travel", start=(0.0, 0.0), direction: str = "x",
+def order_elements(elements, mode: str = "serpentine", start=(0.0, 0.0), direction: str = "x",
                    serpentine: bool = False):
-    """*elements* in the writing order *mode* (:data:`ORDERS`): ``least_travel`` – from *start* (the field
-    centre), always the nearest next shape (the beam's jump from where the last shape ended to where the
+    """*elements* in the writing order *mode* (:data:`ORDERS`): ``serpentine`` – rows of the typical
+    shape's height, back and forth, from the end nearer *start* (:func:`_serpentine_rows`); ``least_travel``
+    – from *start* (the field centre), always the nearest next shape (the beam's jump from where the last shape ended to where the
     next starts: see :func:`entry_exit`); ``as_is`` – as given; ``y`` – rows from bottom to top, back and
     forth; ``size`` – dots, lines, then areas, each from small to large (sizes within
     :data:`SIZE_BIN` alike); ``dose`` – dose factor from low to high; ``layer`` – GDS layer from low to

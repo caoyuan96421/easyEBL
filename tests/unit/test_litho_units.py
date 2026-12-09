@@ -424,7 +424,7 @@ class TestBuildRuns:
         assert [e.kind for e in order_elements(els, "kind")] == ["dot", "dot", "line", "area"]  # = "size"
         near = order_elements(els, "nearest")  # = "least_travel"
         assert near[0] is els[1] and near[1] is els[2]
-        assert order_elements(els, "least_travel") == near and ExposureParameters().order == "least_travel"
+        assert order_elements(els, "least_travel") == near and ExposureParameters().order == "serpentine"
         with pytest.raises(ValueError):
             order_elements(els, "random")
 
@@ -442,6 +442,7 @@ class TestBuildRuns:
             assert sorted(map(id, o)) == sorted(map(id, many)), m
         assert order_elements(many, "as_is") == many
         assert travel(order_elements(many, "least_travel")) < 0.2 * travel(many)
+        assert travel(order_elements(many, "serpentine")) < 0.5 * travel(many)  # sparse: rows mostly empty
         # by size: dots, lines, then areas from small to large
         o = order_elements(many, "size")
         rank = [{"dot": 0, "line": 1, "area": 2}[e.kind] * 10 + round(e.area if e.kind == "area" else 0, 6) for e in o]

@@ -1119,7 +1119,7 @@ def test_simulate_write_plays_shape_by_shape_in_order(win, tmp_path, qtbot):
     f = fields[0]
     p = f.params()
     tr = field_track(f)
-    assert p.order == "least_travel" and [(e.bbox, e.dose_factor) for e in tr.elements] == \
+    assert p.order == "serpentine" and [(e.bbox, e.dose_factor) for e in tr.elements] == \
         [(e.bbox, e.dose_factor) for e in p.ordered(f.pattern) if e.dose_factor > 0]
     sq = tr.elements[0]  # a 10 µm square at dose factor d: its points × the dwell × d
     t0 = 100.0 / p.area_step_um ** 2 * p.area_dwell(1.0) * sq.dose_factor
@@ -1801,12 +1801,12 @@ def test_choosing_or_reloading_a_gds_file_reads_it_again(win, tmp_path):
     write(4, top="NEW")
     win.tab_schedule.editor.b_reload.click()
     assert s.exposures[0].top == "" and len(win._plan_of(s.exposures[0]).fields) == 4
-    # the Writing order combo box (Pattern group): Least travel first and chosen; a choice is the Exposure's
+    # the Writing order combo box (Pattern group): Serpentine first and chosen; a choice is the Exposure's
     from easyebl.litho.writer import ORDERS
 
     combo = win.tab_schedule.editor.order
     assert [combo.itemText(k) for k in range(combo.count())] == list(ORDERS.values())
-    assert combo.itemText(0) == "Least travel" and combo.currentData() == "least_travel"
+    assert combo.itemText(0) == "Serpentine" and combo.currentData() == "serpentine"
     combo.setCurrentIndex(combo.findData("y"))
     assert s.exposures[0].order == "y" and combo.currentText() == "By Y position (CCS)"
     assert win.view.sim_fields[0].params().order == "y"

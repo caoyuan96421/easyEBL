@@ -190,12 +190,14 @@ def test_fill_in_chunks_is_the_same(monkeypatch):
         np.testing.assert_array_equal(getattr(whole, f), getattr(parts, f), err_msg=f)
 
 
-def test_least_travel_of_very_many_is_back_and_forth_rows(monkeypatch):
+@pytest.mark.parametrize("how", ["serpentine", "least_travel without numba"])
+def test_serpentine_and_least_travel_of_very_many_without_numba_are_back_and_forth_rows(monkeypatch, how):
     from easyebl.litho import writer
 
     s = _lattice(20)
+    monkeypatch.setattr(writer, "USE_JIT", False)
     monkeypatch.setattr(writer, "LEAST_TRAVEL_MAX", 100)
-    o = order_index(s, "least_travel", start=(-5.0, -5.0))
+    o = order_index(s, how.split()[0], start=(-5.0, -5.0))
     assert sorted(o) == list(range(len(s)))
     c = s.bounds()[o]
     cx, cy = (c[:, 0] + c[:, 2]) / 2, (c[:, 1] + c[:, 3]) / 2
@@ -265,3 +267,31 @@ def test_field_checks_kept_for_the_same_shapes():
     assert _field_checks(lib, pat, FieldMap(shift=(1.0, 0.0)), 50.0, 0.02) is not a  # another map
     b = _field_checks(lib, pat, fm, 50.0, 0.04)
     assert b[1] == pytest.approx(a[1] / 4) and b[2] == a[2] and b[3] == a[3] == (100, 0, 0)
+
+
+def test_compiled_least_travel_is_the_greedy_order():
+    """numba's grid search: the nearest unused entry each time (ties: the lower index), as brute force."""
+    from easyebl.litho import _jit, writer
+
+    if not _jit.AVAILABLE:
+        pytest.skip("numba not installed")
+
+    def brute(ent, ext, start):
+        left, cur, out = np.ones(len(ent), bool), np.asarray(start, float), []
+        for _ in range(len(ent)):
+            d = ((ent - cur) ** 2).sum(axis=1)
+            d[~left] = np.inf
+            i = int(np.argmin(d))
+            out.append(i)
+            left[i] = False
+            cur = ext[i]
+        return np.array(out)
+
+    rng = np.random.default_rng(5)
+    e = rng.uniform(-10, 10, (1500, 2))
+    g = np.stack(np.meshgrid(np.arange(30.0), np.arange(20.0)), -1).reshape(-1, 2)[rng.permutation(600)]
+    line = np.column_stack([np.arange(300.0), np.zeros(300)])
+    clusters = np.vstack([rng.normal(0, 0.1, (300, 2)), rng.normal(50, 0.1, (300, 2)), [[1e4, 1e4]]])
+    for ent, ext, start in ((e, e + rng.uniform(0, 0.3, e.shape), (0.0, 0.0)), (g, g + [0.5, 0.2], (100.0, 50.0)),
+                            (line, line, (150.3, 7.0)), (clusters, clusters, (0.0, 0.0)), (e[:1], e[:1], (0, 0))):
+        np.testing.assert_array_equal(writer._least_travel(ent, ext, start), brute(ent, ext, start))
