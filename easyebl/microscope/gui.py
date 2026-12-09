@@ -937,8 +937,8 @@ class StagePositionsPanel(QtWidgets.QWidget):
     def label(self, p) -> str:
         return self.LABELS.get(p.role, p.name)
 
-    #: custom positions shown before their list scrolls
-    CUSTOM_SHOWN = 1
+    #: the custom positions' list: this many lines high, empty or not (more scroll)
+    CUSTOM_SHOWN = 2
 
     def refresh(self) -> None:
         for grid in (self.grid, self.custom_grid):
@@ -1000,11 +1000,9 @@ class StagePositionsPanel(QtWidgets.QWidget):
         self.set_motion_enabled(self._motion)
 
     def _fit_custom(self, starts: list, n_lines: int) -> None:
-        """The custom positions' list as tall as its first CUSTOM_SHOWN positions (none: hidden); more
-        scroll.  Its columns line up with the fixed positions' (theirs: a column as wide as the scroll bar at
+        """The custom positions' list CUSTOM_SHOWN lines high, also with fewer (or none); more scroll.  Its columns line up with the fixed positions' (theirs: a column as wide as the scroll bar at
         the end while it is shown)."""
         sc = self.custom_scroll
-        sc.setVisible(bool(starts))
         g, fg = self.custom_grid, self.grid
         more = len(starts) > self.CUSTOM_SHOWN
         sbw = self.style().pixelMetric(QtWidgets.QStyle.PM_ScrollBarExtent)
@@ -1017,15 +1015,18 @@ class StagePositionsPanel(QtWidgets.QWidget):
                      and grid.getItemPosition(i)[1] == c and grid.getItemPosition(i)[3] == 1), default=0)
             for grid in (fg, g):
                 grid.setColumnMinimumWidth(c, w)
-        if not starts:
-            return
         self._custom_rows.adjustSize()
-        shown = starts[self.CUSTOM_SHOWN] if len(starts) > self.CUSTOM_SHOWN else n_lines
-        h = 0
-        for r in range(shown):
-            h += max((g.itemAtPosition(r, c).widget().sizeHint().height()
-                      for c in range(4) if g.itemAtPosition(r, c) is not None), default=0)
-        h += g.verticalSpacing() * max(0, shown - 1)
+        # a line: as high as a fixed position's, or a custom one's (its ✎ ✕ buttons) – the same with none
+        tb = QtWidgets.QToolButton()
+        tb.setText("✎")
+        tb.setAutoRaise(True)
+        line = max([tb.sizeHint().height()]
+                   + [grid.itemAtPosition(r, c).widget().sizeHint().height() for grid in (fg, g)
+                      for r in range(grid.rowCount()) for c in range(4) if grid.itemAtPosition(r, c) is not None])
+        tb.deleteLater()
+        h = self.CUSTOM_SHOWN * line + g.verticalSpacing() * (self.CUSTOM_SHOWN - 1)
+        for r in range(max(n_lines, g.rowCount())):  # (each line as high as a reserved one: whole lines scroll)
+            g.setRowMinimumHeight(r, line if r < n_lines else 0)
         sc.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn if more else QtCore.Qt.ScrollBarAlwaysOff)
         sc.setFixedHeight(h + 2 * sc.frameWidth())
 

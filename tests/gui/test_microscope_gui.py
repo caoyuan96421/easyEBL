@@ -331,23 +331,26 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
     assert (shared.faraday.x, shared.faraday.y) == pytest.approx((x, y)) and hub[-1] is shared
     assert pp.rows["Faraday cup"]["value"].text() == f"({x:.1f}, {y:.1f})"
     assert LithoSettings.load(shared.path).faraday == shared.faraday  # saved
-    # Add Custom Location: Custom1, Custom2 at the stage's X, Y, with Rename / Delete
-    pp.b_add.click()
-    pp.b_add.click()
-    assert list(pp.rows)[3:] == ["Custom1", "Custom2"] and set(pp.rows["Custom1"]) >= {"rename", "delete"}
-    # the fixed positions always shown; the custom ones (a line each) in their own list, scrolled past
-    # CUSTOM_SHOWN (1)
+    # the custom positions' list: two lines high, also while empty
     sc = pp.custom_scroll
-    assert pp.CUSTOM_SHOWN == 1 and sc.isVisibleTo(pp) and sc.isAncestorOf(pp.rows["Custom1"]["label"])
+    h = sc.height()
+    assert pp.CUSTOM_SHOWN == 2 and sc.isVisibleTo(pp) and h > 0
+    # Add Custom Location: Custom1, Custom2, Custom3 at the stage's X, Y, with Rename / Delete
+    pp.b_add.click()
+    pp.b_add.click()
+    assert sc.height() == h and sc.verticalScrollBarPolicy() == QtCore.Qt.ScrollBarAlwaysOff
+    pp.b_add.click()
+    assert list(pp.rows)[3:] == ["Custom1", "Custom2", "Custom3"] and set(pp.rows["Custom1"]) >= {"rename", "delete"}
+    # the fixed positions always shown; the custom ones (a line each) in their own list, scrolled past
+    # CUSTOM_SHOWN (2)
+    assert sc.isAncestorOf(pp.rows["Custom1"]["label"]) and sc.height() == h
     assert not sc.isAncestorOf(pp.rows["Stage center"]["label"])
     assert sc.verticalScrollBarPolicy() == QtCore.Qt.ScrollBarAlwaysOn
     g = pp.custom_grid
     assert g.getItemPosition(g.indexOf(pp.rows["Custom1"]["goto"]))[:2] == (0, 3)  # one line, Goto as the fixed ones'
     assert pp.rows["Custom1"]["delete"].isVisibleTo(pp) and pp.rows["Custom1"]["delete"].text() == "✕"
-    h = sc.height()
-    pp.delete("Custom2")
+    pp.delete("Custom3")
     assert sc.verticalScrollBarPolicy() == QtCore.Qt.ScrollBarAlwaysOff and sc.height() == h
-    pp.b_add.click()
     pp.rename("Custom1", "Grid")
     assert list(pp.rows)[3:] == ["Grid", "Custom2"] and pp.rows["Grid"]["label"].text() == "Grid:"
     pp.rename("Grid", "Custom2")  # taken

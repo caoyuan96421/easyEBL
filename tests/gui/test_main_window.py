@@ -70,7 +70,7 @@ def test_the_main_window_holds_every_subsystem(ui):
     assert mw.left.width() == mw.left.minimumWidth() == mw.left.maximumWidth()
     panel = mw.left_panel  # one panel, no scroll bar: the column, then the stage
     assert mw.mic.positions.isVisibleTo(panel) and mw.mic.mag_combo.isVisibleTo(panel)
-    assert not panel.findChildren(QtWidgets.QScrollArea)[0].isVisibleTo(panel)  # (no custom positions)
+    assert mw.mic.positions.custom_scroll.isVisibleTo(panel)  # (two lines kept for custom positions, none yet)
     assert not hasattr(mw.litho, "tab_positions")  # the stage positions are in the Stage tab only
     # the EDS Data Manager under the EDS settings (right)
     assert mw.eds.data_tabs.parent() is mw.eds_right

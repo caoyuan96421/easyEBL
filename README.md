@@ -75,8 +75,8 @@ window of the program, which runs in the foreground:
   fine focus, contrast / brightness, scan, detector, beam coarse / fine, Freeze and Scan rotation –
   and Release Beam Blanker at its bottom), **Stage** (STOP ALL AXES, the X / Y / Z / T readouts in
   two columns, R, Auto-read and the approaches, and the **stage positions**: Calibration Position,
-  Faraday Cup and Stage Center always shown, your own under them – one line each, a scroll bar once
-  there are more than one – then Add Custom Location and Align Rotation using Faraday Cup), and the
+  Faraday Cup and Stage Center always shown, your own under them – one line each, two lines kept for them, a
+  scroll bar once there are more – then Add Custom Location and Align Rotation using Faraday Cup), and the
   **Beam monitor** in the height left (the scan monitor described below).  *Read SEM*, *Read stage*
   and *Read SEM in background* are in the Hardware menu.
 * **Right – the active tab's settings**: SEM scan / capture / image / field of view; EDS acquire /
@@ -519,8 +519,8 @@ S-3000. On top of it:
   - the **stage positions**, one per line: *Calibration Position*, *Faraday Cup* and *Stage
     Center* with *(x, y)*, **Set** (the stage's X, Y now; asks first) and **Goto** (X, Y; Z and the
     focus stay), then your own from **Add Custom Location** (Custom1, Custom2, … at the stage's X, Y)
-    one line each with ✎ (rename) and ✕ (delete), Set and Goto – the first shown, a scroll bar once
-    there are more (the fixed ones are always shown).  What Set / Add / Rename did goes to the
+    one line each with ✎ (rename) and ✕ (delete), Set and Goto – two lines kept for them, also while
+    there are none, a scroll bar once there are more (the fixed ones are always shown).  What Set / Add / Rename did goes to the
     Messages.  X, Y only – no Z is kept.  Saved at once in
     `litho.json`; the Lithography plot draws them.  The **Stage Center** (60000, 25000 to start with)
     is where the R axis is under the beam: the Lithography plot draws the sample stage around it.
