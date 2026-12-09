@@ -562,3 +562,24 @@ def test_align_rotation_in_the_stage_tab_runs_in_the_sem_tab(ui):
     pp = mw.mic.positions
     pp.rows["Faraday cup"]["align"].click()
     assert calls == [1] and mw.tabs.currentWidget() is mw._pages["sem"]
+
+
+def test_the_beam_monitor_shows_the_last_faraday_cup_reading(ui):
+    """The beam monitor's orange "Last measured at Faraday cup": the Lithography's last reading in the cup
+    (litho.json), with when; — before any."""
+    import time as _time
+
+    from easyebl.litho.settings import LithoSettings
+
+    mw = ui.main
+    st = LithoSettings.shared()
+    st.cup_current_pa = st.cup_current_time = None
+    mw.update_beam_current()
+    assert mw.l_cup_current.text() == "Last measured at Faraday cup —"
+    assert "#ffa040" in mw.l_cup_current.styleSheet()
+    when = _time.mktime((2026, 12, 8, 21, 42, 0, 0, 0, -1))
+    st.set_cup_current(205.0, when=when)
+    mw.update_beam_current()
+    assert mw.l_cup_current.text() == "Last measured at Faraday cup: 205 pA · 21:42, 8 Dec"
+    assert "2026-12-08 21:42:00" in mw.l_cup_current.toolTip()
+    assert mw.l_cup_current.parent() is mw.monitor_box

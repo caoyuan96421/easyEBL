@@ -1239,6 +1239,8 @@ class ScheduleRunner:
                 if not a > 0:
                     raise ScheduleError(f"map point {k}: the picoammeter reads no beam current in the Faraday cup at "
                                         f"({cx:+.1f}, {cy:+.1f}) µm")
+                if abs(gx) < 1e-9 and abs(gy) < 1e-9:  # the map's centre: the cup's current read again
+                    self._emit("cup_current", index=i, current_pa=a * 1e12, where="map centre")
                 pts.append([cx, cy])
                 ratios.append(a / a0)
                 row.append(f"{100 * (a / a0 - 1):+6.1f} %")

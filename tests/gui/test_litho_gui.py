@@ -1823,6 +1823,11 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     # measured (the run's event): the list and the editor show the dwell and beam time at that current
     win.sig.event.emit("beam_current", {"current_pa": 200.0, "index": 2, "centre_um": (0.0, 0.0)})
     qtbot.waitUntil(lambda: tab.row_text(3, 1) == "300 µC/cm² · 10 µs · 25.8 nm")  # 300 µC/cm² · (20 nm)² / 200 pA
+    # kept for the Beam monitor's "Last measured at Faraday cup" (litho.json); a map's centre reading too
+    assert win.settings.cup_current_pa == 200.0 and LithoSettings.load(win.settings.path).cup_current_pa == 200.0
+    win.sig.event.emit("cup_current", {"current_pa": 198.0, "index": 2, "where": "map centre"})
+    qtbot.waitUntil(lambda: LithoSettings.load(win.settings.path).cup_current_pa == 198.0)
+    assert win.measured_pa == 200.0  # (the dwell still from the step's reading)
     assert tab.row_text(2, 1) == tab.row_text(0, 1) == "200 pA" and " – ≈ " in tab.row_text(3)
     p = win.plans[3]
     # (the dwell written: 6 µs is 3 samples at 0.5 MS/s, below 5: 10 µs, the step wider; the beam time: the dose's)

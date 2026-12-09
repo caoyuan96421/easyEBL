@@ -1321,6 +1321,12 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.settings.stage_tolerance_um = d.tolerance()
             self._save_settings()
 
+    def _keep_cup_current(self, pa: float) -> None:
+        """The beam current just read in the Faraday cup: kept in litho.json (the Beam monitor's "Last
+        measured at Faraday cup")."""
+        self.settings.set_cup_current(pa)
+        self._save_settings()
+
     def _save_settings(self):
         try:
             self.settings.save()
@@ -1779,7 +1785,10 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.log(f"beam calibration: {data['result'].describe()} (saved for {data['result'].condition.describe()})")
             self._update_status()
             self._replan_soon()
+        elif kind == "cup_current":  # read in the Faraday cup again (a map's centre): the Beam monitor's
+            self._keep_cup_current(float(data["current_pa"]))
         elif kind == "beam_current":
+            self._keep_cup_current(float(data["current_pa"]))
             self.measured_pa = float(data["current_pa"])
             self.measured_map = None  # (measured again, if the step maps)
             self.tab_schedule.b_clear_current.setEnabled(True)

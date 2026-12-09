@@ -139,7 +139,10 @@ window of the program, which runs in the foreground:
   again and the button lights up for the next release: a live scan or capture, an exposure, an EDS
   acquisition, a static beam move, a scan-source switch or a reconnect.  It is refused, with a message
   in the Messages box, while a scan or a lease is running or another module holds the external scan.
-* **Beam monitor** (the left side bar): the X/Y deflection as an oscilloscope in XY mode with
+* **Beam monitor** (the left side bar): above it the live **Beam current** (the picoammeter) and, in
+  orange, **Last measured at Faraday cup** – the current the Lithography's Measure beam current step (or
+  a Map beam current's centre point) read with the beam parked in the cup, and when; kept in
+  `litho.json`, so it is there after a restart.  Then the X/Y deflection as an oscilloscope in XY mode with
   persistence, over the full ±10 V field, in the same image coordinates as the other windows (the
   scan orientation's invert X/Y and swap X/Y are undone).  A bright dot always marks where the beam
   is now (solid: beam on, hollow ring: blanked), following the samples the DAQ has actually generated

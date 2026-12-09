@@ -376,6 +376,9 @@ def test_measure_beam_current_then_expose(frac_gds):
     assert sorted(np.round(m.points_um[1:, 0])) == pytest.approx([-40.0] * 3 + [0.0] * 3 + [40.0] * 3, abs=1.0)
     assert m.at([[40.0, 0.0]]) == pytest.approx([1.04], abs=0.005) and m.spread()[0] == pytest.approx(-0.04, abs=0.005)
     assert any(k == "beam_current_map" for k, d in events)
+    # the 3 × 3 map's middle point is the cup at the field centre again: reported as the cup's current
+    cup = [d for k, d in events if k == "cup_current"]
+    assert len(cup) == 1 and cup[0]["where"] == "map centre" and cup[0]["current_pa"] > 0
     assert hw.exposures[0]["params"].current_map is m
     assert any(k == "step" and d["index"] == 2 and "map −4" in d["message"].replace("-", "−") for k, d in events)
     # the cup found is marked on the SEM image while the current is read (the centre and every map point)

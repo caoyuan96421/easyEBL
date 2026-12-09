@@ -271,6 +271,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.l_beam_current.setStyleSheet("font-weight:bold;color:#7fd7ff")
         self.l_beam_current.setToolTip("absolute beam current read by the picoammeter (Hardware → Hardware Debug…)")
         self.monitor_box.layout().addWidget(self.l_beam_current)
+        # the beam current read last in the Faraday cup by the Lithography (kept in litho.json)
+        self.l_cup_current = QtWidgets.QLabel("Last measured at Faraday cup —")
+        self.l_cup_current.setObjectName("cup_current")
+        self.l_cup_current.setStyleSheet("font-weight:bold;color:#ffa040")
+        self.monitor_box.layout().addWidget(self.l_cup_current)
         self._beam_timer = QtCore.QTimer(self)
         self._beam_timer.setInterval(200)
         self._beam_timer.timeout.connect(self.update_beam_current)
@@ -719,6 +724,34 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.l_beam_current.text() != text:
             self.l_beam_current.setText(text)
         self.l_beam_current.setToolTip(tip)
+        self.update_cup_current()
+
+    def update_cup_current(self) -> None:
+        """The beam monitor's "Last measured at Faraday cup" (the Lithography's Measure beam current, or a
+        Map beam current's centre; kept in litho.json)."""
+        import time as _time
+
+        from ..hal.picoammeter import format_current
+        from ..litho.settings import LithoSettings
+
+        try:
+            st = LithoSettings.shared()
+            pa, when = st.cup_current_pa, st.cup_current_time
+        except Exception:  # noqa: BLE001 - the settings cannot be read: shown as not measured
+            pa = when = None
+        if pa is None:
+            text = "Last measured at Faraday cup —"
+            tip = "the beam current the Lithography's Measure beam current reads in the Faraday cup: not measured yet"
+        else:
+            t = _time.localtime(when) if when else None
+            at = "" if t is None else f" · {_time.strftime('%H:%M', t)}, {t.tm_mday} {_time.strftime('%b', t)}"
+            text = f"Last measured at Faraday cup: {format_current(pa * 1e-12)}{at}"
+            tip = ("the beam current the Lithography's Measure beam current (or a Map beam current's centre) read "
+                   "with the beam parked in the Faraday cup" + ("" if t is None else
+                                                               f", {_time.strftime('%Y-%m-%d %H:%M:%S', t)}"))
+        if self.l_cup_current.text() != text:
+            self.l_cup_current.setText(text)
+            self.l_cup_current.setToolTip(tip)
 
     def _install_monitor(self) -> None:
         from ..gui.scanmonitor import ScanMonitorWidget

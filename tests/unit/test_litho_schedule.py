@@ -839,8 +839,11 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
     assert s.stage_centre == (60000.0, 25000.0) and s.r_direction == 1
     s.set_position("Stage center", 61000.0, 24000.0)
     s.r_direction = -1
+    assert s.cup_current_pa is None and s.cup_current_time is None
+    s.set_cup_current(205.5, when=1_700_000_000.0)  # the Beam monitor's "Last measured at Faraday cup"
     t = LithoSettings.load(s.save())
     assert t.stage_centre == (61000.0, 24000.0) and t.r_direction == -1
+    assert t.cup_current_pa == 205.5 and t.cup_current_time == 1_700_000_000.0
     s.set_position("Stage center", 60000.0, 25000.0)
     # no field size is selected: Z_cal is a field size's (1000 × its nominal WD), given where it is used
     assert not hasattr(s, "field_size") and s.z_cal("250 µm") == 11000.0 and s.z_cal("nope") is None

@@ -142,6 +142,10 @@ class LithoSettings:
     #: +1 / −1: the way + R turns the sample in stage X / Y (counter-clockwise: +1) – found and kept by
     #: Align Rotation
     r_direction: int = 1
+    #: the beam current read last with the beam in the Faraday cup by Measure beam current (or a Map beam
+    #: current's centre): pA and when (seconds since the epoch); None: never – the Beam monitor shows it
+    cup_current_pa: float | None = None
+    cup_current_time: float | None = None
     path: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self):
@@ -217,6 +221,13 @@ class LithoSettings:
         """(x, y) µm of the Stage center (the R axis under the beam; the sample stages drawn around it)."""
         p = self.role(STAGE_CENTRE)
         return float(p.x), float(p.y)
+
+    def set_cup_current(self, pa: float, when: float | None = None) -> None:
+        """The beam current just read in the Faraday cup (pA), now (or at *when*, epoch seconds)."""
+        import time
+
+        self.cup_current_pa = float(pa)
+        self.cup_current_time = float(time.time() if when is None else when)
 
     def find(self, name: str) -> int:
         return next((i for i, p in enumerate(self.stage_positions) if p.name == name), -1)
@@ -294,7 +305,8 @@ class LithoSettings:
                 "current_maps": {k: v.to_dict() for k, v in self.current_maps.items()},
                 "last_dir": self.last_dir,
                 "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage,
-                "r_direction": self.r_direction}
+                "r_direction": self.r_direction,
+                "cup_current_pa": self.cup_current_pa, "cup_current_time": self.cup_current_time}
 
     @classmethod
     def load(cls, path: str | None = None) -> "LithoSettings":
@@ -316,7 +328,9 @@ class LithoSettings:
                 ("last_dir", str),
                 ("sample_stages", lambda v: {str(k): float(x) for k, x in v.items() if float(x) > 0}),
                 ("sample_stage", str),
-                ("r_direction", lambda v: -1 if int(v) < 0 else 1)):
+                ("r_direction", lambda v: -1 if int(v) < 0 else 1),
+                ("cup_current_pa", lambda v: None if v is None else float(v)),
+                ("cup_current_time", lambda v: None if v is None else float(v))):
             if key in d:
                 try:
                     setattr(s, key, fn(d[key]))
