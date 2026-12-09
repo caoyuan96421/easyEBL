@@ -226,6 +226,12 @@ class SEMControl(MicroscopeControl):
             self._jobs[name] = fut
             return fut
 
+    def pending(self, name: str) -> bool:
+        """A setting of *name* ("hv", "mag", …) queued and not yet confirmed by the SEM."""
+        with self._lock:
+            fut = self._jobs.get(name)
+            return name in self._targets or (fut is not None and not fut.done())
+
     def _target(self, name: str, state_key: str):
         with self._lock:
             return self._targets.get(name, self.state.get(state_key))

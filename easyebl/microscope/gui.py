@@ -780,7 +780,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             if self.b_hv.toolTip() != tip:
                 self.b_hv.setToolTip(tip)
             sp = s.get("hv_kv")  # on: the SEM's voltage; off: the box keeps the value HV ON will use
-            if hv_on and sp is not None and not self.hv_set.hasFocus():
+            pending = getattr(self.sem, "pending", lambda name: False)("hv")  # (not back to the old one meanwhile)
+            if hv_on and sp is not None and not self.hv_set.hasFocus() and not pending:
                 self.hv_set.setValue(sp)
             mag = s.get("mag")
             if not self.mag_combo.view().isVisible():
