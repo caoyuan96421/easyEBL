@@ -125,7 +125,9 @@ def test_esc_stops_everything(ui, qtbot):
                if s.key() == QtGui.QKeySequence("Esc"))
     mw.esc.activated.emit()
     assert stops == ["stage"] and picked == [None]
-    qtbot.waitUntil(lambda: sem.engine.status().state.value == "idle", timeout=5000)
+    # stopped: "idle", or "frozen" once a frame was done (the last image kept) – whichever, by the timing
+    qtbot.waitUntil(lambda: sem.engine.status().state.value in ("idle", "frozen"), timeout=5000)
+    assert sem.engine.wait_idle(5.0)
     assert "STOP (Esc): stage, lithography, EDS, SEM scan" in mw.log.toPlainText()
 
 

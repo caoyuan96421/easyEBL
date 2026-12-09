@@ -60,7 +60,7 @@ def test_microscope_window_has_no_sem_auto_focus_or_stigma_buttons(qtbot, system
     qtbot.addWidget(w)
     texts = [x.text() for x in w.findChildren(QtWidgets.QAbstractButton)]
     assert not any("Auto focus" in t or "Auto stigma" in t for t in texts)
-    assert "Auto Gun Alignment" in texts
+    assert "AGA" in texts  # Auto Gun Alignment (its full name in the tooltip)
     assert w.b_stop.minimumHeight() <= 32 and w.dro["X"].minimumWidth() <= 160  # compact stage panel
     w.close()
 
