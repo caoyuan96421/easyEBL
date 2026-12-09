@@ -137,6 +137,9 @@ class SimulatedInstrument:
         self.touch = {k: False for k in self.axes}
         self.limits = {k: (False, False) for k in self.axes}
         self.soft_limits = {k: (0x3FFFFF, 0xC00000) for k in self.axes}
+        #: R's soft limits (pulses, signed: CW I2, CCW I3) as the SEM leaves them (observed: a target
+        #: below the current one is refused under about 32°; I2 not found – 370.5° was taken)
+        self.r_limits = [800 * 1849, 32 * 1849]
 
     # ------------------------------------------------------------------ Transport API
     def write(self, data: bytes) -> None:
@@ -443,7 +446,13 @@ class SimulatedInstrument:
                     self._send(ok)
                 return
             if op == "M0" and len(params) == 1 and hex6.match(params[0]):
-                self.axes[key].target = _signed24(int(params[0], 16))
+                t = _signed24(int(params[0], 16))
+                if key == (1, 0):  # R (endless mode): each soft limit refuses a target past it that way
+                    now = self._pos_now(key)
+                    if (t > now and t > self.r_limits[0]) or (t < now and t < self.r_limits[1]):
+                        self._send(err)
+                        return
+                self.axes[key].target = t
                 self._send(ok)
                 return
             if op == "C0":
@@ -476,6 +485,10 @@ class SimulatedInstrument:
                 return
             if op == "O1" and params and params[0] in ("0", "1", "2"):
                 self.trackball_speed[u] = int(params[0])
+                self._send(ok)
+                return
+            if op in ("I2", "I3") and key == (1, 0) and len(params) == 1 and hex6.match(params[0]):
+                self.r_limits[0 if op == "I2" else 1] = _signed24(int(params[0], 16))
                 self._send(ok)
                 return
             if op in ("I0", "I1", "I2", "I3", "O2", "A0", "S2"):

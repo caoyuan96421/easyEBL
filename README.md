@@ -765,7 +765,13 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
 ### Stage
 
 - X and Y always end travelling in + by at least the *X/Y approach* distance (default 50 µm;
-  Stage tab, beside Auto-read), to clear the backlash.  Every move then waits until each moved axis
+  Stage tab, beside Auto-read), to clear the backlash.  R likewise ends turning + by at least the
+  *R* approach (default 1°, beside it), at any angle.  R turns endlessly (the SEM leaves it in its
+  endless mode: the coordinate is signed and does not wrap at 360°): an absolute R target is reached
+  the short way (359° → 1° is +2°), and R is shown modulo 360.  The controller's coordinate is never
+  renamed (C2 on R isn't reliable); a short way that would take it beyond ±360° turns the long way
+  instead, back towards 0.  R's soft limits are opened to ±720° once at connect (the
+  SEM's lower one, about 32°, refuses any turn down below it).  Every move then waits until each moved axis
   reads within 1 µm of its setpoint (R / T 0.01°); the lithography checks that same last reading
   against its *stage tolerance* (default 1 µm, per axis) – no second read – and the field
   calibration fits the stage shifts the moves really ended at.

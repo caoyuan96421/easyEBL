@@ -576,6 +576,9 @@ class StageClient:
     ):
         self.channel = channel
         self.codec = codec or CoordinateCodec()
+        #: R's coordinates are signed (24-bit two's complement – observed: in the endless mode the SEM
+        #: sets, M0 FFF8C7 turned R to −1°, and it read back FFF8C7)
+        self.r_codec = CoordinateCodec(bits=24)
         self.ack_timeout = ack_timeout
         self.query_timeout = query_timeout
         self.extra_ack_window = extra_ack_window
@@ -740,6 +743,10 @@ class StageClient:
         with self._cond:
             return self._fail(reason)
 
+    def codec_for(self, axis) -> CoordinateCodec:
+        """The coordinate codec of *axis*: signed for R, :attr:`codec` for the others."""
+        return self.r_codec if _ax(axis) == Axis.R else self.codec
+
     def command(self, text: str, controller: int, motor: int = 0) -> Ack:
         """Send a setting/motion command and wait for its acknowledgement (acceptance only)."""
         with self.channel.bus_lock:
@@ -834,7 +841,7 @@ class StageClient:
         a = _ax(axis)
         msg = self.query(cmd_read_position(a), a.controller, a.motor, "R1", recoverable=recoverable)
         assert isinstance(msg, PositionReply)
-        return PositionReading(a, msg.coordinate, self.codec.decode(msg.coordinate), msg.raw)
+        return PositionReading(a, msg.coordinate, self.codec_for(a).decode(msg.coordinate), msg.raw)
 
     def read_limits(self, axis) -> LimitSensors:
         a = _ax(axis)
@@ -916,7 +923,7 @@ class StageClient:
         """
         if not targets:
             raise ValidationError("No targets given")
-        resolved: dict[Axis, str] = {_ax(k): self.codec.encode(v) for k, v in targets.items()}
+        resolved: dict[Axis, str] = {_ax(k): self.codec_for(k).encode(v) for k, v in targets.items()}
         controllers = sorted({a.controller for a in resolved})
         for u in controllers:
             for partner in CONTROLLER_AXES[u]:
@@ -1003,15 +1010,15 @@ class StageClient:
         if not confirm_overwrite:
             raise ConfigurationError("Soft limits cannot be read back; pass confirm_overwrite=True deliberately")
         a = _ax(axis)
-        self.command(cmd_cw_soft_limit(a, self.codec.encode(cw)), a.controller, a.motor)
-        self.command(cmd_ccw_soft_limit(a, self.codec.encode(ccw)), a.controller, a.motor)
+        self.command(cmd_cw_soft_limit(a, self.codec_for(a).encode(cw)), a.controller, a.motor)
+        self.command(cmd_ccw_soft_limit(a, self.codec_for(a).encode(ccw)), a.controller, a.motor)
 
     def set_coordinate(self, axis, value: "int | str", *, confirm: bool = False) -> Ack:
         """C2: redefine the current coordinate (no motion). Requires ``confirm=True``."""
         if not confirm:
             raise ConfigurationError("C2 changes the coordinate reference; pass confirm=True deliberately")
         a = _ax(axis)
-        return self.command(cmd_set_coordinate(a, self.codec.encode(value)), a.controller, a.motor)
+        return self.command(cmd_set_coordinate(a, self.codec_for(a).encode(value)), a.controller, a.motor)
 
     def motor_free(self, controller: int, *, confirm: bool = False) -> Ack:
         if not confirm:

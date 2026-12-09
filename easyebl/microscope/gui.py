@@ -488,7 +488,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         lab.setMinimumWidth(18)
         r.addWidget(lab)
         self.r_set = _dspin(-360.0, 360.0, 3, 0.0, 1.0, " °")
-        self.r_set.setToolTip("rotation (not read in the background: Read); Set moves R to this angle")
+        self.r_set.setToolTip("rotation (not read in the background: Read); Set turns R to this angle the "
+                              "short way (359° → 1° is +2°), ending turning + (R approach)")
         r.addWidget(self.r_set, 1)
         self.b_r_read = QtWidgets.QPushButton("Read")
         self.b_r_read.setToolTip("read R now")
@@ -517,6 +518,12 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                                  "(backlash clearing: a move ending in − overshoots and comes back); 0: off")
         self.backlash.valueChanged.connect(self._backlash_changed)
         r.addWidget(self.backlash)
+        r.addWidget(QtWidgets.QLabel("R"))
+        self.r_backlash = _dspin(0, 30, 2, self.settings.stage_r_backlash_deg, 0.1, "°")
+        self.r_backlash.setToolTip("R always ends a move turning + by at least this much (backlash clearing: "
+                                   "a move ending in − overshoots and comes back), at any angle; 0: off")
+        self.r_backlash.valueChanged.connect(self._r_backlash_changed)
+        r.addWidget(self.r_backlash)
         r.addStretch(1)
         self.l_read = QtWidgets.QLabel("")
         self.l_read.setStyleSheet(_NOTE)
@@ -610,6 +617,14 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
     def _backlash_changed(self, v):
         self.settings.stage_backlash_um = float(v)
         self.stage.backlash_um = float(v)
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+
+    def _r_backlash_changed(self, v):
+        self.settings.stage_r_backlash_deg = float(v)
+        self.stage.r_backlash_deg = float(v)
         try:
             self.settings.save()
         except OSError:

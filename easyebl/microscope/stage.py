@@ -29,7 +29,18 @@ T 3528 /°).
 * **One-way approach (X / Y)** – against backlash every X / Y move ends travelling
   in + for at least :attr:`StageControl.backlash_um` (default 50 µm): a move that
   would end going − (or + by less) first goes to *target − backlash* (not below 0),
-  then to the target.  Z, R and T move directly; ``approach=False`` skips it.
+  then to the target.  R likewise ends turning + by at least :attr:`StageControl.r_backlash_deg`
+  (default 1°), at any angle.  Z and T move directly; ``approach=False`` skips it.
+* **R turns endlessly** – the SEM leaves R in its endless mode (``O2 1``): the coordinate is signed
+  and does not wrap at 360° (observed).  An absolute R target is reached the short way (359° → 1°
+  is +2°, through 360°); a relative one turns by what it says.  R's soft limits are set to
+  ±:data:`R_SOFT_LIMIT_DEG` once, when StageControl starts (:attr:`StageControl.r_limits_set`; the
+  SEM's lower one is about 32°: a target below it, turning down, is refused).  The controller's
+  coordinate is never renamed (C2 on R keeps the low 16 bits of the old coordinate, so it can't
+  wrap it – observed): :attr:`StageControl.pulses` keeps it as read, and
+  :attr:`StageControl.positions` shows it modulo 360 (0 … 360°).  A short way that would end beyond
+  ±:data:`R_UNWIND_DEG` turns the long way instead, back towards 0, so the coordinate stays well
+  inside the soft limits.
 * **Nothing to move** – the move first reads the commanded axes; an axis less than
   :data:`SKIP_BELOW` from its target (1 µm; R / T 0.01°) is left where it is, and when no
   axis is left nothing moves (no motion command, no approach, no settling): the Future
@@ -54,8 +65,8 @@ T 3528 /°).
 * **Stop** never waits in the queue: S0 goes out at once (also during the move job)
   and a queued move is cancelled.
 
-Coordinates are unsigned until the instrument's encoding of negative values is
-confirmed (driver ``CoordinateCodec``) – a target below 0 is refused.
+X, Y, Z and T coordinates are unsigned until the instrument's encoding of negative values is
+confirmed (driver ``CoordinateCodec``) – a target below 0 is refused.  R's are signed (observed).
 """
 from __future__ import annotations
 
@@ -77,6 +88,24 @@ ZT_PERIOD_S = 10.0
 #: X / Y always end a move travelling in + by at least this much (backlash clearing)
 DEFAULT_BACKLASH_UM = 50.0
 APPROACH_AXES = ("X", "Y")
+#: R always ends a move turning in + by at least this much (deg; backlash clearing)
+DEFAULT_R_BACKLASH_DEG = 1.0
+#: R's soft limits (I2 / I3) are set to ± this when StageControl starts (deg)
+R_SOFT_LIMIT_DEG = 720.0
+#: an absolute R target whose short way ends beyond ± this (controller coordinate, deg) turns the
+#: long way instead, back towards 0
+R_UNWIND_DEG = 360.0
+def r_target(cur: float, target: float) -> float:
+    """The controller coordinate (deg) to turn R to for the angle *target*, from *cur*: the short
+    way (359° → 1° is +2°), or the long way when that would end beyond ±:data:`R_UNWIND_DEG`."""
+    t = cur + math.remainder(float(target) - cur, 360.0)
+    if t > R_UNWIND_DEG:
+        t -= 360.0
+    elif t < -R_UNWIND_DEG:
+        t += 360.0
+    return t
+
+
 def _offset(axis: str, read: float, setpoint: float) -> float:
     """How far *read* is from *setpoint*; R turns all the way round, so 360° is 0° (−180…180)."""
     d = float(read) - float(setpoint)
@@ -141,11 +170,14 @@ class StageControl:
 
     def __init__(self, link: MicroscopeLink, polling: bool = True, move_timeout_s: float = 600.0,
                  backlash_um: float = DEFAULT_BACKLASH_UM, settle_timeout_s: float = 30.0,
+                 r_backlash_deg: float = DEFAULT_R_BACKLASH_DEG,
                  settle_poll_s: float = 0.2):
         self.link = link
         link.stage = self
         #: one-way approach distance for X and Y (µm; 0: off), see the module docstring
         self.backlash_um = float(backlash_um)
+        #: one-way approach for R (deg; 0: off)
+        self.r_backlash_deg = float(r_backlash_deg)
         self.move_timeout_s = float(move_timeout_s)
         #: settling (module docstring): tolerance per axis, the X / Y wait limit, the pause between reads
         self.settle_tol: dict = dict(DEFAULT_SETTLE_TOL)
@@ -178,6 +210,18 @@ class StageControl:
         link.poller.add("stage Z/T", lambda s: self._read_controller(s, 2), replaces="stage X/Y",
                         period_s=ZT_PERIOD_S, owner=self, key=("stage-read", 2), what="stage read (controller 2)",
                         enabled=ok, cost_s=1.1)
+        #: R's soft limits opened (module docstring): resolves when done (an error is reported, not raised)
+        self.r_limits_set = link.submit(self._open_r_limits, STAGE_CMD, "stage: R soft limits")
+
+    def _open_r_limits(self, session) -> bool:
+        lim = to_pulses("R", R_SOFT_LIMIT_DEG)
+        try:
+            self._stage_call(session, lambda: session.stage.set_soft_limits("R", lim, -lim, confirm_overwrite=True))
+        except Exception as e:  # noqa: BLE001 - reported: R then keeps the SEM's limits
+            self.link.events.emit("error", f"stage: R soft limits (±{R_SOFT_LIMIT_DEG:g}°) not set: {e}")
+            return False
+        self.link.events.emit("stage", f"stage: R soft limits ±{R_SOFT_LIMIT_DEG:g}°")
+        return True
 
     # ------------------------------------------------------------------ state
     @staticmethod
@@ -348,7 +392,11 @@ class StageControl:
         with self._lock:
             for a, p in vals.items():
                 self.pulses[a] = p
-                self.positions[a] = from_pulses(a, p)
+                v = from_pulses(a, p)
+                if a == "R":  # endless: shown 0 … 360° (the coordinate itself is in pulses)
+                    v %= 360.0
+                    v = 0.0 if v >= 360.0 - 1e-9 else v
+                self.positions[a] = v
                 self.t_read[a] = now
             pos = {a: self.positions[a] for a in vals}
         self.link.events.emit("stage", "", positions=pos)
@@ -365,7 +413,8 @@ class StageControl:
     def approach_plan(self, targets: dict, current: dict) -> list[dict]:
         """The legs of a move to absolute *targets* from *current* positions: ``[targets]`` or
         ``[pre, targets]`` where *pre* puts X / Y at ``target − backlash`` (clamped at 0) for those
-        whose final travel would not be at least ``+backlash``."""
+        whose final travel would not be at least ``+backlash``; R likewise at ``target − r_backlash``
+        (any angle: R's coordinate is signed)."""
         b = self.backlash_um
         pre = {}
         for a in APPROACH_AXES:
@@ -377,6 +426,12 @@ class StageControl:
                 p = max(0.0, t - b)
                 if cur is None or abs(p - float(cur)) > 1e-6:
                     pre[a] = p
+        rb = self.r_backlash_deg
+        if "R" in targets and rb > 0:
+            cur = current.get("R")
+            t = float(targets["R"])
+            if cur is None or t - float(cur) < rb - 1e-6:
+                pre["R"] = t - rb
         return [pre, dict(targets)] if pre else [dict(targets)]
 
     def move(self, targets: dict, relative: bool = False, approach: bool = True) -> concurrent.futures.Future:
@@ -464,9 +519,16 @@ class StageControl:
         for u in sorted({_CONTROLLER[a] for a in tg}):  # where the axes are now
             self._read_controller(session, u)
         cur = {a: self.positions.get(a) for a in tg}
+        if "R" in tg and self.pulses.get("R") is not None:  # R: the controller's coordinate (endless)
+            cur["R"] = from_pulses("R", self.pulses["R"])
         if relative and any(cur.get(a) is None for a in tg):
             raise RuntimeError("relative move: the start position is not known")
         absolute = {a: (cur[a] + v if relative else v) for a, v in tg.items()}
+        if "R" in absolute and not relative and cur.get("R") is not None:
+            absolute["R"] = r_target(cur["R"], absolute["R"])
+        if "R" in absolute and abs(absolute["R"]) > R_SOFT_LIMIT_DEG - self.r_backlash_deg:
+            raise ValueError(f"R: target {absolute['R']:.1f}° (controller coordinate) is beyond the "
+                             f"soft limits ±{R_SOFT_LIMIT_DEG:g}°")
         near = [a for a, v in absolute.items()
                 if cur.get(a) is not None and abs(_offset(a, cur[a], v)) < SKIP_BELOW.get(a, 0.0)]
         if near:
@@ -479,7 +541,7 @@ class StageControl:
             return {a: self.positions[a] for a in AXES}
         legs = self.approach_plan(absolute, cur) if approach else [absolute]
         for a, v in absolute.items():  # before anything moves
-            if to_pulses(a, v) < 0:
+            if a != "R" and to_pulses(a, v) < 0:
                 raise ValueError(f"{a}: target {v:.1f} {axis_unit(a)} is below the "
                                  "stage zero (negative coordinates are not enabled)")
         moved_all: set = set()

@@ -761,3 +761,82 @@ def test_scan_rotation(mic):
     assert sim.received[n:] == ["ROTATION OFF"] and sem.state["rotation"] == 0
     sem.refresh(("ROTATION",)).result(10)
     assert sem.state["rotation"] == 0
+
+
+def test_r_is_endless(mic):
+    """R (endless, signed): an absolute target the short way – across 0° too – always ending turning + by
+    r_backlash_deg (1°), below 0° included; the coordinate is never renamed (no C2), positions show it
+    modulo 360, and a short way ending beyond ±360° turns the long way back towards 0."""
+    from easyebl.microscope.s3000 import from_pulses
+
+    link, sem, stage = mic
+    assert stage.r_backlash_deg == 1.0
+    sent, c2 = [], []
+    st = link.session.stage
+    orig = st.move
+
+    def spy(pulses, **kw):
+        sent.append({a: round(from_pulses(a, p), 2) for a, p in pulses.items()})
+        return orig(pulses, **kw)
+
+    def coord():
+        return round(from_pulses("R", stage.pulses["R"]), 1)
+
+    stage.move({"R": 20.0}).result(60)
+    st.move = spy
+    st.set_coordinate = lambda *a, **kw: c2.append(a)
+    pos = stage.move({"R": 25.0}).result(60)  # + by 5: one leg
+    assert sent == [{"R": 25.0}] and pos["R"] == pytest.approx(25.0, abs=0.02)
+    sent.clear()
+    stage.move({"R": 24.5}).result(60)  # down: to 23.5, then up
+    assert sent == [{"R": 23.5}, {"R": 24.5}]
+    sent.clear()
+    stage.move({"R": 24.8}).result(60)  # up by less than 1°: still from below
+    assert sent == [{"R": 23.8}, {"R": 24.8}]
+    sent.clear()
+    pos = stage.move({"R": 0.4}).result(60)  # from below 0°: −0.6°, then 0.4°
+    assert sent == [{"R": -0.6}, {"R": 0.4}] and pos["R"] == pytest.approx(0.4, abs=0.02)
+    sent.clear()
+    pos = stage.move({"R": 359.0}).result(60)  # the short way: to −1° (shown 359°)
+    assert sent == [{"R": -2.0}, {"R": -1.0}] and coord() == -1.0
+    assert pos["R"] == pytest.approx(359.0, abs=0.02) and stage.positions["R"] == pytest.approx(359.0, abs=0.02)
+    sent.clear()
+    pos = stage.move({"R": 1.0}).result(60)  # +2° back up through 0
+    assert sent == [{"R": 1.0}] and pos["R"] == pytest.approx(1.0, abs=0.02)
+    sent.clear()
+    pos = stage.move({"R": -5.0}, relative=True).result(60)  # relative: by what it says
+    assert sent == [{"R": -5.0}, {"R": -4.0}] and pos["R"] == pytest.approx(356.0, abs=0.02)
+    for t, c in ((200.0, -160.0), (100.0, -260.0), (10.0, -350.0)):  # down the short ways
+        stage.move({"R": t}).result(60)
+        assert coord() == c
+    sent.clear()
+    pos = stage.move({"R": 300.0}).result(60)  # short way would end at −420°: the long way, up to −60°
+    assert sent == [{"R": -60.0}] and coord() == -60.0 and pos["R"] == pytest.approx(300.0, abs=0.02)
+    sent.clear()
+    stage.r_backlash_deg = 0.0  # off: directly
+    stage.move({"R": 350.0}).result(60)
+    assert sent == [{"R": -10.0}]
+    assert not c2  # never renamed
+    with pytest.raises(ValueError, match="soft limits"):
+        stage.move({"R": 800.0}, relative=True).result(60)
+
+
+def test_r_soft_limits_are_opened_at_start():
+    """The SEM leaves R's lower soft limit at about 32°: a turn down below it is refused (E1); StageControl
+    opens R's limits to ±720° once, when it starts."""
+    from easyebl.microscope.s3000 import to_pulses
+
+    link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=0.0)
+    try:
+        sim = link.session.simulator
+        assert sim.r_limits[1] == to_pulses("R", 32.0)  # as the SEM leaves it
+        stage = StageControl(link, polling=False)
+        assert stage.r_limits_set.result(10) is True
+        assert sim.r_limits == [to_pulses("R", 720.0), to_pulses("R", -720.0)]
+        stage.move({"R": 40.0}).result(60)
+        assert stage.move({"R": 10.0}).result(60)["R"] == pytest.approx(10.0, abs=0.02)
+        sim.r_limits[1] = to_pulses("R", 32.0)  # (the SEM restarted): refused again
+        with pytest.raises(Exception, match="E1"):
+            stage.move({"R": 40.0}).result(60) and stage.move({"R": 10.0}).result(60)
+    finally:
+        link.close()

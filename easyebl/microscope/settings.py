@@ -35,6 +35,8 @@ class MicroscopeSettings:
     manual_magnification: float = 1000.0
     #: X / Y one-way approach (backlash clearing) distance, µm; 0: off (easyebl.microscope.stage)
     stage_backlash_um: float = 50.0
+    #: R one-way approach (backlash clearing), degrees; 0: off
+    stage_r_backlash_deg: float = 1.0
     #: a stage read with no response: checks before the link is uncertain, and the wait between them (s)
     stage_recover_checks: int = 3
     stage_recover_wait_s: float = 15.0
