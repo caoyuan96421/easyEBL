@@ -48,6 +48,9 @@ class _RunSignals(QtCore.QObject):
 #: a GDS file at least this large (bytes) is read in the background when the schedule is planned on
 #: an edit (or set): the window stays live; smaller ones are read on the spot
 BACKGROUND_GDS_BYTES = 20_000_000
+#: a run's calculation (reading the GDS, preparing / compiling a field) shows the progress dialog when it
+#: lasts longer than this (ms)
+BUSY_DELAY_MS = 500
 
 
 def _set_text(label, text: str) -> None:
@@ -98,6 +101,12 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.last_map = None  # FieldMap of the field written last
         self.runner: ScheduleRunner | None = None
         self._thread: threading.Thread | None = None
+        #: the progress dialog of a run's calculation (easyebl.gui.busy.BusyDialog) and its latest state
+        self.busy_dialog = None
+        self._busy_data: dict | None = None
+        self._busy_timer = QtCore.QTimer(self)
+        self._busy_timer.setSingleShot(True)
+        self._busy_timer.timeout.connect(self._open_busy)
         self.modified = False
         self.ask_on_close = True
         self.plans = None
@@ -1865,6 +1874,17 @@ class LithoWindow(QtWidgets.QMainWindow):
         elif kind == "beamcal_image":
             if self.beamcal_window is not None:
                 self.beamcal_window.set_image(data["image"], data["pixel_um"])
+        elif kind == "beamcal_progress":
+            if self.beamcal_window is not None:
+                self.beamcal_window.set_fit_progress(data["fraction"], data["text"])
+        elif kind == "busy":
+            self._busy_data = data
+            if self.busy_dialog is not None:
+                self._show_busy()
+            elif not self._busy_timer.isActive():
+                self._busy_timer.start(BUSY_DELAY_MS)
+        elif kind == "idle":
+            self._end_busy()
         elif kind == "beamcal":
             self.settings.set_beamcal(data["result"])
             self._save_settings()
@@ -1893,6 +1913,7 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._run_msg = f"focus and stigmate by hand at ×{data['magnification']:,}"
             self._update_status()
         elif kind == "finished":
+            self._end_busy()
             for w in (self.fieldcal_window, self.beamcal_window):
                 if w is None:
                     continue
@@ -1908,6 +1929,33 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.runner = None
             self._update_status()
             self._replan_soon()
+
+    # ================================================================ calculation progress
+    def _open_busy(self) -> None:
+        """The run's calculation has lasted :data:`BUSY_DELAY_MS`: its progress dialog (Abort run)."""
+        if self._busy_data is None or self.busy_dialog is not None:
+            return
+        from ...gui.busy import BusyDialog
+
+        self.busy_dialog = BusyDialog("Lithography", self._busy_data.get("text", ""), self, cancel=self.abort,
+                                      cancel_text="Abort run").show_busy()
+        self._show_busy()
+
+    def _show_busy(self) -> None:
+        d, dlg = self._busy_data, self.busy_dialog
+        if d is None or dlg is None:
+            return
+        dlg.set_text(d.get("text", ""))
+        detail = d.get("detail") or ""
+        dlg.set_progress(detail[:1].upper() + detail[1:])
+        dlg.set_fraction(d.get("fraction"))
+
+    def _end_busy(self) -> None:
+        self._busy_data = None
+        self._busy_timer.stop()
+        if self.busy_dialog is not None:
+            self.busy_dialog.finish()
+            self.busy_dialog = None
 
     # ================================================================ close
     def closeEvent(self, ev):  # noqa: N802

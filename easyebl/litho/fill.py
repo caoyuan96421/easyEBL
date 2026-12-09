@@ -87,9 +87,10 @@ def raster_spans(polygons: list, step_um, origin_um=(0.0, 0.0), direction: str =
 
 
 def raster_spans_arrays(allp: np.ndarray, nv: np.ndarray, step_um, origin_um=(0.0, 0.0), direction: str = "x",
-                        serpentine: bool = False, reverse: bool = False, window=None) -> Spans:
+                        serpentine: bool = False, reverse: bool = False, window=None, progress=None) -> Spans:
     """:func:`raster_spans` of polygons given as arrays: *allp* (Σn, 2) every polygon's vertices in turn,
-    *nv* (m,) how many each has (each ≥ 1)."""
+    *nv* (m,) how many each has (each ≥ 1).  ``progress(fraction)`` after each chunk of polygons
+    (:data:`SPAN_CHUNK`; it may raise to stop)."""
     if direction not in ("x", "y"):
         raise ValueError("direction must be 'x' or 'y'")
     nv = np.asarray(nv, np.int64)
@@ -109,6 +110,8 @@ def raster_spans_arrays(allp: np.ndarray, nv: np.ndarray, step_um, origin_um=(0.
             sp = raster_spans_arrays(allp[v0:int(ends[b - 1])], nv[a:b], s_p[a:b], origin_um, direction, serpentine,
                                      reverse, window)
             parts.append(Spans(sp.poly + a, sp.j, sp.i0, sp.n, sp.flip))
+            if progress is not None:
+                progress(b / m)
         return Spans(*(np.concatenate([getattr(q, f) for q in parts]) for f in ("poly", "j", "i0", "n", "flip")))
     gx, gy = (float(origin_um[0]), float(origin_um[1]))
     k = 1 if direction == "x" else 0  # the row axis

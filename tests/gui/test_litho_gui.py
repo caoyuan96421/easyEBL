@@ -2188,3 +2188,52 @@ def test_backend_link_problem_resync_and_held_reads():
     with hw._reads_held():
         assert _Link._poller.held_n == 1
     assert BackendHardware(None, None, None, GuiBridge()).link_problem() is None
+
+
+def test_a_runs_calculations_show_a_progress_dialog_with_abort(win, demo, monkeypatch):
+    """Reading the GDS, preparing and compiling a field: a progress dialog (what it calculates, a
+    percentage while compiling) that closes by itself; its Abort run stops the run."""
+    from easyebl.litho.module import window as wmod
+
+    monkeypatch.setattr(wmod, "BUSY_DELAY_MS", 0)
+    assert win.open_schedule(demo["schedule"])
+    win.schedule[1].reuse = True
+    win.schedule[2].skip, win.schedule[2].current_pa = True, 100.0
+    _stored_beamcal(win)
+    _typed_fieldcal(win.settings, win.axes)
+    _set_height(win, "Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC))
+    win.hw.stage = win.hw.readback = np.array(ORIGIN)
+    win.hw.stage_noise = 0.0
+    win.hw.compile_jobs = True
+    seen, show = [], win._show_busy
+
+    def record():
+        show()
+        d = win.busy_dialog
+        if d is not None:
+            seen.append((d.isVisible(), d.l_text.text(), d.l_progress.text(), d.bar.maximum(), d.bar.value()))
+
+    monkeypatch.setattr(win, "_show_busy", record)
+    assert win.run(confirm=False), win.run_problems(0)
+    assert win.wait(30) and win.tab_schedule.states[3] == "done"
+    assert win.busy_dialog is None  # closed by itself
+    assert seen and all(v for v, *_ in seen)  # (preparing a small field: over before the dialog opens)
+    comp = [s for s in seen if s[1].startswith("Compiling field ")]
+    assert comp and comp[0][1].endswith(" shapes")
+    assert any(s[3] == 1000 for s in comp) and {s[2] for s in comp} & {"Writing order", "Filling areas",
+                                                                       "Compiling samples"}
+    # Abort run in the dialog while a field compiles: the run stops, nothing more written
+    n0 = len(win.hw.exposures)
+    seen.clear()
+
+    def abort_in_dialog():
+        show()
+        d = win.busy_dialog
+        if d is not None and d.l_text.text().startswith("Compiling field ") and d.b_cancel.isEnabled():
+            d.b_cancel.click()
+
+    monkeypatch.setattr(win, "_show_busy", abort_in_dialog)
+    win.hw.stage = win.hw.readback = np.array(ORIGIN)
+    assert win.run(3, confirm=False), win.run_problems(3)
+    assert win.wait(30) and win.tab_schedule.states[3] == "aborted" and len(win.hw.exposures) == n0
+    assert win.busy_dialog is None

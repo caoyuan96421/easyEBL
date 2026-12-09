@@ -647,6 +647,12 @@ exposed / total, the chip's progress bar and the time left (the beam time left, 
 the chip's fields have taken so far); a message that needs you (an error, focus by hand) takes its
 place until the run goes on.  Simulate write shows its own progress there.
 
+While a run calculates – reading the GDS (*Reading phc_PEC.gds*), preparing a field (*Preparing field
+F3 (12/40)*) or compiling it (*Compiling field F3 (12/40): 1.2 M shapes*: its writing order, filling
+the areas, compiling the samples, as a percentage) – a progress dialog says so once it has taken
+more than half a second, and closes by itself; its *Abort run* stops the run, a compile partway.
+The beam calibration's grid fit shows its progress in the Beam calibration window.
+
 ### Field sizes and focus (WD2)
 
 The stage Z is not accurate enough, and there is no height sensor, to focus with Z, and the WD

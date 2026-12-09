@@ -307,12 +307,12 @@ def _point_samples(settings: VectorScanSettings, pts, dwell, off, const=None, cu
 
 
 def _compile_into(table: "RunTable", pts_out, dw_out, ns_out, settings: VectorScanSettings, transform=None,
-                  current_map=None, calibration=None, check: bool = False) -> tuple:
+                  current_map=None, calibration=None, check: bool = False, progress=None) -> tuple:
     """Compile *table* into the arrays *pts_out* (M, 2), *dw_out*, *ns_out* (M,) – the points after
     the transform, their dwells and whole samples – a few runs at a time.  Returns (``off`` the runs'
     first points and the end – a step longer than ``max_unblanked_step_um`` splits a run – *elem*,
     *kind* per run, sums: exposure samples, requested s, zero-dose points, Σ w·err², Σ w, max |err|,
-    clamped points)."""
+    clamped points).  ``progress(fraction)`` after each few runs (it may raise to stop)."""
     s = settings
     cum = np.cumsum(table.n)
     tot = int(cum[-1]) if len(cum) else 0
@@ -324,6 +324,8 @@ def _compile_into(table: "RunTable", pts_out, dw_out, ns_out, settings: VectorSc
         r0, r1 = int(r0), int(r1)
         if r1 <= r0:
             continue
+        if progress is not None and r0:
+            progress(r0 / len(table))
         n = table.n[r0:r1]
         p0 = int(cum[r0 - 1]) if r0 else 0
         pts, dw = table.materialize(r0, r1)
@@ -484,10 +486,11 @@ class CompiledJob:
     *runs*: :class:`ExposureRun` s or a :class:`RunTable`; *transform* (field → deflection µm) applied
     to the points first; *check*: every point checked against the deflection range.  A large job
     (:data:`PARALLEL_POINTS`) is compiled on all the CPUs: its runs in parts, each by a worker process
-    (:mod:`easyebl.litho.parallel`) straight into the job's shared memory."""
+    (:mod:`easyebl.litho.parallel`) straight into the job's shared memory.  ``progress(fraction)``
+    while it compiles (it may raise to stop)."""
 
     def __init__(self, runs, settings: VectorScanSettings, calibration: FieldCalibration, start_um,
-                 current_map=None, transform=None, check: bool = False):
+                 current_map=None, transform=None, check: bool = False, progress=None):
         table = runs if isinstance(runs, RunTable) else RunTable.from_runs(runs)
         self.settings = settings
         self.calibration = calibration
@@ -500,18 +503,18 @@ class CompiledJob:
         shared = None
         if table.n_points >= PARALLEL_POINTS:
             try:
-                self._blocks, shared = self._compile_parallel(table, args)
+                self._blocks, shared = self._compile_parallel(table, args, progress)
             except _ParallelUnavailable:
                 shared = None
         if shared is None:
             m = table.n_points
             pts, dw, ns = np.empty((m, 2)), np.empty(m), np.empty(m, np.int64)
-            off, elem, kind, sums = _compile_into(table, pts, dw, ns, *args)
+            off, elem, kind, sums = _compile_into(table, pts, dw, ns, *args, progress=progress)
             self._blocks = [_Block(pts, dw, ns, off, elem, kind, sums)] if len(elem) else []
         self.stats = self._compute_stats()
         self._shared = shared  # (last: freed after the arrays when the job goes)
 
-    def _compile_parallel(self, table: "RunTable", args: tuple) -> tuple:
+    def _compile_parallel(self, table: "RunTable", args: tuple, progress=None) -> tuple:
         """The runs in about four parts per CPU, each compiled by a worker process into shared memory."""
         from . import parallel
 
@@ -534,7 +537,7 @@ class CompiledJob:
         tasks = [(shared.names, m, int(cum[a - 1]) if a else 0, table.slice(a, b), args[0], args[1], cm, args[3],
                   args[4]) for a, b in bounds]
         try:
-            res = parallel.pmap(_compile_shared, tasks)
+            res = parallel.pmap(_compile_shared, tasks, progress)
         except parallel.Unavailable as e:
             shared.release()
             raise _ParallelUnavailable() from e
@@ -725,11 +728,13 @@ class VectorScanCompiler:
         self.calibration = calibration
         self.settings = settings or VectorScanSettings()
 
-    def compile(self, runs, start_um=None, check: bool = True, current_map=None, transform=None) -> CompiledJob:
+    def compile(self, runs, start_um=None, check: bool = True, current_map=None, transform=None,
+                progress=None) -> CompiledJob:
         """*runs* (:class:`ExposureRun` s or a :class:`RunTable`) → the job; *transform* (field →
         deflection µm) applied to the points first (a step longer than ``max_unblanked_step_um`` then
-        split off as a jump); *check*: every point within the deflection range."""
+        split off as a jump); *check*: every point within the deflection range; ``progress(fraction)``
+        while it compiles (it may raise to stop)."""
         if start_um is None:
             start_um = self.settings.park_um if self.settings.park_um is not None else (0.0, 0.0)
         return CompiledJob(runs, self.settings, self.calibration, start_um, current_map, transform=transform,
-                           check=check)
+                           check=check, progress=progress)

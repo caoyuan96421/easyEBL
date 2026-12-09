@@ -317,11 +317,31 @@ def order_elements(elements, mode: str = "serpentine", start=(0.0, 0.0), directi
     return [els[i] for i in o]
 
 
-def build_table(pattern: Pattern, params: ExposureParameters) -> RunTable:
+#: a compile's stages and where each ends (fraction of the whole): see :meth:`LithoWriter.compile`
+COMPILE_STAGES = (("writing order", 0.1), ("filling areas", 0.35), ("compiling samples", 1.0))
+
+
+def _stage(progress, k: int):
+    """``progress(fraction, text)`` for the compile stage *k* (:data:`COMPILE_STAGES`) as
+    ``f(fraction of the stage)``; None without *progress*."""
+    if progress is None:
+        return None
+    text, hi = COMPILE_STAGES[k]
+    lo = COMPILE_STAGES[k - 1][1] if k else 0.0
+    return lambda f: progress(lo + (hi - lo) * min(1.0, max(0.0, float(f))), text)
+
+
+def build_table(pattern: Pattern, params: ExposureParameters, progress=None) -> RunTable:
     """The exposure runs of *pattern* (fill / discretise + dwell per point), compact (see
     :class:`~easyebl.litho.compiler.RunTable`; field µm, no transform): every polygon's scan-line
-    runs worked out at once (:func:`~easyebl.litho.fill.raster_spans_arrays`), no points yet."""
+    runs worked out at once (:func:`~easyebl.litho.fill.raster_spans_arrays`), no points yet.
+    ``progress(fraction, text)`` through its first two :data:`COMPILE_STAGES` (it may raise to stop)."""
+    order_p, fill_p = _stage(progress, 0), _stage(progress, 1)
+    if order_p is not None:
+        order_p(0.0)
     s = as_shapes(params.ordered(pattern))
+    if fill_p is not None:
+        fill_p(0.0)
     written = s.dose != 0
     pi = np.flatnonzero(written & (s.kind == 0))
     ex_idx, ex_kind, ex_pts, ex_dw = [], [], [], []
@@ -346,7 +366,7 @@ def build_table(pattern: Pattern, params: ExposureParameters) -> RunTable:
     p_dw_a = np.array([p[1] for p in pts], float)[inv.ravel()] if len(pi) else np.zeros(0)
     a = s.take(pi)
     sp = raster_spans_arrays(a.xy, a.counts, p_step_a, params.grid_origin_um, params.fill_direction,
-                             params.serpentine)
+                             params.serpentine, progress=fill_p)
     poly = sp.poly
     na, nx = len(poly), len(ex_idx)
     p_idx_a = pi.astype(np.int64)
@@ -437,12 +457,23 @@ class LithoWriter:
         params: ExposureParameters,
         transform: AffineTransform | None = None,
         check: bool = True,
+        progress: Callable[[float, str], None] | None = None,
     ) -> CompiledJob:
+        """The job of *pattern*: its writing order, the areas filled, the samples compiled;
+        ``progress(fraction of the whole, stage text)`` through :data:`COMPILE_STAGES` (it may raise to
+        stop the compile)."""
         if params.sample_rate is None:  # whole samples at the rate streamed: the step scaled
             params = replace(params, sample_rate=self.settings.rate, min_samples=self.settings.min_point_samples)
         t = transform if transform is not None and not transform.is_identity() else None
-        return VectorScanCompiler(self.calibration, self.settings).compile(
-            build_table(pattern, params), check=check, current_map=params.current_map, transform=t)
+        table = build_table(pattern, params, progress)
+        comp_p = _stage(progress, 2)
+        if comp_p is not None:
+            comp_p(0.0)
+        job = VectorScanCompiler(self.calibration, self.settings).compile(
+            table, check=check, current_map=params.current_map, transform=t, progress=comp_p)
+        if comp_p is not None:
+            comp_p(1.0)
+        return job
 
     def expose_job(
         self,

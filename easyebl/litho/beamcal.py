@@ -867,10 +867,12 @@ def synthetic_grid(n_px: int, field_um: float, pitch_um: float = 1.0, sx: float 
 # ====================================================================== procedure
 def measure_beam_calibration(hw, config: BeamCalConfig, condition, log: Callable[[str], None] = print,
                              check: Callable[[], None] = lambda: None,
-                             on_image: Callable | None = None) -> BeamCalibration:
+                             on_image: Callable | None = None,
+                             on_progress: Callable[[float, str], None] | None = None) -> BeamCalibration:
     """Image the full field (``hw.capture_image(width_um, px, frames, speed)`` → ``(image,
     (px_um, py_um))``, centred) at ``config.pixels`` and ``config.speed`` and fit the grid.  *check()* raises to abort
-    between stages; ``on_image(image, pixel_um)`` after the capture.  A refused fit raises
+    between stages; ``on_image(image, pixel_um)`` after the capture; ``on_progress(fraction, text)``
+    while the grid is fitted (:func:`fit_grid`).  A refused fit raises
     :class:`BeamCalError` with the result attached (its condition set)."""
     log = log or (lambda text: None)
     check = check or (lambda: None)
@@ -885,8 +887,8 @@ def measure_beam_calibration(hw, config: BeamCalConfig, condition, log: Callable
         on_image(img, pixel)
     check()
     try:
-        out = fit_grid(img, pixel, config.pitch_um, config.max_rms_um, filter_periods=config.filter_periods,
-                       skip_left_um=config.skip_left_um)
+        out = fit_grid(img, pixel, config.pitch_um, config.max_rms_um, on_progress=on_progress,
+                       filter_periods=config.filter_periods, skip_left_um=config.skip_left_um)
     except BeamCalError as e:
         if e.result is not None:
             e.result.condition = condition

@@ -635,7 +635,8 @@ class BackendHardware(LithoHardware):
             self.engine.stop()
             self.engine.wait_idle(5.0)
             w = LithoWriter(self.handle, self.engine.calibration, settings)
-            job = w.compile(pattern, params, transform)  # before the lease: compiling does not hold the DAQ
+            # before the lease: compiling does not hold the DAQ
+            job = w.compile(pattern, params, transform, progress=self.compile_progress)
         except Exception as e:
             e.nothing_written = True  # (the run's question says so)
             raise

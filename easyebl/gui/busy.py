@@ -1,8 +1,8 @@
 """A modal window while an automatic function runs (auto focus, stigmation, the SEM's ABC and gun
 alignment): the program waits for it, the window shows what is happening and closes by itself.
 
-``BusyDialog(title, text, parent, cancel=fn)``: *cancel* (optional) is called by the Cancel button or
-Esc; without it the function cannot be interrupted (the SEM's own routines) and Esc does nothing –
+``BusyDialog(title, text, parent, cancel=fn)``: :meth:`set_fraction` turns the moving bar into a
+percentage (and back); *cancel* (optional) is called by the Cancel button or Esc; without it the function cannot be interrupted (the SEM's own routines) and Esc does nothing –
 or *esc* (optional) is called instead (e.g. "do not restart the scan afterwards").
 """
 from __future__ import annotations
@@ -57,6 +57,22 @@ class BusyDialog(QtWidgets.QDialog):
 
     def set_progress(self, text: str) -> None:
         self.l_progress.setText(text)
+
+    def set_text(self, text: str) -> None:
+        """The bold line: what is being done."""
+        self.l_text.setText(text)
+
+    def set_fraction(self, fraction: float | None) -> None:
+        """The bar: *fraction* (0…1) done as a percentage; None: moving, how long unknown."""
+        if fraction is None:
+            self.bar.setRange(0, 0)
+            self.bar.setTextVisible(False)
+            return
+        if self.bar.maximum() != 1000:
+            self.bar.setRange(0, 1000)
+            self.bar.setFormat("%p %")
+            self.bar.setTextVisible(True)
+        self.bar.setValue(int(round(1000 * min(1.0, max(0.0, float(fraction))))))
 
     def cancel(self) -> None:
         if self._cancel is not None and self.b_cancel is not None and self.b_cancel.isEnabled():

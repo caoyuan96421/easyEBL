@@ -237,6 +237,12 @@ class BeamCalWindow(QtWidgets.QDialog):
         self._vb.autoRange(padding=0)
         self.step.setText("Fitting the grid…")
 
+    def set_fit_progress(self, fraction: float, text: str) -> None:
+        """The grid fit's progress: the bar as a percentage, its stage."""
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(int(round(1000 * min(1.0, max(0.0, float(fraction))))))
+        self.step.setText(f"Fitting the grid: {text}…" if text and text != "done" else "Fitting the grid…")
+
     def failed(self, message: str) -> None:
         self.awaiting = False
         self.bar.setRange(0, 1)

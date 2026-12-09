@@ -68,9 +68,10 @@ def warm() -> None:
         pass
 
 
-def pmap(fn, items) -> list:
+def pmap(fn, items, progress=None) -> list:
     """``[fn(x) for x in items]`` on the worker processes (in order; the first error raised).  *fn* and
-    the items must pickle.  :class:`Unavailable` when the workers cannot run it."""
+    the items must pickle.  :class:`Unavailable` when the workers cannot run it.  ``progress(fraction)``
+    after each result (it may raise to stop: the items not started are cancelled)."""
     items = list(items)
     pool = _get_pool()
     try:
@@ -79,7 +80,12 @@ def pmap(fn, items) -> list:
         _reset()
         raise Unavailable(str(e)) from e
     try:
-        return [f.result() for f in futs]
+        out = []
+        for f in futs:
+            out.append(f.result())
+            if progress is not None:
+                progress(len(out) / len(futs))
+        return out
     except concurrent.futures.process.BrokenProcessPool as e:
         _reset()
         raise Unavailable(str(e)) from e

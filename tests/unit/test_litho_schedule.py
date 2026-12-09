@@ -686,7 +686,9 @@ def test_beam_calibration_on_the_calibration_sample():
                             ("mag", 1000)]  # (at ×1000 already: the magnification stays)
     assert bc.sx == pytest.approx(1.003, abs=2e-5) and bc.sy == pytest.approx(0.998, abs=2e-5)
     assert bc.shear == pytest.approx(0.001, abs=5e-5) and bc.k == pytest.approx(2e-7, rel=0.05)
-    assert [k for k, _ in events if k.startswith("beamcal")] == ["beamcal_start", "beamcal_image", "beamcal"]
+    assert [k for k, _ in events if k.startswith("beamcal") and k != "beamcal_progress"] ==         ["beamcal_start", "beamcal_image", "beamcal"]
+    fit = [d for k, d in events if k == "beamcal_progress"]  # the grid fit's progress, to 1
+    assert fit and [d["fraction"] for d in fit] == sorted(d["fraction"] for d in fit) and fit[-1]["fraction"] == 1.0
     assert r.beamcals == [bc] and r.beamcal(Condition(1000.0, "p", 9.0, "100 µm")) is bc
     # "use a stored one": no image – but still on the calibration sample, focused by hand
     s[1].reuse = True
@@ -1418,3 +1420,32 @@ def test_a_field_size_sets_the_scan_rotation():
     hw.calls.clear()
     assert ScheduleRunner(s, hw, positions=POS, field_sizes=sizes).run(stop=1) == "done"
     assert not any(c[0] == "rotation" for c in hw.calls)  # 355 read back is −5
+
+
+def test_runner_reports_its_calculations_and_abort_stops_a_compile(frac_gds):
+    """Reading the GDS, preparing and compiling each field: "busy" events (the progress dialog), each
+    closed by "idle"; Abort during a compile stops it before anything is written."""
+    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    events = []
+    hw = SimulatedHardware(start=ORIGIN)
+    hw.compile_jobs = True
+    r = ScheduleRunner(s, hw, on_event=lambda k, d: events.append((k, d)), **_calibrated())
+    assert r.run(N_FIXED) == "done" and hw.exposures
+    busy = [(k, d) for k, d in events if k in ("busy", "idle")]
+    texts = [d["text"] for k, d in busy if k == "busy"]
+    assert texts[0] == f"Reading {frac_gds.replace(chr(92), '/').rsplit('/', 1)[-1]}"
+    assert any(t.startswith("Preparing field ") for t in texts)
+    comp = [d for k, d in busy if k == "busy" and d["text"].startswith("Compiling field ")]
+    assert comp and comp[0]["text"].endswith(" shapes") and "(1/" in comp[0]["text"]
+    assert {d["detail"] for d in comp} >= {""} and all(0.0 <= d["fraction"] < 1.0 for d in comp)
+    assert busy[-1][0] == "idle" and sum(k == "idle" for k, _ in busy) >= len(hw.exposures) + 1
+    # Abort while a field compiles: the run stops, the field not written
+    hw2 = SimulatedHardware(start=ORIGIN)
+    hw2.compile_jobs = True
+
+    def on_event(kind, data):
+        if kind == "busy" and data.get("detail") == "filling areas":
+            r2.abort()
+
+    r2 = ScheduleRunner(s, hw2, on_event=on_event, **_calibrated())
+    assert r2.run(N_FIXED) == "aborted" and not hw2.exposures

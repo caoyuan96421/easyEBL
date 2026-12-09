@@ -61,8 +61,10 @@ really landed.
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, replace
 import math
+import os
 import threading
 import time
 from typing import Callable
@@ -88,6 +90,14 @@ WD_RANGE_MM = 2.0
 FOCUS_TOL_FINE_STEPS = 4
 #: … or this (mm) when the fine-focus step is not known
 FOCUS_TOL_DEFAULT_MM = 0.002
+
+#: the progress dialog's updates (``"busy"`` events) at most this often while compiling (s)
+BUSY_INTERVAL_S = 0.1
+
+
+def _count_text(n: int) -> str:
+    """12 345 · 1.2 M: a count for a one-line message."""
+    return f"{n / 1e6:.3g} M" if n >= 1_000_000 else f"{n:,}".replace(",", " ")
 
 __all__ = ["LithoHardware", "SimulatedHardware", "ScheduleRunner", "MarkRequest", "RunAborted", "STEP_STATES",
            "params_for_dwell", "params_for_dose", "stream_summary", "StageError", "RunError", "LinkProblem", "ERROR_CHOICES"]
@@ -212,6 +222,10 @@ def params_for_dose(dose_uC_cm2: float, step_um: float, current_a: float, settin
 
 class LithoHardware:
     """What the runner needs from the instrument.  Blocking calls (the runner has its own thread)."""
+
+    #: set by the runner around :meth:`expose`: ``compile_progress(fraction, stage text)`` while the
+    #: pattern is compiled (fraction 1: compiled; it raises :class:`RunAborted` to stop the compile)
+    compile_progress = None
 
     def output_rate(self) -> float | None:
         """The sample rate the exposure streams at by default: the DAQ's top output rate (None: the
@@ -671,11 +685,20 @@ class SimulatedHardware(LithoHardware):
         self.calls.append(("align", text))
         return self.alignment_answers.pop(0) if self.alignment_answers else "continue"
 
+    #: compile each pattern as the real hardware does (with :attr:`compile_progress`) before "writing" it
+    compile_jobs = False
+
     def expose(self, pattern, params, transform, settings):
         if self._abort.is_set():
             return {"aborted": True}
         try:
             self._maybe_fail("expose")
+            if self.compile_jobs:
+                from ..core.calibration import FieldCalibration
+                from .writer import LithoWriter
+
+                LithoWriter(None, FieldCalibration(), settings).compile(pattern, params, check=False,
+                                                                        progress=self.compile_progress)
         except Exception as e:
             e.nothing_written = True  # refused before anything was written
             raise
@@ -715,7 +738,10 @@ class ScheduleRunner:
     condition, field_um}), ``"calibration_image"`` ({k, n, shift, image, reference}),
     ``"calibration"`` ({result}), ``"beamcal_start"`` ({index, position, condition, field_um, pixels}),
     ``"beamcal_image"`` ({image, pixel_um}), ``"beamcal"`` ({result}), ``"focus_request"`` ({index,
-    position, magnification}), ``"exposed"`` ({index, report}) and ``"finished"`` ({state, message}).
+    position, magnification}), ``"exposed"`` ({index, report}), ``"busy"`` ({text, detail, fraction}: a
+    calculation – reading the GDS, preparing or compiling a field; fraction None: unknown) and ``"idle"``
+    ({}: it is over), ``"beamcal_progress"`` ({fraction, text}: the grid fit) and ``"finished"`` ({state,
+    message}).
 
     ``review(result) -> bool`` / ``review_beam(result) -> bool`` (optional, blocking) decide whether
     a field / beam calibration is used: False discards it (a schedule run stops).  They are also
@@ -878,6 +904,30 @@ class ScheduleRunner:
             self.on_event(kind, data)
         except Exception:  # noqa: BLE001 - a GUI callback must not stop the run
             pass
+
+    def _busy(self, text: str, detail: str = "", fraction: float | None = None, force: bool = True) -> None:
+        """A calculation running (``"busy"`` {text, detail, fraction}: the window's progress dialog);
+        at most every :data:`BUSY_INTERVAL_S` unless *force*."""
+        now = time.monotonic()
+        if not force and now - getattr(self, "_busy_t", 0.0) < BUSY_INTERVAL_S:
+            return
+        self._busy_t = now
+        self._busy_on = True
+        self._emit("busy", text=text, detail=detail, fraction=fraction)
+
+    def _idle(self) -> None:
+        """The calculation is over (``"idle"``)."""
+        if getattr(self, "_busy_on", False):
+            self._busy_on = False
+            self._emit("idle")
+
+    @contextlib.contextmanager
+    def _busy_with(self, text: str, detail: str = ""):
+        self._busy(text, detail)
+        try:
+            yield
+        finally:
+            self._idle()
 
     def log(self, text: str) -> None:
         self._emit("log", text=text)
@@ -1299,8 +1349,13 @@ class ScheduleRunner:
         def on_image(image, pixel_um):
             self._emit("beamcal_image", image=image, pixel_um=pixel_um)
 
+        def on_progress(fraction, text):
+            self._check()
+            self._emit("beamcal_progress", fraction=float(fraction), text=str(text))
+
         try:
-            res = measure_beam_calibration(self.hw, cfg, cond, self.log, self._check, on_image=on_image)
+            res = measure_beam_calibration(self.hw, cfg, cond, self.log, self._check, on_image=on_image,
+                                           on_progress=on_progress)
         except BeamCalError as e:
             if e.result is None or self.review_beam is None:
                 raise
@@ -1544,7 +1599,11 @@ class ScheduleRunner:
             raise ScheduleError(f"no chip named {op.chip!r}")
         nominal = chip.nominal(self.axes)
         g = self.chip_map(chip.name)
-        flds = exposure_fields(op, self.library)
+        lib = self.library
+        reading = (op.path and not op.alignment_only and lib is not None and hasattr(lib, "is_loaded")
+                   and not lib.is_loaded(op.path))
+        with (self._busy_with(f"Reading {os.path.basename(op.path)}") if reading else contextlib.nullcontext()):
+            flds = exposure_fields(op, lib)
         if not flds:
             raise ScheduleError("the Exposure has no fields")
         field_um = self.field if self.field is not None else float(self.hw.field_um())
@@ -1634,7 +1693,7 @@ class ScheduleRunner:
                 self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="done", map=fm.copy(),
                            written=False)
                 return "aligned"
-            r = self._write(i, op, f, fm, field_um, params, settings)
+            r = self._write(i, op, f, fm, field_um, params, settings, f"field {f.name} ({k_i + 1}/{n})")
             self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state=r, map=fm.copy(), written=True)
             return r
 
@@ -1656,9 +1715,12 @@ class ScheduleRunner:
         return (f"{written} of {n} field(s) exposed" + (f", {skipped} skipped" if skipped else "")
                 + (f", {failed} failed (ignored)" if failed else ""))
 
-    def _write(self, i: int, op: Exposure, f, fm: FieldMap, field_um: float, params, settings) -> str:
-        pat = field_pattern(f, op, self.library, fm, field_um)
-        fc = check_field(pat, fm, field_um)
+    def _write(self, i: int, op: Exposure, f, fm: FieldMap, field_um: float, params, settings,
+               where: str = "") -> str:
+        where = where or f"field {f.name}"
+        with self._busy_with(f"Preparing {where}"):
+            pat = field_pattern(f, op, self.library, fm, field_um)
+            fc = check_field(pat, fm, field_um)
         if not fc.ok:
             msg = f"step {i + 1}, field {f.name}: {fc.message()}"
             self.log("WARNING " + msg)
@@ -1669,8 +1731,26 @@ class ScheduleRunner:
                 raise RunAborted("pattern outside the field of view")
             return "skipped"
         self._check()
+        text = f"Compiling {where}: {_count_text(len(pat))} shapes"
+
+        last = [None]
+
+        def compiled(fraction, stage):
+            self._check()  # Abort stops the compile
+            if fraction >= 1.0:
+                self._idle()  # compiled: streaming next
+            else:
+                self._busy(text, stage, fraction, force=stage != last[0])  # a new stage: always shown
+                last[0] = stage
+
+        self._busy(text, "", 0.0)
+        self.hw.compile_progress = compiled
         self._writing = True  # from here on part of the field may be written
-        rep = self.hw.expose(pat, params, fm, settings)
+        try:
+            rep = self.hw.expose(pat, params, fm, settings)
+        finally:
+            self.hw.compile_progress = None
+            self._idle()
         line = stream_summary(getattr(rep, "info", None), settings.rate)
         if line:
             self.log(f"step {i + 1}: {line}")
