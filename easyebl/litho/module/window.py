@@ -769,7 +769,10 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._positions_changed()
 
     def _positions_changed(self):
-        self.view.set_stage_positions(self.settings.stage_positions)
+        # (the Stage center: the sample stage's circle marks it – as a point it would stretch Zoom to all)
+        self.view.set_stage_positions([p for p in self.settings.stage_positions if p.role != "centre"])
+        if hasattr(self, "a_show_stage"):
+            self.update_sample_stage()  # drawn around the Stage center
         self._replan_soon()
 
     def set_schedule(self, schedule: Schedule, modified: bool = False):
@@ -1213,10 +1216,8 @@ class LithoWindow(QtWidgets.QMainWindow):
     def update_sample_stage(self) -> None:
         """Draw the chosen sample stage (none: nothing), centred at the stage position it is under the
         beam at – display only; Show Stage looks pressed while one is shown."""
-        from ..settings import SAMPLE_STAGE_CENTRE_UM
-
         d = self.settings.sample_stages.get(self.settings.sample_stage)
-        self.view.set_sample_stage(SAMPLE_STAGE_CENTRE_UM if d else None, d * 1000.0 if d else None)
+        self.view.set_sample_stage(self.settings.stage_centre if d else None, d * 1000.0 if d else None)
         if hasattr(self, "a_show_stage"):
             self.a_show_stage.setChecked(bool(d))
 
@@ -1240,7 +1241,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         """Stage → Sample stages… (also in Show Stage's menu): the stages offered (name, diameter)."""
         from .dialogs import SampleStagesDialog
 
-        d = SampleStagesDialog(self.settings.sample_stages, self)
+        d = SampleStagesDialog(self.settings.sample_stages, self, centre_um=self.settings.stage_centre)
         if not exec_:
             return d
         if d.exec() == QtWidgets.QDialog.Accepted:

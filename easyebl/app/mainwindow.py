@@ -546,6 +546,10 @@ class MainWindow(QtWidgets.QMainWindow):
         lw = self.litho
         if self.sem is not None and lw is not None and hasattr(lw, "corrected_views"):
             self.sem.correction_provider = lw.corrected_views  # Corrected View: the chip / the stage
+        panel = getattr(self.mic, "positions", None) if self.mic is not None else None
+        if panel is not None and self.sem is not None and hasattr(self.sem, "align_rotation"):
+            # Align Rotation is the SEM window's (its image, its progress window)
+            panel.alignRotationRequested.connect(lambda: (self.show_tab("sem"), self.sem.align_rotation()))
         if lw is None or not hasattr(lw, "runLock"):
             return
 

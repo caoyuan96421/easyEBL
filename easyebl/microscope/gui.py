@@ -832,13 +832,16 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 # ==================================================================== stage widgets
 class StagePositionsPanel(QtWidgets.QWidget):
     """The named stage positions, one per line: ``Name: (x, y)  [Set] [Goto]`` – the calibration
-    sample and the Faraday cup first, then the user's own (with [Rename] [Delete]).  *Set*: the
+    sample, the Faraday cup (with [Align Rotation]) and the Stage center first, then the user's own
+    (with [Rename] [Delete]).  *Set*: the
     stage's X, Y now (asks first); *Goto*: X, Y (Z and the focus stay).  No Z is kept: the
     Lithography runs at the field size's Z.  Saved at once (``litho.json``, shared with the
     Lithography window, which draws them)."""
 
     gotoRequested = QtCore.Signal(float, float)
-    LABELS = {"calibration": "Calibration Position", "faraday": "Faraday Cup"}
+    #: Align Rotation (the Faraday cup's row): the SEM window turns R until the cup is where recorded
+    alignRotationRequested = QtCore.Signal()
+    LABELS = {"calibration": "Calibration Position", "faraday": "Faraday Cup", "centre": "Stage Center"}
 
     def __init__(self, settings, stage_position=None, confirm: bool = True, parent=None):
         from ..litho.module.tabs import PositionsHub
@@ -896,6 +899,11 @@ class StagePositionsPanel(QtWidgets.QWidget):
             if not p.fixed:
                 buttons += [("rename", "Rename", "", lambda _=False, n=p.name: self.rename(n)),
                             ("delete", "Delete", "", lambda _=False, n=p.name: self.delete(n))]
+            elif p.role == "faraday":
+                buttons.append(("align", "Align Rotation",
+                                "with the Faraday cup in view: centre it from an image, then turn R about the Stage "
+                                "center until the cup is where it was recorded (repeated until centred)",
+                                lambda _=False: self.alignRotationRequested.emit()))
             self.grid.addWidget(row["label"], r, 0)
             self.grid.addWidget(row["value"], r, 1)
             for k, (key, text, tip, fn) in enumerate(buttons):  # Set, Goto; Rename, Delete on a second line
@@ -913,8 +921,9 @@ class StagePositionsPanel(QtWidgets.QWidget):
         """Set / Goto / Add only while no move is in progress."""
         self._motion = bool(on)
         for row in self.rows.values():
-            for key in ("set", "goto"):
-                row[key].setEnabled(self._motion)
+            for key in ("set", "goto", "align"):
+                if key in row:
+                    row[key].setEnabled(self._motion)
         self.b_add.setEnabled(self._motion)
 
     def _hub_changed(self, settings) -> None:

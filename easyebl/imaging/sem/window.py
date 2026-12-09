@@ -72,6 +72,8 @@ class SEMWindow(QtWidgets.QMainWindow):
     autoFinished = QtCore.Signal(str, str, bool)
     #: our auto focus / stigmation's events (AutoTuner listener, any thread), handed to the GUI thread
     tuneEvent = QtCore.Signal(object)
+    #: Align Rotation ended: its result dict, or the exception that ended it
+    alignRotationDone = QtCore.Signal(object)
 
     REFRESH_MS = 16  # display poll (≈60 Hz); frames are shown as soon as they are published
     #: how long a routine of the SEM's own (ABC, AGA) waits for the stopped scan to hand the
@@ -121,6 +123,12 @@ class SEMWindow(QtWidgets.QMainWindow):
         self._rec_key = self._rec_img = None
         self.ask_record_path = None
         self.ask_discard = None
+        #: () -> the picoammeter (easyebl.hal.picoammeter.BeamCurrentMonitor) or None – Align Rotation checks
+        #: the cups it finds by their current with it (set by the application)
+        self.beam_current_monitor = None
+        #: Align Rotation's rig: (window, stage, stage_move 2×2, monitor, log) -> AlignRig (tests replace it)
+        self.align_rig_factory = None
+        self.align_run = None  # the Align Rotation running (easyebl.imaging.sem.align.AlignRotationRun)
 
         self.view = SEMImageView()
         self.pick_bar = self._make_pick_bar()
@@ -265,6 +273,10 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.a_acb = act("acb", "Auto C/B", self.auto_contrast_brightness,
                          "the SEM's own auto brightness / contrast (ABC): the scan goes back to the SEM "
                          "while it runs, then the live scan resumes")
+        self.a_align_r = act("align_rotation", "Align R", self.align_rotation,
+                             "Align Rotation – with the Faraday cup in view: centre it from an image, then turn the "
+                             "stage's R about the Stage center until the cup is where it was recorded (Stage tab "
+                             "→ stage positions), repeated until centred")
         tb.addSeparator()
         self.a_cross = act("crosshair", "Crosshair",
                            lambda on: (setattr(self.view, "show_crosshair", on), self.view.update()),
@@ -377,6 +389,7 @@ class SEMWindow(QtWidgets.QMainWindow):
             x.setEnabled(ok)
         self.a_aga.setEnabled(self.abc_available and not self.run_lock)
         self.a_acb.setEnabled(self.abc_available)
+        self.a_align_r.setEnabled(not self.run_lock and self.align_run is None)
 
     def _make_status(self):
         sb = self.statusBar()
@@ -920,19 +933,21 @@ class SEMWindow(QtWidgets.QMainWindow):
         self._last_menu = m
         m.popup(global_pos)
 
-    def stage_move_for(self, x: float, y: float) -> tuple:
-        """The relative stage move (µm) that brings the field point (x, y) to the image centre.  With
-        a field size selected the lithography's map of a field shift to a stage move (its beam
-        calibration and stage ↔ beam rotation); else the sample moves by −M·d in the field (M: the
-        stage mirror, stage and scan axes parallel)."""
-        cx, cy = self.engine.config.center_um
+    def stage_move_matrix(self) -> np.ndarray:
+        """M (2 × 2): the relative stage move M·d (µm) brings a point d (µm) from the scan centre to it.
+        With a field size selected the lithography's map of a field shift to a stage move (its beam
+        calibration and stage ↔ beam rotation); else the stage mirror (stage and scan axes parallel)."""
         m = self._corr_info().get("stage_move")
         if m is not None:
-            d = np.asarray(m, float).reshape(2, 2) @ np.array([x - cx, y - cy], float)
-            return (float(d[0]), float(d[1]))
-        mx = -1.0 if self.stage_mirror[0] else 1.0
-        my = -1.0 if self.stage_mirror[1] else 1.0
-        return (mx * (x - cx), my * (y - cy))
+            return np.asarray(m, float).reshape(2, 2)
+        return np.diag([-1.0 if self.stage_mirror[0] else 1.0, -1.0 if self.stage_mirror[1] else 1.0])
+
+    def stage_move_for(self, x: float, y: float) -> tuple:
+        """The relative stage move (µm) that brings the field point (x, y) to the image centre
+        (:meth:`stage_move_matrix`)."""
+        cx, cy = self.engine.config.center_um
+        d = self.stage_move_matrix() @ np.array([x - cx, y - cy], float)
+        return (float(d[0]), float(d[1]))
 
     def center_with_stage(self, x: float, y: float) -> None:
         st = self._stage()
@@ -1214,7 +1229,78 @@ class SEMWindow(QtWidgets.QMainWindow):
     def focus_and_stigmate(self):
         return self._tune("both", "Auto focus + stigmation")
 
+    # ---------------------------------------------------------------- Align Rotation
+    def align_rotation(self):
+        """Align Rotation (:mod:`easyebl.imaging.align_rotation`) in the modal progress window (Cancel /
+        Esc): the Faraday cup and the Stage center from the stage positions (``litho.json``), the R
+        direction found kept there.  Returns the run (None: not started – the reason in the status bar)."""
+        if self.align_run is not None:
+            self.notify("Align Rotation is already running")
+            return None
+        if self.run_lock:
+            self.notify("Align Rotation: a lithography schedule is running")
+            return None
+        st = self._stage()
+        if st is None:
+            self.notify("Align Rotation needs the stage (microscope not connected)")
+            return None
+        from ...litho.settings import LithoSettings
+        from .align import AlignRotationRun, SEMAlignRig
+
+        s = LithoSettings.shared()
+        cup = s.faraday
+        if cup.x == 0.0 and cup.y == 0.0:
+            self.notify("Align Rotation: the Faraday cup's position is not recorded (Stage tab → Faraday Cup → Set)")
+            return None
+        centre = s.stage_centre
+        busy = None
+
+        def log(text):
+            self.notify(text)
+            if busy is not None and not busy.is_done:
+                busy.set_progress(text)
+
+        make = self.align_rig_factory or SEMAlignRig
+        rig = make(self, st, self.stage_move_matrix(), self.beam_current_monitor, log)
+        self.notify(f"Align Rotation: the Faraday cup recorded at ({cup.x:.1f}, {cup.y:.1f}) µm, the Stage center "
+                    f"({centre[0]:.1f}, {centre[1]:.1f}) µm")
+        busy = self._busy("Align Rotation", "Align Rotation: images of the Faraday cup, the stage's R turned until "
+                          "the cup is where it was recorded – easyEBL waits until it has finished.",
+                          cancel=rig.cancel)
+        busy.kind = "align_rotation"
+        self.align_run = AlignRotationRun(rig, (cup.x, cup.y), centre, s.r_direction, done=self._align_done)
+        self.a_align_r.setEnabled(False)
+        return self.align_run
+
+    def _align_done(self, res) -> None:
+        from ...litho.settings import LithoSettings
+        from ..align_rotation import AlignCancelled
+
+        self.align_run = None
+        self.a_align_r.setEnabled(not self.run_lock)
+        ok = isinstance(res, dict)
+        if ok:
+            s = LithoSettings.shared()
+            d = int(res["r_direction"])
+            if d != s.r_direction:
+                s.r_direction = d
+                try:
+                    s.save()
+                except OSError:
+                    pass
+            self.notify(f"Align Rotation: turned {res['turned_deg']:+.3f}°, {res['left_deg']:+.3f}° left "
+                        f"({res['stopped']}); the cup {res['radial_um']:+.1f} µm "
+                        f"{'farther from' if res['radial_um'] >= 0 else 'nearer to'} the Stage center than recorded")
+        elif isinstance(res, AlignCancelled):
+            self.notify("Align Rotation: cancelled")
+        else:
+            self.notify(f"Align Rotation failed: {type(res).__name__}: {res}")
+        self._end_busy(ok)
+        self.alignRotationDone.emit(res)
+
     def closeEvent(self, ev):  # noqa: N802
+        if self.align_run is not None:
+            self.align_run.rig.cancel()
         self.cancel_pick()
         if self.recording:  # offer to save what was recorded
             self.stop_record()

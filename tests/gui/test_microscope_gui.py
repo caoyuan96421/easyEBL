@@ -310,8 +310,15 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
     shared = LithoSettings.shared()
     pp = w.positions
     assert pp.settings is shared
-    assert [r["label"].text() for r in pp.rows.values()] == ["Calibration Position:", "Faraday Cup:"]
-    assert set(pp.rows["Faraday cup"]) == {"label", "value", "set", "goto"}  # no Rename / Delete
+    assert [r["label"].text() for r in pp.rows.values()] == ["Calibration Position:", "Faraday Cup:",
+                                                             "Stage Center:"]
+    assert set(pp.rows["Faraday cup"]) == {"label", "value", "set", "goto", "align"}  # no Rename / Delete
+    assert set(pp.rows["Stage center"]) == {"label", "value", "set", "goto"}
+    assert pp.rows["Stage center"]["value"].text() == "(60000.0, 25000.0)"  # to start with
+    asked = []
+    pp.alignRotationRequested.connect(lambda: asked.append(1))
+    pp.rows["Faraday cup"]["align"].click()
+    assert asked == [1] and pp.rows["Faraday cup"]["align"].text() == "Align Rotation"
     x, y = bundle.stage.positions["X"], bundle.stage.positions["Y"]
     hub = []
     PositionsHub.instance().changed.connect(lambda st: hub.append(st))
@@ -323,9 +330,9 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
     # Add Custom Location: Custom1, Custom2 at the stage's X, Y, with Rename / Delete
     pp.b_add.click()
     pp.b_add.click()
-    assert list(pp.rows)[2:] == ["Custom1", "Custom2"] and set(pp.rows["Custom1"]) >= {"rename", "delete"}
+    assert list(pp.rows)[3:] == ["Custom1", "Custom2"] and set(pp.rows["Custom1"]) >= {"rename", "delete"}
     pp.rename("Custom1", "Grid")
-    assert list(pp.rows)[2:] == ["Grid", "Custom2"] and pp.rows["Grid"]["label"].text() == "Grid:"
+    assert list(pp.rows)[3:] == ["Grid", "Custom2"] and pp.rows["Grid"]["label"].text() == "Grid:"
     pp.rename("Grid", "Custom2")  # taken
     assert "exists already" in pp.msg.text() and "Grid" in shared.positions()
     monkeypatch.setattr(QtWidgets.QInputDialog, "getText", lambda *a, **k: ("Spot", True))
@@ -338,8 +345,9 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
     assert moves == [({"X": pytest.approx(x), "Y": pytest.approx(y)}, False)]
     pp.rows["Spot"]["delete"].click()
     pp.delete("Grid")
-    assert list(pp.rows) == ["Calibration sample", "Faraday cup"]
-    assert [p.name for p in LithoSettings.load(shared.path).stage_positions] == ["Calibration sample", "Faraday cup"]
+    assert list(pp.rows) == ["Calibration sample", "Faraday cup", "Stage center"]
+    assert [p.name for p in LithoSettings.load(shared.path).stage_positions] == ["Calibration sample", "Faraday cup",
+                                                                                  "Stage center"]
 
 
 def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):

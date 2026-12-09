@@ -24,11 +24,14 @@ from .beamcal import BeamCalibration
 from .fieldcal import Condition, FieldCalConfig, FieldCalResult
 
 __all__ = ["SAMPLE_STAGES", "SAMPLE_STAGE_CENTRE_UM", "LithoSettings", "StagePosition", "FieldSize", "DEFAULT_FIELD_SIZES", "default_litho_settings_path",
-           "CALIBRATION", "FARADAY", "ROLE_NAMES"]
+           "CALIBRATION", "FARADAY", "STAGE_CENTRE", "ROLE_NAMES"]
 
 CALIBRATION = "calibration"
 FARADAY = "faraday"
-ROLE_NAMES = {CALIBRATION: "Calibration sample", FARADAY: "Faraday cup"}
+#: the stage's X, Y with the R axis under the beam: the sample stages are drawn around it, R turns
+#: the sample about it (Align Rotation)
+STAGE_CENTRE = "centre"
+ROLE_NAMES = {CALIBRATION: "Calibration sample", FARADAY: "Faraday cup", STAGE_CENTRE: "Stage center"}
 
 
 def default_litho_settings_path() -> str:
@@ -83,7 +86,7 @@ class FieldSize:
 #: the sample stages (mounts) configured at first: {name: diameter (mm)} – all round (the list is
 #: edited in Stage → Sample stages… and kept in litho.json)
 SAMPLE_STAGES: dict = {"15mm Hitachi mount": 15.0, "40mm Hitachi mount": 40.0, "150mm Wafer mount": 150.0}
-#: the stage position (µm) a mount's centre is under the beam at
+#: the Stage center's position (µm) to start with: a mount's centre (and the R axis) is under the beam there
 SAMPLE_STAGE_CENTRE_UM: tuple = (60000.0, 25000.0)
 
 
@@ -93,7 +96,7 @@ def DEFAULT_FIELD_SIZES() -> list:  # noqa: N802 - a fresh list each time
 
 @dataclass
 class StagePosition:
-    """A named place on the stage: X, Y (SCS µm).  *role* calibration | faraday | "" (a user's)."""
+    """A named place on the stage: X, Y (SCS µm).  *role* calibration | faraday | centre | "" (a user's)."""
 
     name: str
     x: float
@@ -102,7 +105,7 @@ class StagePosition:
 
     @property
     def fixed(self) -> bool:
-        """The calibration sample or the Faraday cup (set again, never deleted or renamed)."""
+        """The calibration sample, the Faraday cup or the Stage center (set again, never deleted or renamed)."""
         return bool(self.role)
 
     def to_dict(self) -> dict:
@@ -124,7 +127,7 @@ def _current_map(d):
 
 @dataclass
 class LithoSettings:
-    stage_positions: list = field(default_factory=list)  # [StagePosition], the two fixed ones first
+    stage_positions: list = field(default_factory=list)  # [StagePosition], the three fixed ones first
     #: a schedule step fails when the stage reads back farther than this from its target (µm)
     stage_tolerance_um: float = 1.0
     beamcals: list = field(default_factory=list)  # [BeamCalibration], one per condition (field size, magnification)
@@ -136,6 +139,9 @@ class LithoSettings:
     last_dir: str = ""
     sample_stages: dict = field(default_factory=lambda: dict(SAMPLE_STAGES))  # {name: diameter mm}
     sample_stage: str = "15mm Hitachi mount"  # the mount outlined in the Litho window ("": none)
+    #: +1 / −1: the way + R turns the sample in stage X / Y (counter-clockwise: +1) – found and kept by
+    #: Align Rotation
+    r_direction: int = 1
     path: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self):
@@ -176,7 +182,7 @@ class LithoSettings:
 
     # ---------------------------------------------------------------- positions
     def _ensure_fixed(self) -> None:
-        for k, role in enumerate((CALIBRATION, FARADAY)):
+        for k, role in enumerate((CALIBRATION, FARADAY, STAGE_CENTRE)):
             i = next((j for j, p in enumerate(self.stage_positions) if p.role == role), -1)
             p = self.stage_positions.pop(i) if i >= 0 else None
             if p is None:
@@ -186,7 +192,8 @@ class LithoSettings:
                     old = self.stage_positions.pop(j)
                     p = StagePosition(old.name, old.x, old.y, role)
                 else:
-                    p = StagePosition(name, 0.0, 0.0, role)
+                    x, y = SAMPLE_STAGE_CENTRE_UM if role == STAGE_CENTRE else (0.0, 0.0)
+                    p = StagePosition(name, x, y, role)
             self.stage_positions.insert(k, p)
 
     def positions(self) -> dict:
@@ -204,6 +211,12 @@ class LithoSettings:
     @property
     def faraday(self) -> StagePosition:
         return self.role(FARADAY)
+
+    @property
+    def stage_centre(self) -> tuple:
+        """(x, y) µm of the Stage center (the R axis under the beam; the sample stages drawn around it)."""
+        p = self.role(STAGE_CENTRE)
+        return float(p.x), float(p.y)
 
     def find(self, name: str) -> int:
         return next((i for i, p in enumerate(self.stage_positions) if p.name == name), -1)
@@ -280,7 +293,8 @@ class LithoSettings:
                 "fieldcal_config": self.fieldcal_config.to_dict(),
                 "current_maps": {k: v.to_dict() for k, v in self.current_maps.items()},
                 "last_dir": self.last_dir,
-                "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage}
+                "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage,
+                "r_direction": self.r_direction}
 
     @classmethod
     def load(cls, path: str | None = None) -> "LithoSettings":
@@ -301,7 +315,8 @@ class LithoSettings:
                 ("current_maps", lambda v: {str(k): _current_map(c) for k, c in v.items()}),
                 ("last_dir", str),
                 ("sample_stages", lambda v: {str(k): float(x) for k, x in v.items() if float(x) > 0}),
-                ("sample_stage", str)):
+                ("sample_stage", str),
+                ("r_direction", lambda v: -1 if int(v) < 0 else 1)):
             if key in d:
                 try:
                     setattr(s, key, fn(d[key]))

@@ -12,19 +12,19 @@ __all__ = ["SampleStagesDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveSta
 
 class SampleStagesDialog(QtWidgets.QDialog):
     """The sample stages (mounts) the toolbar's stage list offers: name and diameter (mm), all round,
-    centred under the beam at :data:`~easyebl.litho.settings.SAMPLE_STAGE_CENTRE_UM`.  :meth:`value`
-    is the edited ``{name: diameter mm}`` (ValueError for a bad row).  Display only."""
+    centred on the Stage center (*centre_um*, the Stage tab's).  :meth:`value` is the edited ``{name:
+    diameter mm}`` (ValueError for a bad row).  Display only."""
 
     COLS = ["Name", "Diameter (mm)"]
 
-    def __init__(self, stages: dict, parent=None):
+    def __init__(self, stages: dict, parent=None, centre_um=None):
         super().__init__(parent)
         from ..settings import SAMPLE_STAGE_CENTRE_UM
 
         self.setWindowTitle("Sample stages")
-        cx, cy = SAMPLE_STAGE_CENTRE_UM
+        cx, cy = centre_um if centre_um is not None else SAMPLE_STAGE_CENTRE_UM
         info = QtWidgets.QLabel(f"The stages Show Stage's menu offers (toolbar).  It outlines the chosen one in "
-                                f"grey, centred where it is under the beam: stage ({cx / 1000:g} mm, "
+                                f"grey, centred on the Stage center (Stage tab): stage ({cx / 1000:g} mm, "
                                 f"{cy / 1000:g} mm).  Display only: no effect on exposure.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")

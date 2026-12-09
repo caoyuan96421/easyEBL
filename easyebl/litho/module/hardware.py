@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import threading
-import time
 
 from PySide6 import QtCore, QtWidgets
 
@@ -618,24 +617,10 @@ class BackendHardware(LithoHardware):
     def read_beam_current(self, x_um, y_um, settle_s, samples):
         """The beam parked (not blanked) at (x, y) µm of the field – the Faraday cup – with the SEM on
         external scan, *settle_s*, the mean of *samples* picoammeter readings; blanked again after."""
-        import numpy as np
+        from ...imaging.beam_current import read_current_at
 
-        mon = self.beam_current()
-        if mon is None:
-            raise RuntimeError("no picoammeter (Hardware → Hardware…: Picoammeter)")
-        if not mon.connected:
-            raise RuntimeError(f"the picoammeter is not connected: {mon.error or 'not connected'}")
-        self.engine.stop()
-        self.engine.wait_idle(5.0)
-        v = np.asarray(self.engine.calibration.um_to_volts(np.array([[float(x_um), float(y_um)]])), float)[0]
-        with self.handle.exclusive("beam current (Faraday cup)", timeout=30.0, external_control=True):
-            try:
-                self.handle.park(float(v[0]), float(v[1]), blank=False)
-                self.status(f"beam in the Faraday cup: reading the beam current ({int(samples)}×)")
-                time.sleep(max(0.0, float(settle_s)))
-                return mon.average(int(samples))
-            finally:
-                self.handle.park()  # blanked, at the park position
+        return read_current_at(self.engine, self.handle, self.beam_current(), x_um, y_um, settle_s, samples,
+                               status=self.status)
 
     # ---------------------------------------------------------------- exposure
     def expose(self, pattern, params, transform, settings):

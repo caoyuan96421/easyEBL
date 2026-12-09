@@ -494,3 +494,69 @@ def test_a_pick_near_the_field_edge_centres_there_and_narrows_the_scan(qtbot, se
     assert eng.config.center_um == pytest.approx((half - 1.0, 0.0))
     sem.confirm_pick()
     assert picked == [pytest.approx((half - 1.0, 0.0))]
+
+
+def test_align_rotation_in_the_sem_window(qtbot, sem):
+    """Align Rotation (SEM window, also the Stage tab's Faraday cup row): in the modal progress window, the cup
+    not found in the first image is clicked, then R turned until the cup is where recorded; the R direction
+    found is kept in litho.json.  One at a time; refused without the stage or a recorded cup."""
+    from easyebl.imaging.align_rotation import CupNotFound, SimulatedRig
+    from easyebl.imaging.sem.align import SEMAlignRig
+    from easyebl.litho.settings import LithoSettings
+
+    assert sem.align_rotation() is None and "needs the stage" in sem.log.toPlainText()
+    c, f = (60000.0, 25000.0), (62000.0, 31000.0)
+    st = LithoSettings.shared()
+    st.set_position("Faraday cup", *f)
+    st.set_position("Stage center", *c)
+    assert st.r_direction == 1
+    t = np.radians(-1.5)  # + R turns the sample clockwise here; turned by 1.5°
+    rot = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    now = np.asarray(c) + rot @ (np.asarray(f) - c)
+    sim = SimulatedRig(f, axis=c, stage_xy=now + np.array([30.0, 0.0]), r_deg=1.5, r_sign=-1, view_um=10.0)
+
+    class Rig(SEMAlignRig):  # the window's rig, the hardware simulated
+        def read_xy(self):
+            return sim.read_xy()
+
+        def move_xy(self, x, y):
+            sim.move_xy(x, y)
+
+        def read_r(self):
+            return sim.read_r()
+
+        def turn_r(self, r):
+            sim.turn_r(r)
+
+        def read_current(self):
+            return sim.read_current()
+
+        def find_cup(self, label, click):
+            try:
+                return sim.find_cup(label, False)
+            except CupNotFound:
+                if not click:
+                    raise
+            p = self._pick("click the cup", 20.0)
+            d = self.m @ np.asarray(p)
+            return float(d[0]), float(d[1])
+
+    sem._stage = lambda: object()
+    sem.align_rig_factory = Rig
+    done = []
+    sem.alignRotationDone.connect(done.append)
+    assert sem.align_rotation() is not None and sem.busy is not None
+    assert sem.align_rotation() is None and "already running" in sem.log.toPlainText()
+    qtbot.waitUntil(lambda: getattr(sem, "_pick_cb", None) is not None, timeout=5000)  # not found: click it
+    click = np.linalg.inv(sem.stage_move_matrix()) @ (sim.cup_now() - sim.stage)
+    sem._picked(float(click[0]), float(click[1]))
+    sem.confirm_pick()
+    qtbot.waitUntil(lambda: bool(done), timeout=10000)
+    out = done[0]
+    assert isinstance(out, dict), out
+    assert out["r_direction"] == -1 and abs(out["left_deg"]) < 0.01 and abs(np.remainder(sim.r_deg + 180, 360) - 180) < 0.01
+    assert np.hypot(*(sim.stage - f)) < 1.0 and sem.busy is None and sem.align_run is None
+    assert "Align Rotation: turned" in sem.log.toPlainText()
+    assert LithoSettings.load(st.path).r_direction == -1
+    st.set_position("Faraday cup", 0.0, 0.0)
+    assert sem.align_rotation() is None and "not recorded" in sem.log.toPlainText()

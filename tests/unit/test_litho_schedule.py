@@ -832,9 +832,16 @@ def test_the_focus_confirmed_by_hand_and_the_z_must_stay():
 def test_settings_positions_field_sizes_and_calibrations(tmp_path):
     s = LithoSettings(path=str(tmp_path / "l.json"))
     assert [(p.name, p.role) for p in s.stage_positions] == [("Calibration sample", "calibration"),
-                                                             ("Faraday cup", "faraday")]
-    with pytest.raises(ValueError, match="always kept"):
-        s.delete_position("Faraday cup")
+                                                             ("Faraday cup", "faraday"), ("Stage center", "centre")]
+    for name in ("Faraday cup", "Stage center"):
+        with pytest.raises(ValueError, match="always kept"):
+            s.delete_position(name)
+    assert s.stage_centre == (60000.0, 25000.0) and s.r_direction == 1
+    s.set_position("Stage center", 61000.0, 24000.0)
+    s.r_direction = -1
+    t = LithoSettings.load(s.save())
+    assert t.stage_centre == (61000.0, 24000.0) and t.r_direction == -1
+    s.set_position("Stage center", 60000.0, 25000.0)
     # no field size is selected: Z_cal is a field size's (1000 × its nominal WD), given where it is used
     assert not hasattr(s, "field_size") and s.z_cal("250 µm") == 11000.0 and s.z_cal("nope") is None
     s.set_position("Calibration sample", 100.0, 200.0)  # X, Y only: no Z is kept
@@ -887,7 +894,7 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
         json.dump({"stage_positions": [{"name": "old", "x": 1.0, "y": 2.0, "h": 8.0},
                                        {"name": "Calibration sample", "x": 5.0, "y": 6.0, "h": 3.0}]}, fh)
     t = LithoSettings.load(s.path)
-    assert [p.name for p in t.stage_positions] == ["Calibration sample", "Faraday cup", "old"]
+    assert [p.name for p in t.stage_positions] == ["Calibration sample", "Faraday cup", "Stage center", "old"]
     assert t.positions()["old"].x == 1.0 and t.calibration.x == 5.0
     assert [f.name for f in t.field_sizes] == ["100 µm", "250 µm", "500 µm"]
     # one instance per file: the Lithography and the Microscope windows share it

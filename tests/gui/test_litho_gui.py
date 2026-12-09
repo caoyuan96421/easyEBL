@@ -225,7 +225,7 @@ def test_the_stage_positions_are_drawn_and_follow_the_stage_tab(win, qtbot):
     win.view.set_stage_positions = lambda ps: seen.append([p.name for p in ps])
     win.settings.add_position("Spot", 100.0, 200.0)
     PositionsHub.instance().changed.emit(win.settings)
-    assert seen[-1] == [CAL_NAME, "Faraday cup", "Spot"]
+    assert seen[-1] == [CAL_NAME, "Faraday cup", "Spot"]  # (the Stage center: the sample stage's circle)
     PositionsHub.instance().changed.emit(LithoSettings())  # another settings object: ignored
     assert len(seen) == 1
 
@@ -1447,7 +1447,7 @@ def test_move_stage_dialog(win, demo, qtbot, monkeypatch):
     assert win.stage_targets((100.0, 100.0))[0] == ("Clicked position", (100.0, 100.0))  # off the chip
     ms = markers["Demo chip"]
     assert len(ms) == 2 + 9 and ms[0][1] == pytest.approx((5045.0, 4955.0)) and len(ms[0]) == 2  # X mirrored
-    assert [p[0] for p in positions] == [CAL_NAME, "Faraday cup"] and positions[1][1] == (4700.0, 5000.0)
+    assert [p[0] for p in positions] == [CAL_NAME, "Faraday cup", "Stage center"] and positions[1][1] == (4700.0, 5000.0)
     d = win.move_stage_dialog(click=(4980.0, 5010.0), exec_=False)
     qtbot.addWidget(d)
     assert d.b_click.isChecked() and d.value() == (4980.0, 5010.0) and "Z and the focus stay" in d.info.text()
@@ -2027,6 +2027,14 @@ def test_show_stage_outlines_the_sample_stage(win, qtbot, monkeypatch):
     m["150mm Wafer mount  (⌀ 150 mm)"].trigger()
     assert win.settings.sample_stage == "150mm Wafer mount"
     assert circle() == pytest.approx((60000.0, 25000.0, 150000.0))
+    # drawn around the Stage center (the Stage tab's): a change there moves it
+    from easyebl.litho.module.tabs import PositionsHub
+
+    win.settings.set_position("Stage center", 61000.0, 24000.0)
+    PositionsHub.instance().changed.emit(win.settings)
+    assert circle() == pytest.approx((61000.0, 24000.0, 150000.0))
+    win.settings.set_position("Stage center", 60000.0, 25000.0)
+    PositionsHub.instance().changed.emit(win.settings)
     assert [p.fields for p in win.replan()] == plan_before  # no effect on exposure
     menu()["No stage"].trigger()
     assert win.settings.sample_stage == "" and circle() is None and not win.a_show_stage.isChecked()

@@ -63,7 +63,8 @@ window of the program, which runs in the foreground:
   the lithography stage plot – each with its tools at the top (icon, text under it):
   - *SEM*: Run / Stop, Single, Capture, Record, Full FoV, **A. F.** (Autofocus: fine / coarse / with
     stigmation in its menu), **A. Stig** (Auto stigmation), **A. G. A.** (Auto gun alignment, the SEM's AGA;
-    the full names in the tool tips), **Auto C/B** (the SEM's ABC), Crosshair, Scan line, Field inset,
+    the full names in the tool tips), **Auto C/B** (the SEM's ABC), **Align R** (Align Rotation), Crosshair,
+    Scan line, Field inset,
     **Corrected View**, Advanced…;
   - *EDS*: the electron-image tools Pan, Point, Rectangle, Ellipse, Line, Map area;
   - *Lithography*: Zoom to pattern, Move pattern, Move stage, Show Stage, Color by Field, Color by
@@ -229,9 +230,23 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   another chip; the button stays live, so you can pick another view or *Off* for the rest of the run;
   afterwards the choice from before the run again.  The button reads *Corrected View (Stage)* / *Corrected View (Chip 1)*, the status bar
   *Corrected View: Stage (STS)* / *Chip 1 (CCS)* (or *Raw view (beam)*).
-* **Auto C/B, Auto gun align, Autofocus and Auto stigmation wait in a modal window**: the program is blocked
+* **Align R** (toolbar; also the Stage tab's Faraday Cup row) – **Align Rotation**: with the Faraday cup in
+  view, it is found in an image of the full field (the same finder as Measure beam current; not found:
+  you click its centre in the image, the progress window steps aside meanwhile) and the stage centres it;
+  with a picoammeter the beam parked there reads the reference current.  Then the stage's R turns the
+  sample about the **Stage Center** (Stage tab) by the angle between where the cup is and where it was
+  recorded (*Faraday Cup*, as seen from the centre), the stage goes to where the cup should now be, finds
+  and centres it again, and so on until the turn left is below 0.01° (at most 6 turns), or a turn did
+  not at least halve it (R's backlash / repeatability); R turns the short way, across 0° too.  With a
+  picoammeter a cup found must read at least half the reference current; when it is not where the turn
+  should put it, the other R direction is tried – the one that works is kept (`r_direction` in
+  `litho.json`).  A difference in the cup's distance from the centre cannot be turned away: it is
+  reported.  The image is turned into stage µm as *Center with stage* does (the field size's calibration
+  when one is selected, else the stage mirror).  Steps and result in the message log; locked while a
+  lithography schedule runs.
+* **Auto C/B, Auto gun align, Autofocus, Auto stigmation and Align Rotation wait in a modal window**: the program is blocked
   until they end, the window shows the progress and closes by itself.  Our autofocus / stigmation have
-  *Cancel* (also Esc: the start values are set again); the SEM's own routines (ABC, AGA) cannot be
+  *Cancel* (also Esc: the start values are set again), Align Rotation too (the stage stops); the SEM's own routines (ABC, AGA) cannot be
   interrupted.
 * **Field of view** group: **size** (the swept range, down to 0.1 % of the full field: ×1000), **position** (beam shift) and **rotation**.  The
   inset in the lower-left corner shows the scanned region within the full field.
@@ -477,14 +492,18 @@ S-3000. On top of it:
   background like the rest; it turns the external X / Y scan too.
   *Read SEM in background* is in the Hardware menu.  The **Stage** tab:
   - **STOP ALL** (also *Esc*);
-  - one large readout per line for X, Y, Z, R and T (double-click a value to move that axis to /
-    by a value; a value turns orange while its axis moves, red on a limit or fault), with Read
-    now, Auto-read and the X/Y approach under them;
-  - the **stage positions**, one per line: *Calibration Position* and *Faraday Cup* with
-    *(x, y)*, **Set** (the stage's X, Y now; asks first) and **Goto** (X, Y; Z and the focus
-    stay), then your own from **Add Custom Location** (Custom1, Custom2, … at the stage's X, Y)
+  - one large readout per line for X, Y, Z and T (double-click a value to move that axis to /
+    by a value; a value turns orange while its axis moves, red on a limit or fault), then **R** – an
+    angle box with Read and Set (not read in the background; it turns endlessly, the short way:
+    359° → 1° is +2°, −5° is 355°) – with Read now, Auto-read and the X/Y and R approach under them;
+  - the **stage positions**, one per line: *Calibration Position*, *Faraday Cup* and *Stage
+    Center* with *(x, y)*, **Set** (the stage's X, Y now; asks first) and **Goto** (X, Y; Z and the
+    focus stay), then your own from **Add Custom Location** (Custom1, Custom2, … at the stage's X, Y)
     with Set, Goto, **Rename** and **Delete**.  X, Y only – no Z is kept.  Saved at once in
-    `litho.json`; the Lithography plot draws them.
+    `litho.json`; the Lithography plot draws them.  The **Stage Center** (60000, 25000 to start with)
+    is where the R axis is under the beam: the Lithography plot draws the sample stage around it.
+  - **Align Rotation** (the Faraday Cup's second line): brings the SEM tab forward and runs Align
+    Rotation there (SEM imaging, below).
 
   When the microscope link fails, the raw TX/RX port traffic and the last jobs are written to
   `%APPDATA%\easyEBL\linklogs\link_<time>.log` (a line in the messages names the file).

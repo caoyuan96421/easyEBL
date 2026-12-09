@@ -546,3 +546,19 @@ def test_resync_from_the_hardware_menu(ui, monkeypatch):
     assert len(calls) == 2
     mw.update_status(ui.backend.status(), ui.config)  # connected again
     assert not mw.a_resync.isEnabled() and mw.status_labels["microscope"].text() == "Microscope"
+
+
+
+def test_align_rotation_in_the_stage_tab_runs_in_the_sem_tab(ui):
+    """The Stage tab's Faraday Cup row: Align Rotation brings the SEM tab forward and starts it there (the SEM
+    window's)."""
+    mw = ui.main
+    ui.open("litho")
+    ui.open("sem")
+    sem = mw.sem
+    mw.show_tab("litho")
+    calls = []
+    sem.align_rotation = lambda: calls.append(1) or True
+    pp = mw.mic.positions
+    pp.rows["Faraday cup"]["align"].click()
+    assert calls == [1] and mw.tabs.currentWidget() is mw._pages["sem"]

@@ -538,6 +538,7 @@ class EasyEBLApp(QtCore.QObject):
 
             w = SEMWindow(b.engine, owns_engine=False, simulated=sim, microscope_bundle=b.microscope)
             w.stage_mirror = (b.config.microscope.stage_mirror_x, b.config.microscope.stage_mirror_y)
+            w.beam_current_monitor = lambda: self.backend.beam_current  # Align Rotation's cup check
             return w
         if key == "eds":
             from ..eds.gui.window import EDSWindow

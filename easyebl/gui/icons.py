@@ -134,6 +134,18 @@ def _gun(p):
     p.drawEllipse(QtCore.QPointF(16, 21), 6, 2.5)
 
 
+def _align_rotation(p):
+    """Align Rotation: an arc turning about the centre, the Faraday cup (a ring) on it."""
+    _pen(p)
+    p.drawArc(QtCore.QRectF(5, 5, 22, 22), 30 * 16, 260 * 16)
+    p.drawPolygon(_poly([(26, 9), (26.5, 15.5), (20.5, 13)]))
+    p.setPen(QtCore.Qt.NoPen)
+    p.setBrush(FG)
+    p.drawEllipse(QtCore.QPointF(16, 16), 1.8, 1.8)
+    _pen(p, ACCENT, 2.2)
+    p.drawEllipse(QtCore.QPointF(10, 23), 3.2, 3.2)
+
+
 def _acb(p):
     _pen(p)
     p.drawEllipse(QtCore.QPointF(16, 16), 11, 11)
@@ -339,7 +351,8 @@ def _dots(p):
 _DRAW = {
     "run": _run, "stop": _stop, "single": _single, "capture": _capture, "record": _record,
     "record_stop": _record_stop, "full_fov": _full_fov,
-    "focus": _focus, "stig": _stig, "gun": _gun, "acb": _acb, "crosshair": _crosshair, "corrected": _corrected,
+    "focus": _focus, "stig": _stig, "gun": _gun, "acb": _acb, "align_rotation": _align_rotation,
+    "crosshair": _crosshair, "corrected": _corrected,
     "scan_line": _scan_line, "inset": _inset, "advanced": _advanced, "column": _column,
     "pan": _pan, "point": _point, "rect": _rect, "ellipse": _ellipse, "line": _line, "map": _map,
     "zoom_in": _zoom_in, "zoom_out": _zoom_out, "zoom_pattern": _zoom_pattern,
