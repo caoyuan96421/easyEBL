@@ -1387,7 +1387,8 @@ def test_a_field_size_sets_the_scan_rotation():
     assert fs.describe() == "r: ×1000, WD 15 mm, rotation 30°" and FieldSize.from_dict(fs.to_dict()) == fs
     assert FieldSize.from_dict({"name": "x", "magnification": 1000, "wd_mm": 15.0}).rotation_deg == 0
     assert SIZES[0].describe() == "100 µm: ×1000, WD 15 mm"
-    for bad in (-1, 360, 1.5):
+    assert FieldSize("n", 1000, 15.0, -5).describe().endswith("rotation -5°")  # negative: sent as 355°
+    for bad in (-181, 360, 1.5):
         with pytest.raises(ValueError):
             FieldSize("r", 1000, 15.0, bad)
     sizes = [fs] + SIZES
@@ -1401,3 +1402,9 @@ def test_a_field_size_sets_the_scan_rotation():
     s.field_size = "100 µm"  # rotation 0: off
     assert ScheduleRunner(s, hw, positions=POS, field_sizes=sizes).run(stop=1) == "done"
     assert ("rotation", 0) in hw.calls and hw.rotation == 0
+    sizes[0] = FieldSize("r", 1000, 15.0, -5)
+    s.field_size = "r"
+    assert ScheduleRunner(s, hw, positions=POS, field_sizes=sizes).run(stop=1) == "done" and hw.rotation == 355
+    hw.calls.clear()
+    assert ScheduleRunner(s, hw, positions=POS, field_sizes=sizes).run(stop=1) == "done"
+    assert not any(c[0] == "rotation" for c in hw.calls)  # 355 read back is −5

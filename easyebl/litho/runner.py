@@ -527,7 +527,7 @@ class SimulatedHardware(LithoHardware):
 
     def set_scan_rotation(self, degrees):
         self.calls.append(("rotation", int(degrees)))
-        self.rotation = int(degrees)
+        self.rotation = int(degrees) % 360  # (as the SEM reads it back)
 
     def set_magnification(self, mag):
         from .schedule import MAGNIFICATIONS
@@ -1052,7 +1052,7 @@ class ScheduleRunner:
         move) and the WD – kept within :data:`WD_RANGE_MM` of the nominal WD, else set to the nominal."""
         fs = self._set_magnification(label)
         rot = self.hw.scan_rotation()
-        if rot is None or int(rot) != fs.rotation_deg:
+        if rot is None or int(rot) % 360 != fs.rotation_deg % 360:
             self.hw.set_scan_rotation(fs.rotation_deg)
             self.log(f"{label}: scan rotation {'?' if rot is None else f'{rot}°'} → "
                      f"{f'{fs.rotation_deg}°' if fs.rotation_deg else 'off'} (field size {fs.name})")

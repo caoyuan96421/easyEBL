@@ -396,10 +396,10 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.b_run.setToolTip("RUN OFF / RUN ON – freezes the SEM's own display (does not blank the beam)")
         self.b_run.toggled.connect(lambda on: self._user(sem.set_running, not on))
         g.addWidget(self.b_run, 5, 0, 1, 2)
-        self.rotation = _spin(0, 359, 0, 1, "°")
-        self.rotation.setSpecialValueText("Off")
+        self.rotation = _spin(-180, 180, 0, 1, "°")
         self.rotation.setWrapping(True)
-        self.rotation.setToolTip("the SEM's raster rotation (whole degrees; Off: none) – it turns the external "
+        self.rotation.setToolTip("the SEM's raster rotation (whole degrees, −180 … 180; 0: off – the SEM takes "
+                                 "0 … 359, −5° is sent as 355°) – it turns the external "
                                  "X / Y scan too, so it can bring the beam's X close to the stage's; a field size "
                                  "sets its own when a schedule runs")
         self.rotation.valueChanged.connect(lambda v: self._user(sem.set_rotation, v))
@@ -758,11 +758,15 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                 self.wd.blockSignals(False)
             for box, key in ((self.focus_c, "focus_coarse"), (self.focus_f, "focus_fine"),
                              (self.stig_x, "stig_x"), (self.stig_y, "stig_y"), (self.beam_c, "beam_coarse"),
-                             (self.beam_f, "beam_fine"), (self.cont, "contrast"), (self.brt, "brightness"),
-                             (self.rotation, "rotation")):
+                             (self.beam_f, "beam_fine"), (self.cont, "contrast"), (self.brt, "brightness")):
                 v = s.get(key)
                 if isinstance(v, int) and box.value() != v and not box.hasFocus():
                     box.setValue(v)
+            rot = s.get("rotation")  # 0 … 359 from the SEM, shown −180 … 180
+            if isinstance(rot, int) and not self.rotation.hasFocus():
+                shown = rot - 360 if rot > 180 else rot
+                if self.rotation.value() != shown:
+                    self.rotation.setValue(shown)
             if s.get("running") is not None:
                 self.b_run.setChecked(not s["running"])
                 self.b_run.setText("Frozen – Run" if not s["running"] else "Freeze")

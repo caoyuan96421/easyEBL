@@ -472,8 +472,9 @@ S-3000. On top of it:
   button), Magnification (the combo box shows and sets it), Focus (WD), Stigmation X, Stigmation Y,
   then Beam Preset… and Auto Gun Alignment; the **Advanced** rollout (remembered) holds coarse /
   fine focus, contrast / brightness, scan, detector, beam coarse / fine (condenser), Freeze and
-  **Scan rotation** – the SEM's raster rotation, whole degrees (Off: 0), read by Read All and not in
-  the background like the rest; it turns the external X / Y scan too.
+  **Scan rotation** – the SEM's raster rotation, whole degrees −180 … 180 (0: off; the SEM takes
+  0 … 359: −5° is sent as 355° and 355° read back shows as −5°), read by Read All and not in the
+  background like the rest; it turns the external X / Y scan too.
   *Read SEM in background* is in the Hardware menu.  The **Stage** tab:
   - **STOP ALL** (also *Esc*);
   - one large readout per line for X, Y, Z, R and T (double-click a value to move that axis to /
@@ -588,7 +589,7 @@ The stage Z is not accurate enough, and there is no height sensor, to focus with
 the **focus** does the rest:
 
 1. **Field size** (*Calibration → Field sizes…*: name, magnification, nominal WD and **scan rotation**
-   – whole degrees, 0: off, set with the magnification when a Field setting runs; it turns the beam's
+   – whole degrees, −180 … 359, 0: off, set with the magnification when a Field setting runs; it turns the beam's
    scan, so it can bring the field calibration's rotation (stage ↔ beam) near zero; to start with
    100 µm ×1200 WD 7 mm, 250 µm ×500 WD 11 mm, 500 µm ×250 WD 24 mm).  There is no field size
    "selected" anywhere: outside a schedule the magnification is just the magnification.  Each
