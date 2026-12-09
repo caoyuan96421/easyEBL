@@ -23,7 +23,7 @@ from ..runner import LithoHardware, ScheduleRunner
 from ..height import ChipHeight
 from ..schedule import (FIXED_STEPS, ColumnSetting, Exposure, PatternLibrary, Schedule, ScheduleError,
                         assign_markers, beam_current_for, calibration_problem, exposure_fields, field_size_of,
-                        find_beamcal, plan)
+                        find_beamcal, format_duration, plan)
 from ..settings import LithoSettings
 from .beamcal_window import BeamCalWindow
 from .dialogs import FieldCalSetupDialog, FieldSizesDialog, MoveFieldsDialog, MoveStageDialog, StageAxesDialog
@@ -177,7 +177,6 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.progress = QtWidgets.QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setMaximumWidth(180)
-        self.sig.progress.connect(lambda f: self.progress.setValue(int(f * 1000)))
         self.sig.progress.connect(self._write_progress)
         self._writing = None
         ld = QtWidgets.QDockWidget("Messages")
@@ -347,8 +346,13 @@ class LithoWindow(QtWidgets.QMainWindow):
     def _sim_status(self, text: str) -> None:
         if not self._running_ui:
             self.l_run.setText(text)
+            done, tot = self.view.simulator.shape_progress()
+            self.progress.setValue(int(round(1000 * done / tot)) if tot else 0)
+            self.progress.show()
 
     def _sim_ended(self) -> None:
+        if not self._running_ui:
+            self.progress.hide()
         self.a_simulate.blockSignals(True)
         self.a_simulate.setChecked(False)
         self.a_simulate.blockSignals(False)
@@ -362,24 +366,33 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.view.set_modes(color=mode if on else "plain")
 
     def _make_status(self):
+        """One line: the selected chip and field size (the details – alignment, WD, calibrations, stage – in
+        its tooltip), the chip's fields and shapes, its beam time; while a run exposes it: the shapes
+        exposed, a progress bar and the time left (a message needing the user instead, until it is
+        answered)."""
         sb = self.statusBar()
-        self.l_global = QtWidgets.QLabel()
-        self.l_fs = QtWidgets.QLabel()
-        self.l_wd = QtWidgets.QLabel()
-        self.l_beam = QtWidgets.QLabel()
-        self.l_cal = QtWidgets.QLabel()
-        self.l_field_tr = QtWidgets.QLabel()
-        self.l_field = QtWidgets.QLabel()
-        self.l_stage = QtWidgets.QLabel()
+        self.l_chip = QtWidgets.QLabel()
+        self.l_counts = QtWidgets.QLabel()
+        self.l_time = QtWidgets.QLabel()
         self.l_run = QtWidgets.QLabel()
         self.l_run.setStyleSheet("color:#fd4")
-        for w in (self.l_global, self.l_fs, self.l_wd, self.l_beam, self.l_cal, self.l_field_tr):
+        for w in (self.l_chip, self.l_counts, self.l_time):
             sb.addWidget(w)
-        for w in (self.l_run, self.l_field, self.l_stage, self.progress):
-            sb.addPermanentWidget(w)
-        for w in (self.l_global, self.l_fs, self.l_wd, self.l_beam, self.l_cal, self.l_field_tr, self.l_field,
-                  self.l_stage):
             w.setContentsMargins(6, 0, 10, 0)
+        for w in (self.l_run, self.progress):
+            sb.addPermanentWidget(w)
+        sp = self.progress.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)  # shown / hidden: the status bar (and the plot above it) not resized
+        self.progress.setSizePolicy(sp)
+        self.progress.hide()
+        self.status_details: list = []  # the tooltip's lines (alignment, field size, WD, calibrations, …)
+        self._stage_text = "stage ?"
+        self._run_msg = None  # a message needing the user (an error, focus by hand): shown until the next field
+        self._run_status = ""  # what the run does between fields
+        self._done_fields: set = set()  # (step, field) written in this run
+        self._expose_t0: dict = {}  # chip -> when its first field started (this run)
+        self._write_frac = 0.0  # the field being written: its progress
+        self._summary = (None, None, None)  # (the plans, (chip, steps), the chip's summary)
 
     def log(self, text: str) -> None:
         self.log_box.appendPlainText(time.strftime("%H:%M:%S  ") + text)
@@ -434,52 +447,115 @@ class LithoWindow(QtWidgets.QMainWindow):
     def _update_status(self):
         name = self._selected_chip()
         g = self.chips.get(name)
-        if not name:
-            _set_text(self.l_global, "Chip: none")
-            _set_style(self.l_global, "color:#9aa")
-        elif g is None:
-            _set_text(self.l_global, f"Chip {name}: nominal (no Global Align)")
-            _set_style(self.l_global, "color:#9aa")
-        else:
-            _set_text(self.l_global, f"Chip {name}: {g.describe(self.axes)}")
-            _set_style(self.l_global, "color:#5d5")
         sch = self._field_size()
         fs = field_size_of(sch, self.settings.field_sizes)
-        _set_text(self.l_fs, f"Field size {sch or 'none'} (selected)" + (f": ×{fs.magnification:g}, Z {self.z_cal():g} µm"
-                                                                       if fs is not None else ""))
-        _set_style(self.l_fs, "" if fs is not None else "color:#fb4")
         wd = self._wd()
-        _set_text(self.l_wd, "WD ?" if wd is None else f"WD {wd:.3f} mm")
-        _set_style(self.l_wd, "")
         # the calibrations of the schedule's field size (at its magnification, whatever the column's now)
         cond = (Condition(float(fs.magnification), getattr(self.hw, "last_preset", None), wd, fs.name)
                 if fs is not None else self.condition())
         bc = self.beamcal(cond)
-        if bc is None:
-            _set_text(self.l_beam, f"Beam calibration: none for {cond.describe()}")
-            _set_style(self.l_beam, "color:#fb4" if self.settings.beamcals else "color:#9aa")
-        else:
-            _set_text(self.l_beam, f"Beam calibration: {bc.describe()}")
-            _set_style(self.l_beam, "color:#5d5")
         cal = self.calibration
-        if cal is None:
-            _set_text(self.l_cal, f"Field calibration: none for {sch or 'no field size'}")
-            _set_style(self.l_cal, "color:#9aa")
-        elif cal.valid_for(cond):
-            _set_text(self.l_cal, f"Field calibration: {cal.describe(self.axes)}")
-            _set_style(self.l_cal, "color:#5d5")
-        else:
-            _set_text(self.l_cal, f"Field calibration: for {cal.condition.describe()}, not {cond.describe()}")
-            _set_style(self.l_cal, "color:#fb4")
-        _set_text(self.l_field_tr, "Last field: " + ("–" if self.last_map is None else self.last_map.describe()))
-        _set_text(self.l_field, f"field {self._field():.4g} µm")
+        warn = fs is None or (bc is None and bool(self.settings.beamcals)) or (cal is not None
+                                                                                and not cal.valid_for(cond))
+        details = [
+            "Chip: none" if not name else (f"Chip {name}: nominal (no Global Align)" if g is None
+                                           else f"Chip {name}: {g.describe(self.axes)}"),
+            f"Field size {sch or 'none'} (selected)" + (f": ×{fs.magnification:g}, Z {self.z_cal():g} µm"
+                                                        if fs is not None else ""),
+            "WD ?" if wd is None else f"WD {wd:.3f} mm",
+            f"Beam calibration: none for {cond.describe()}" if bc is None else f"Beam calibration: {bc.describe()}",
+            (f"Field calibration: none for {sch or 'no field size'}" if cal is None
+             else f"Field calibration: {cal.describe(self.axes)}" if cal.valid_for(cond)
+             else f"Field calibration: for {cal.condition.describe()}, not {cond.describe()}"),
+            "Last field: " + ("–" if self.last_map is None else self.last_map.describe()),
+            f"field {self._field():.4g} µm (now)",
+            self._stage_text,
+        ]
+        self.status_details = details
+        _set_text(self.l_chip, (f"{name}" if name else "No chip") + f" · {sch or 'no field size'}"
+                  + (" ⚠" if warn else ""))
+        _set_style(self.l_chip, "color:#9aa" if not name else "color:#fb4" if warn else "")
+        tip = "\n".join(details)
+        if self.l_chip.toolTip() != tip:
+            self.l_chip.setToolTip(tip)
+        summ = self._chip_summary(name)
+        a, ln, d = (sum(f[2][k] for f in summ) for k in range(3))
+        _set_text(self.l_counts, f"{len(summ)} field{'' if len(summ) == 1 else 's'} · {a:,} polygons, {ln:,} lines, "
+                                 f"{d:,} dots" if name else "")
+        times = [f[3] for f in summ]
+        _set_text(self.l_time, "" if not summ else ("beam time ?" if any(t is None for t in times)
+                                                    else f"≈ {format_duration(sum(times))} beam time"))
+        self._update_run(name, summ)
+
+    def _chip_summary(self, name: str) -> list:
+        """[(step, field index, (polygons, lines, dots), beam time s | None)] of chip *name*'s fields with
+        shapes to write (its enabled Exposures, from the plan), kept while the plan stays."""
+        key = (name, len(self.schedule.operations))
+        if self._summary[0] is self.plans and self._summary[1] == key:
+            return self._summary[2]
+        out = []
+        ops = self.schedule.operations
+        for p in self.plans or []:
+            op = ops[p.index] if 0 <= p.index < len(ops) else None
+            if not isinstance(op, Exposure) or op.chip != name or not op.enabled or op.alignment_only:
+                continue
+            for fp in p.fields:
+                c = tuple(getattr(fp, "counts", (0, 0, 0)))
+                if not sum(c):
+                    continue
+                bt = (p.beam_time_s * fp.points / p.points if p.beam_time_s is not None and p.points > 0 else None)
+                out.append((p.index, fp.index, c, bt))
+        self._summary = (self.plans, key, out)
+        return out
+
+    def _update_run(self, name: str, summ: list) -> None:
+        """The run's side of the status bar: a message needing the user; while a field of the selected chip
+        is being written (or some are written), its shapes exposed / total, the progress and the time
+        left; else what the run does."""
+        if not getattr(self, "_running_ui", False):  # (also while the window is built)
+            if not self.view.simulator.running and self.view.sim_layer is None:
+                self.progress.hide()
+            return
+        if self._run_msg:
+            _set_text(self.l_run, self._run_msg)
+            return
+        keys = {(f[0], f[1]) for f in summ}
+        if not (self._writing in keys or keys & self._done_fields):
+            _set_text(self.l_run, self._run_status or "running")
+            self.progress.hide()
+            return
+        tot = sum(sum(f[2]) for f in summ)
+        done_n, done_b, tot_b = 0, 0.0, 0.0
+        for st, k, c, bt in summ:
+            n, b = sum(c), (bt or 0.0)
+            tot_b += b
+            if (st, k) in self._done_fields:
+                done_n, done_b = done_n + n, done_b + b
+            elif (st, k) == self._writing:
+                f = self._write_frac
+                done_n += self.view.written_shapes(st, k, f, n)
+                done_b += f * b
+        frac = done_b / tot_b if tot_b > 0 else (done_n / tot if tot else 0.0)
+        t0 = self._expose_t0.get(name)
+        left = max(0.0, tot_b - done_b)
+        if t0 is not None and done_b > 0:  # stage moves, alignment, settling: as they went so far
+            left *= (time.monotonic() - t0) / done_b
+        _set_text(self.l_run, f"{done_n:,} / {tot:,} shapes · "
+                              + (f"{format_duration(left)} left" if tot_b > 0 else "time left ?"))
+        self.progress.setValue(int(round(1000 * min(1.0, frac))))
+        self.progress.show()
+
+    def _set_run_text(self, text: str) -> None:
+        """What the run does now (shown when no field of the selected chip is being written)."""
+        self._run_status = text
+        self.l_run.setText(text)
 
     def _tick(self):
         try:
             pos = self.hw.stage_position()
         except Exception:  # noqa: BLE001
             pos = None
-        _set_text(self.l_stage, "stage ?" if pos is None else f"stage ({pos[0]:.1f}, {pos[1]:.1f}) µm")
+        self._stage_text = "stage ?" if pos is None else f"stage ({pos[0]:.1f}, {pos[1]:.1f}) µm"
         b, exact = self.fov_stage_to_beam()
         binv = np.linalg.inv(b)
         field = self._field()
@@ -1284,7 +1360,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.goto_stage(*plans[i].target, self.z_cal() if wd is not None else None, wd)
 
     def _write_progress(self, f: float) -> None:
-        """The write progress of the field being written: its polygons filled in the writing order."""
+        """The write progress of the field being written: its polygons filled in the writing order (the
+        status bar's progress: at its next refresh)."""
+        self._write_frac = float(f)
         if self._writing is not None and f > 0:
             self.view.set_written(*self._writing, float(f))
 
@@ -1429,7 +1507,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                                      review=self._review_calibration, beamcals=self.settings.beamcals,
                                      field_sizes=self.settings.field_sizes)
         self._set_running_ui(True)
-        self.l_run.setText("field calibration")
+        self._set_run_text("field calibration")
         self.log(f"field calibration of field size {name}")
         self._thread = threading.Thread(target=self.runner.run_field_calibration,
                                         args=(self.settings.fieldcal_config,), name="litho-fieldcal", daemon=True)
@@ -1693,8 +1771,9 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._writing = None  # (step, field) being written: the write progress fills it
         self.runner = self._make_runner()
         self._set_running_ui(True)
+        self._done_fields, self._expose_t0, self._run_msg, self._write_frac = set(), {}, None, 0.0
         self.progress.setValue(0)
-        self.l_run.setText("running")
+        self._set_run_text("running")
         self.log(f"run from step {start + 1}" + (f" to {stop}" if stop is not None else ""))
         self._thread = threading.Thread(target=self.runner.run, args=(start, stop), name="litho-run", daemon=True)
         self._thread.start()
@@ -1703,7 +1782,7 @@ class LithoWindow(QtWidgets.QMainWindow):
     def pause(self, on: bool):
         if self.runner is not None:
             self.runner.pause(on)
-            self.l_run.setText("paused (after this step)" if on else "running")
+            self._set_run_text("paused (after this step)" if on else "running")
 
     def abort(self):
         if self.runner is not None:
@@ -1725,28 +1804,35 @@ class LithoWindow(QtWidgets.QMainWindow):
         if kind == "log":
             self.log(data["text"])
         elif kind == "status":
-            self.l_run.setText(data["text"])
+            self._run_status = data["text"]
+            self._update_status()
         elif kind == "step":
             self.tab_schedule.set_state(data["index"], data["state"], data.get("message", ""))
             if data["state"] == "running" and 0 <= data["index"] < len(self.schedule):
                 self.tab_schedule.select(data["index"])
         elif kind == "error":
             rep = data["report"]
-            self.l_run.setText("ERROR – waiting for you: " + rep.error)
+            self._run_msg = "ERROR – waiting for you: " + rep.error
+            self._update_status()
         elif kind == "field":
             key = (data["index"], data.get("field"))
+            self._run_msg = None  # (answered: the run goes on)
             if key[1] is not None:
                 if data["state"] == "running":
-                    self._writing = key
+                    self._writing, self._write_frac = key, 0.0
+                    op = self.schedule.operations[key[0]] if 0 <= key[0] < len(self.schedule.operations) else None
+                    self._expose_t0.setdefault(getattr(op, "chip", ""), time.monotonic())
                 else:
                     self._writing = None
                     if data["state"] == "done" and data.get("written", True):
                         self.view.set_written(*key, 1.0)
+                        self._done_fields.add(key)
                     elif data["state"] in ("skipped", "failed"):
                         self.view.set_written(*key, None)
             msg = f"field {data['k'] + 1}/{data['n']} {data['name']}: {data['state']}"
             self.tab_schedule.set_state(data["index"], "running", msg)
-            self.l_run.setText(msg)
+            self._run_status = msg
+            self._update_status()
             if data.get("map") is not None:
                 self.last_map = data["map"]
         elif kind == "alignment":
@@ -1804,9 +1890,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                      + (f"; saved for field size {fs}" if fs else ""))
             self.replan()
         elif kind == "focus_request":
-            self.l_run.setText(f"focus and stigmate by hand at ×{data['magnification']:,}")
-        elif kind == "exposed":
-            self.progress.setValue(1000)
+            self._run_msg = f"focus and stigmate by hand at ×{data['magnification']:,}"
+            self._update_status()
         elif kind == "finished":
             for w in (self.fieldcal_window, self.beamcal_window):
                 if w is None:
@@ -1817,7 +1902,9 @@ class LithoWindow(QtWidgets.QMainWindow):
                     w.cancel()
             self._set_running_ui(False)
             n_ign = len(getattr(self.runner, "ignored", []) or [])
+            self._run_msg = None
             self.l_run.setText(data["state"] + (f" ({n_ign} error(s) ignored)" if n_ign else ""))
+            self.progress.hide()
             self.runner = None
             self._update_status()
             self._replan_soon()

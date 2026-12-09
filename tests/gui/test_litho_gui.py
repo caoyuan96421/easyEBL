@@ -207,7 +207,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert all(len(c) == 3 or c[3] == ZC for c in calls if c[0] == "move") and win.hw.z == ZC  # Z stays at Z_cal
     assert calls[-1] == ("move", 4700.0, 5000.0, ZC)  # parked: the Faraday cup, at Z_cal (the focus stays)
     assert len(win.hw.measurements) == 4 + 8  # the Global Align markers twice, 8 Local markers
-    assert win.chips["Demo chip"].measured and win.l_global.text().startswith("Chip Demo chip: rot")
+    assert win.chips["Demo chip"].measured and _detail(win, "Chip ").startswith("Chip Demo chip: rot")
     win.replan()
     tab.select(win.schedule.chip("Demo chip"))
     assert tab.chip_editor.l_align.text().startswith("Rot") and tab.chip_editor.b_reset.isEnabled()
@@ -361,10 +361,10 @@ def test_menu_bar(win):
     step = [a.text() for a in win.menuBar().actions()[1].menu().actions() if a.text()]
     assert "Add Beam calibration" not in step and "Add Chip" in step and "Add Field setting" in step
     assert not win.a_abort.isEnabled() and win.a_run.isEnabled()
-    assert win.l_fs.text() == "Field size 250 µm (selected): ×500, Z 11000 µm"
+    assert _detail(win, "Field size ") == "Field size 250 µm (selected): ×500, Z 11000 µm"
     win.schedule.field_size = ""
     win._update_status()
-    assert win.l_fs.text() == "Field size none (selected)"
+    assert _detail(win, "Field size ") == "Field size none (selected)"
 
 
 def test_move_chip(win, demo, qtbot, monkeypatch):
@@ -498,7 +498,7 @@ def _beam_schedule(win):
 
 
 def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
-    assert win.l_beam.text().startswith("Beam calibration: none for 250 µm ×500")
+    assert _detail(win, "Beam calibration").startswith("Beam calibration: none for 250 µm ×500")
     _beam_schedule(win)
     win.hw.stage_noise = 0.0
     assert win.run_calibration_steps()
@@ -517,7 +517,7 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     assert bc.condition.field_size == "100 µm" and len(LithoSettings.load(win.settings.path).beamcals) == 1  # saved
     assert win.tab_schedule.states == ["done", "done", "skipped"], win.log_box.toPlainText()
     win._update_status()
-    assert win.l_beam.text().startswith("Beam calibration: sx") and win.l_wd.text() == "WD 11.000 mm"
+    assert _detail(win, "Beam calibration").startswith("Beam calibration: sx") and _detail(win, "WD") == "WD 11.000 mm"
     # now the schedule may run from a step after the fixed ones
     win.schedule.add_chip("A", ORIGIN, height=_focus())
     win.schedule.add(Exposure(chip="A", global_align=True, global_markers=[(0.0, 0.0), (10.0, 0.0)]))
@@ -549,7 +549,7 @@ def test_the_focus_by_hand_is_not_kept(win, qtbot):
     _waits(qtbot, lambda: win.beamcal_window).b_accept.click()
     assert win.wait(30)
     assert win.hw.wd == pytest.approx(11.08) and not hasattr(win.settings.calibration, "wd_mm")
-    assert "WD1" not in win.l_wd.text()
+    assert "WD1" not in _detail(win, "WD")
     assert s[1].config.focus_magnification == 10000
 
 
@@ -607,7 +607,7 @@ def test_the_field_calibration_dialog(win, qtbot, monkeypatch):
     t = LithoSettings.load(win.settings.path)
     assert t.fieldcal("250 µm") is not None and t.fieldcal_config.position == "Faraday cup"  # kept across sessions
     win._update_status()
-    assert win.l_cal.text().startswith("Field calibration: rot")
+    assert _detail(win, "Field calibration").startswith("Field calibration: rot")
     # a wrong mirror setting: pointed to the hardware settings; Discard keeps the one in force
     keep = win.calibration
     win.hw.B = np.eye(2)
@@ -800,6 +800,11 @@ def test_every_gds_layer_is_drawn_gray(win, tmp_path):
     win.replan()
     x, y = win.view._other.getData()
     assert np.nanmax(x) == pytest.approx(5000.0 + 200.0) and np.nanmin(y) == pytest.approx(4800.0)
+
+
+def _detail(win, prefix: str) -> str:
+    """The status bar's tooltip line starting with *prefix* (chip, field size, WD, calibrations …)."""
+    return next((t for t in win.status_details if t.startswith(prefix)), "")
 
 
 def _dose_gds(tmp_path, zero=False):
@@ -1028,6 +1033,50 @@ def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     assert v._dots.xData is None or len(v._dots.xData) == 0
     # Move pattern (was Move the chip): menu, toolbar and the plot's right-click menu
     assert win.a_move.text() == "Move pattern…"
+
+
+def test_status_bar_chip_shapes_beam_time_and_exposing_progress(win, tmp_path):
+    """One line: the selected chip · field size (the details in its tooltip), its fields and shapes, its
+    beam time; while a field of it is written: shapes exposed / total, the chip's progress, the time
+    left; a message needing the user instead, until the run goes on."""
+    from easyebl.litho.schedule import format_duration
+
+    path = _dose_gds(tmp_path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    win.replan()
+    i = len(s.operations) - 1
+    win.tab_schedule.select(i)
+    win._update_status()
+    assert win.l_chip.text().split(" ⚠")[0] == "A · 250 µm"
+    assert "Chip A: nominal (no Global Align)" in win.l_chip.toolTip() and "WD 11.000 mm" in win.l_chip.toolTip()
+    assert win.l_counts.text() == "2 fields · 6 polygons, 0 lines, 0 dots"
+    p = win.plans[i]
+    assert win.l_time.text() == ("beam time ?" if p.beam_time_s is None else
+                                 f"≈ {format_duration(p.beam_time_s)} beam time")
+    assert win.progress.isHidden()
+    # exposing (the run's events played by hand): field 1 half written, then done; a focus request
+    f0, f1 = [fp.index for fp in p.fields if sum(fp.counts)]
+    win._running_ui = True
+    try:
+        win._on_event("field", dict(index=i, field=f0, state="running", k=0, n=2, name="A #1"))
+        win._write_progress(0.5)
+        win._update_status()
+        assert "/ 6 shapes · " in win.l_run.text() and not win.progress.isHidden()
+        win._on_event("field", dict(index=i, field=f0, state="done", k=0, n=2, name="A #1"))
+        win._on_event("field", dict(index=i, field=f1, state="running", k=1, n=2, name="B #2"))
+        assert win.l_run.text().startswith("3 / 6 shapes · ")
+        if p.beam_time_s:
+            assert win.progress.value() == pytest.approx(500, abs=1) and win.l_run.text().endswith(" left")
+        win._on_event("focus_request", dict(magnification=20000))
+        assert win.l_run.text() == "focus and stigmate by hand at ×20,000"
+        win._on_event("field", dict(index=i, field=f1, state="done", k=1, n=2, name="B #2"))
+        assert win.l_run.text().startswith("6 / 6 shapes")
+    finally:
+        win._running_ui = False
+    win._update_status()
+    assert win.progress.isHidden()
 
 
 def test_a_large_gds_is_read_in_the_background(win, tmp_path, qtbot, monkeypatch):
@@ -1334,7 +1383,7 @@ def test_the_field_sizes_dialog_shows_and_types_the_calibrations(win, qtbot):
     assert fc.typed and fc.rotation_mrad(win.axes) == pytest.approx(12.5) and fc.valid_for(Condition(500.0))
     bc = find_beamcal(st.beamcals, Condition(500.0, None, None, "250 µm"))
     assert bc.typed and (bc.sx, bc.sy, bc.shear) == pytest.approx((1.001, 0.999, 0.5e-3))
-    assert win.calibration is fc and win.beamcal() is bc and "(typed)" in win.l_cal.text() + win.l_beam.text()
+    assert win.calibration is fc and win.beamcal() is bc and "(typed)" in _detail(win, "Field calibration") + _detail(win, "Beam calibration")
     back = LithoSettings.load(st.path)
     assert back.fieldcals["250 µm"].typed and back.beamcals[-1].typed
     assert set(st.fieldcals) == {"250 µm"}  # the others stay NaN

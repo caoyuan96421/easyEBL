@@ -623,8 +623,15 @@ Right click on the plot (or *Stage → Move stage…*): **Move stage…** to the
 Global / Local marker of a chosen chip, or to a stage position – in X / Y only: Z and the focus
 stay.
 
-The status bar shows the selected chip's alignment, the schedule's field size (its magnification
-and Z), the WD now, the beam and field calibrations of the field size, and the last field's map.
+The status bar is one line: the chip and field size of the step selected in the schedule (⚠ when
+its field size or calibrations need attention), its fields and the polygons / lines / dots they
+write (dose > 0, array copies included), and its beam time (≈, from the plan: no stage moves,
+alignment or settling).  Hovering the chip shows the details: its alignment, the field size's
+magnification and Z, the WD now, the beam and field calibrations, the last field's map, the field
+and the stage position.  While a run writes a field of that chip the right side shows the shapes
+exposed / total, the chip's progress bar and the time left (the beam time left, scaled by how long
+the chip's fields have taken so far); a message that needs you (an error, focus by hand) takes its
+place until the run goes on.  Simulate write shows its own progress there.
 
 ### Field sizes and focus (WD2)
 

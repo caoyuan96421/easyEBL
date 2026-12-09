@@ -1192,6 +1192,17 @@ class StageView(pg.PlotWidget):
                             for col, ps in groups.items()}
         self.raster.request()
 
+    def written_shapes(self, step: int, field: int, fraction: float, n: int) -> int:
+        """How many of the *n* shapes (dose > 0) of field *field* of Exposure *step* are written at *fraction*
+        of its beam time – in the writing order when its fill is known (else *n* × *fraction*)."""
+        data = self._fill_fields.get((int(step), int(field)))
+        f = max(0.0, min(1.0, float(fraction)))
+        if data is None:
+            return int(round(n * f))
+        order, cum, _, ol = data
+        k = len(order) if f >= 1.0 else int(np.searchsorted(cum, f, side="right"))
+        return min(n, int(np.count_nonzero(ol.doses[order[:k]] > 0)))
+
     def filled_count(self) -> int:
         """How many polygons are drawn filled now."""
         n = 0

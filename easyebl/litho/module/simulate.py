@@ -422,8 +422,9 @@ class WriteSimulator(QtCore.QObject):
         n = self._n_filled
         for tr in self._done:
             self._paint(layer, tr, np.arange(tr.n))
-        if self._track is not None and self._k:
-            self._paint(layer, self._track, np.arange(self._k))
+        if self._track is not None:
+            if self._k:
+                self._paint(layer, self._track, np.arange(self._k))
             layer.set_current(self._track.shape(self._k) if self._k < self._track.n else None)
         self._n_filled = n
 
@@ -441,6 +442,15 @@ class WriteSimulator(QtCore.QObject):
     @property
     def field_number(self) -> int:
         return self._i
+
+    def shape_progress(self) -> tuple:
+        """(shapes played, shapes to play) – those written (dose factor > 0), every field."""
+        tot = getattr(self, "_total", None)
+        if tot is None or tot[0] is not self.fields:
+            tot = self._total = (self.fields, sum(int(np.count_nonzero(as_shapes(f.pattern).dose > 0))
+                                                  for f in self.fields))
+        done = sum(tr.n for tr in self._done) + (min(self._k, self._track.n) if self._track is not None else 0)
+        return min(done, tot[1]), tot[1]
 
     @property
     def filled_count(self) -> int:
