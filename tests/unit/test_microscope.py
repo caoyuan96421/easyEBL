@@ -396,20 +396,30 @@ def test_stop_ends_the_settling_wait():
         link.close()
 
 
-def test_zrt_off_the_setpoint_fail_at_once():
-    """Z / R / T do not correct: a lasting error (lost steps) fails without waiting out the timeout."""
+def test_r_off_the_setpoint_fails_at_once():
+    """R does not correct: a lasting error (lost steps) fails without waiting out the timeout."""
     link, stage = _settling_mic(error_um=0.0, settle_timeout_s=30.0)
     try:
         sim = link.session.simulator
-        pos = stage.move({"T": 1.0}, relative=True).result(30)  # on target: fine
-        assert pos["T"] == pytest.approx(1.0 + 0x62 / 3528, abs=0.01)
-        sim.options.final_error_pulses[(2, 1)] = 100  # T: 100 / 3528 ° ≈ 0.028° off
+        stage.move({"R": 1.0}, relative=True).result(30)  # on target: fine
+        sim.options.final_error_pulses[(1, 0)] = 1000  # R: well over 0.01°
         t0 = time.monotonic()
-        with pytest.raises(MotionError, match="did not reach the setpoint: T"):
-            stage.move({"T": 1.0}, relative=True).result(30)
+        with pytest.raises(MotionError, match="did not reach the setpoint: R"):
+            stage.move({"R": 1.0}, relative=True).result(30)
         assert time.monotonic() - t0 < 5
-        sim.options.final_error_pulses[(2, 1)] = 10  # 0.003°: within 0.01°
-        stage.move({"T": 1.0}, relative=True).result(30)
+    finally:
+        link.close()
+
+
+def test_z_and_t_wait_to_settle():
+    """Z / T report STOPPED short of the target (observed: Z 17–25 µm) and close in later, like
+    X / Y: the move waits for them instead of failing on the first read."""
+    link, stage = _settling_mic(error_um=20.0, settle_s=1.5)
+    try:
+        z0 = stage.positions["Z"]
+        pos = stage.move({"Z": z0 + 300.0, "T": 1.0}).result(30)
+        assert abs(pos["Z"] - (z0 + 300.0)) <= 1.0 and abs(pos["T"] - 1.0) <= 0.01
+        assert stage.settling is None
     finally:
         link.close()
 

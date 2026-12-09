@@ -49,11 +49,12 @@ T 3528 /°).
   ones already there skipped), the motion legs – each waits for the controllers to report
   STOPPED, with no position reads meanwhile – then the positions.  The controllers report
   STOPPED before the stage is really there: X / Y keep correcting on their encoders for
-  several seconds, so X / Y are read every :attr:`StageControl.settle_poll_s` until they are
+  several seconds and Z / T keep closing in too, so X / Y / Z / T are read every
+  :attr:`StageControl.settle_poll_s` until they are
   within :attr:`StageControl.settle_tol` of the target (1 µm) – one reading inside is enough –
   for up to :attr:`StageControl.settle_timeout_s` (30 s); :attr:`StageControl.settling` holds
-  the offsets meanwhile.  Z, R and T do not correct: their one reading after STOPPED must be
-  within the tolerance (Z 1 µm, R / T 0.01°).  Otherwise the Future raises
+  the offsets meanwhile (tolerance Z 1 µm, T 0.01°).  R does not correct: its one reading
+  after STOPPED must be within 0.01°.  Otherwise the Future raises
   :class:`MotionError`; it resolves with the last reading (callers need not read again).
 * **A lost read is recovered** – a read outside a move is sent once; with no response in 2 s
   the relay is switched off (``#STAGE OFF`` – the SEM's answer shows it is still there) and the
@@ -118,8 +119,9 @@ def _offset(axis: str, read: float, setpoint: float) -> float:
 SKIP_BELOW = {"X": 1.0, "Y": 1.0, "Z": 1.0, "R": 0.01, "T": 0.01}
 #: a move ends when each commanded axis reads within this of its setpoint (µm / deg)
 DEFAULT_SETTLE_TOL = {"X": 1.0, "Y": 1.0, "Z": 1.0, "R": 0.01, "T": 0.01}
-#: axes that keep correcting on their encoders after reporting STOPPED
-CORRECTING_AXES = ("X", "Y")
+#: axes that keep moving after reporting STOPPED (X / Y on their encoders; Z / T seen 17–25 µm
+#: short a second after STOPPED, on target later)
+CORRECTING_AXES = ("X", "Y", "Z", "T")
 
 AXES = ("X", "Y", "Z", "R", "T")
 _CONTROLLER = {"X": 0, "Y": 0, "R": 1, "Z": 2, "T": 2}
@@ -576,9 +578,9 @@ class StageControl:
         return {a: self.positions[a] for a in AXES}
 
     def _settle(self, session, setpoints: dict, gen: int) -> None:
-        """The axes were just read after STOPPED: X / Y are read again until each is within
+        """The axes were just read after STOPPED: X / Y / Z / T are read again until each is within
         :attr:`settle_tol` of its setpoint (one reading inside is enough), for up to
-        :attr:`settle_timeout_s`; Z / R / T do not correct – off after STOPPED fails at once."""
+        :attr:`settle_timeout_s`; R does not correct – off after STOPPED fails at once."""
         t0 = time.monotonic()
         ctrls = sorted({_CONTROLLER[a] for a in setpoints if a in CORRECTING_AXES})
         while True:

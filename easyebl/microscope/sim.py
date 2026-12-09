@@ -3,7 +3,7 @@
 The vendored :class:`~easyebl.microscope.s3000.SimulatedInstrument` answers
 both protocols exactly as the S-3000 did on the bench.  Here it also gets the
 instrument's *response time* (a delay before every reply, SEM and stage
-alike – the real SEM needs 0.25–1 s), the late X / Y correction (the stage
+alike – the real SEM needs 0.25–1 s), the late X / Y / Z / T correction (the stage
 reports "stopped" about 1 µm short and closes in over a second), and a plausible starting state: HV on at
 20 kV, ×1k, WD 15 mm, the stage near the positions read on the instrument,
 ``#STAGE`` off (the HAL switches it on).

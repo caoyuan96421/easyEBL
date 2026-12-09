@@ -57,8 +57,8 @@ class SimOptions:
     e0_after_queries: frozenset = frozenset({"R0", "R4"})
     #: R3 separator between fields ("" observed, or " ").
     r3_separator: str = ""
-    #: X / Y (controller 0) report completion this many pulses short of the target, then the
-    #: encoder loop closes in over settle_time_s (observed on the S-3000: seconds after "stopped").
+    #: X / Y (controller 0) and Z / T (controller 2) report completion this many pulses short of
+    #: the target, then close in over settle_time_s (observed on the S-3000: seconds after "stopped").
     settle_error_pulses: int = 0
     settle_time_s: float = 0.0
     #: {(controller, motor): pulses} – a lasting error at the end of every move (lost steps), for tests
@@ -521,7 +521,7 @@ class SimulatedInstrument:
             ax.position = ax.target + self.options.final_error_pulses.get(key, 0)
             ax.moving = False
             err = self.options.settle_error_pulses
-            if key[0] == 0 and err and travel and self.options.settle_time_s > 0:
+            if key[0] in (0, 2) and err and travel and self.options.settle_time_s > 0:
                 ax.settle_from = ax.position - (err if travel > 0 else -err)
                 ax.settle_start = time.monotonic()
                 ax.settle_end = ax.settle_start + self.options.settle_time_s
