@@ -433,30 +433,127 @@ def _gauss_matrix(n: int, centres: np.ndarray, sigma: float) -> np.ndarray:
     return g.astype(np.float32)
 
 
+#: the demodulation's row blocks run on this many threads at most (numpy lets go of the GIL on them)
+DEMOD_THREADS = 8
+#: pixels per row block (small enough that the temporaries stay in the cache)
+DEMOD_BLOCK = 1 << 16
+# Chebyshev nodes of degree 3 on [−1, 1] and the matrix taking a cubic's values there to its coefficients
+_CHEB_T = np.cos((2 * np.arange(4) + 1) * np.pi / 8)
+_CHEB_INV = np.linalg.inv(np.vander(_CHEB_T, 4, increasing=True))
+
+
+def _model_rows(params, xs, ys, pitch, r0):
+    """:func:`_model_cycles` on the grid ``xs × ys`` (``ys`` a column): along a row the model is exactly
+    a cubic in x, so each row's cubic comes from 4 points (Chebyshev nodes) and the whole row is
+    filled in by Horner's rule — the same values, a fraction of the work."""
+    mid, half = 0.5 * (xs[0] + xs[-1]), 0.5 * (xs[-1] - xs[0])
+    if not half > 0:
+        return _model_cycles(params, xs[None, :], ys, pitch, r0)
+    t = (xs - mid) / half
+    out = []
+    for m in _model_cycles(params, (mid + half * _CHEB_T)[None, :], ys, pitch, r0):
+        c = np.asarray(m, float) @ _CHEB_INV.T  # (rows, 4): c0 + c1·t + c2·t² + c3·t³
+        v = c[:, 3:4] * t
+        v += c[:, 2:3]
+        v *= t
+        v += c[:, 1:2]
+        v *= t
+        v += c[:, 0:1]
+        out.append(v)
+    return out
+
+
+#: demodulate with the compiled loop (numba) when it is there
+USE_JIT = True
+
+
+def _row_cubics(params, nx, ny, pitch, r0, px, py):
+    """Each row's model cubic in ``t`` (−1 at the first column, +1 at the last): (2, ny, 4) and t (nx)."""
+    xs = (np.arange(nx) - (nx - 1) / 2.0) * px
+    mid, half = 0.5 * (xs[0] + xs[-1]), 0.5 * (xs[-1] - xs[0])
+    ys = ((ny - 1) / 2.0 - np.arange(ny))[:, None] * py
+    ms = _model_cycles(params, (mid + half * _CHEB_T)[None, :], ys, pitch, r0)
+    coef = np.stack([np.asarray(m, float) @ _CHEB_INV.T for m in ms])
+    return np.ascontiguousarray(coef), (xs - mid) / half
+
+
+def _gauss_rows(gr):
+    """For each image row r the samples ``s_lo[r] ≤ s < s_hi[r]`` whose weight ``gr[s, r]`` is not zero."""
+    nz = gr != 0
+    has = nz.any(axis=0)
+    lo = np.where(has, np.argmax(nz, axis=0), 0)
+    hi = np.where(has, gr.shape[0] - np.argmax(nz[::-1], axis=0), 0)
+    return lo.astype(np.int64), hi.astype(np.int64)
+
+
 def _demodulate(img, mean, params, pitch, r0, px, py, gr, gc, rows_s, sigma_r):
-    """Low-passed, subsampled ``img·exp(−2πi·Φ_i)`` for both fundamentals: (2, my, mx) complex."""
+    """Low-passed, subsampled ``img·exp(−2πi·Φ_i)`` for both fundamentals: (2, my, mx) complex — by
+    the compiled loop (all cores) when numba is there, else :func:`_demodulate_numpy`."""
+    from . import _jit
+
+    if not (USE_JIT and _jit.AVAILABLE) or img.shape[1] < 2:
+        return _demodulate_numpy(img, mean, params, pitch, r0, px, py, gr, gc, rows_s, sigma_r)
+    ny, nx = img.shape
+    coef, t = _row_cubics(params, nx, ny, pitch, r0, px, py)
+    lo, hi = _gauss_rows(gr)
+    out = np.zeros((4, gr.shape[0], nx))
+    _jit.demod_accumulate(np.ascontiguousarray(img, np.float32), np.float32(mean), coef, t,
+                          np.ascontiguousarray(gr, np.float32), lo, hi, out)
+    g = gc.T.astype(float)
+    return np.stack([(out[0] @ g) + 1j * (out[1] @ g), (out[2] @ g) + 1j * (out[3] @ g)]).astype(np.complex64)
+
+
+def _demodulate_numpy(img, mean, params, pitch, r0, px, py, gr, gc, rows_s, sigma_r):
+    """:func:`_demodulate` in numpy: the row blocks run in parallel (:data:`DEMOD_THREADS`); their
+    sums are added in block order."""
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+
     ny, nx = img.shape
     xs = (np.arange(nx) - (nx - 1) / 2.0) * px
     my = gr.shape[0]
     acc = np.zeros((2, my, nx), np.complex64)
-    chunk = max(16, (1 << 20) // nx)
+    chunk = max(4, DEMOD_BLOCK // nx)
     reach = 4.0 * sigma_r + 1
-    for r0_ in range(0, ny, chunk):
+
+    def block_sum(r0_):
         r1 = min(ny, r0_ + chunk)
         sel = np.nonzero((rows_s >= r0_ - reach) & (rows_s <= r1 - 1 + reach))[0]
         if sel.size == 0:
-            continue
+            return sel, ()
         ys = ((ny - 1) / 2.0 - np.arange(r0_, r1))[:, None] * py
         block = img[r0_:r1].astype(np.float32) - np.float32(mean)
         weights = gr[sel, r0_:r1]
-        for i, m in enumerate(_model_cycles(params, xs[None, :], ys, pitch, r0)):
-            frac = (m - np.floor(m)).astype(np.float32)
+        parts = []
+        for m in _model_rows(params, xs, ys, pitch, r0):
+            m -= np.floor(m)
+            frac = m.astype(np.float32)
             frac *= np.float32(-2.0 * np.pi)
-            z = np.empty(frac.shape, np.complex64)
-            z.real = np.cos(frac)
-            z.imag = np.sin(frac)
-            z *= block
-            acc[i, sel] += weights @ z
+            # real and imaginary parts apart: two real matrix products (BLAS, free of the GIL)
+            re = np.cos(frac)
+            re *= block
+            im = np.sin(frac, out=frac)
+            im *= block
+            part = np.empty((sel.size, nx), np.complex64)
+            part.real = weights @ re
+            part.imag = weights @ im
+            parts.append(part)
+        return sel, parts
+
+    starts = range(0, ny, chunk)
+    workers = max(1, min(DEMOD_THREADS, os.cpu_count() or 1, len(starts)))
+    if workers == 1:
+        results = map(block_sum, starts)
+    else:
+        pool = ThreadPoolExecutor(workers, thread_name_prefix="beamcal")
+        results = pool.map(block_sum, starts)
+    try:
+        for sel, parts in results:
+            for i, part in enumerate(parts):
+                acc[i, sel] += part
+    finally:
+        if workers > 1:
+            pool.shutdown(cancel_futures=True)
     return np.stack([a @ gc.T for a in acc])
 
 
@@ -541,6 +638,52 @@ def _unwrap2d(phase: np.ndarray) -> np.ndarray:
     return u + (col - u[:, 0])[:, None]
 
 
+#: give the least-squares fit the exact Jacobian of :func:`_model_cycles` (else finite differences)
+ANALYTIC_JACOBIAN = True
+
+
+def _model_jacobian(params, x, y, pitch: float, r0: float) -> np.ndarray:
+    """∂(:func:`_model_cycles`)/∂params at the points *x*, *y* (1-D): (2·N, 20), the first N rows the
+    first fundamental — the same model, differentiated by hand."""
+    th, sx, sy, sh = params[0], params[1], params[2], params[3]
+    p = params[_P_CUBIC]
+    e = params[_P_QUAD]
+    z = (sx * x + sh * y) + 1j * (sy * y)
+    zn = z / r0
+    znc = np.conj(zn)
+    r2 = (zn * znc).real
+    xn, yn = zn.real, zn.imag
+    A, B, C, E = complex(p[0], p[1]), complex(p[2], p[3]), complex(p[4], p[5]), complex(p[6], p[7])
+    d = ((A * zn + B * znc) * r2 + C * zn ** 3 + E * znc ** 3
+         + (e[0] * xn * xn + e[1] * xn * yn + e[2] * yn * yn) + 1j * (e[3] * xn * xn + e[4] * xn * yn + e[5] * yn * yn))
+    rot = complex(math.cos(th), -math.sin(th))
+    # d as a function of xn, yn: Wirtinger parts of the cubic, then ∂/∂xn = D1 + D2, ∂/∂yn = i(D1 − D2)
+    d1 = 2 * A * zn * znc + B * znc * znc + 3 * C * zn * zn
+    d2 = A * zn * zn + 2 * B * zn * znc + 3 * E * znc * znc
+    dx = d1 + d2 + (2 * e[0] * xn + e[1] * yn) + 1j * (2 * e[3] * xn + e[4] * yn)
+    dy = 1j * (d1 - d2) + (e[1] * xn + 2 * e[2] * yn) + 1j * (e[4] * xn + 2 * e[5] * yn)
+    cols = [
+        -1j * (z + d * r0) * rot,  # θ
+        x * (1 + dx) * rot,  # sx
+        y * (1j + dy) * rot,  # sy
+        y * (1 + dx) * rot,  # shear
+    ]
+    k = r0 * rot
+    for basis in (zn * r2, znc * r2, zn ** 3, znc ** 3):  # the 8 third-order coefficients
+        cols += [basis * k, 1j * basis * k]
+    quad = (xn * xn, xn * yn, yn * yn)
+    n = x.size
+    jac = np.zeros((2 * n, _P_QUAD.stop))
+    for j, c in enumerate(cols):
+        jac[:n, j], jac[n:, j] = c.real / pitch, c.imag / pitch
+    jac[:n, 12] = 1.0
+    jac[n:, 13] = 1.0
+    for j, q in enumerate(quad):
+        jac[:n, 14 + j], jac[n:, 14 + j] = (q * k).real / pitch, (q * k).imag / pitch
+        jac[:n, 17 + j], jac[n:, 17 + j] = (1j * q * k).real / pitch, (1j * q * k).imag / pitch
+    return jac
+
+
 def _fit(params0, xs, ys, meas, keep, pitch, r0):
     from scipy.optimize import least_squares
 
@@ -548,11 +691,15 @@ def _fit(params0, xs, ys, meas, keep, pitch, r0):
         a, b = _model_cycles(p, x, y, pitch, r0)
         return np.concatenate([a - m[0], b - m[1]])
 
+    def jac(p, x, y, m):
+        return _model_jacobian(p, x, y, pitch, r0)
+
     x, y = xs[keep], ys[keep]
     m = (meas[0][keep], meas[1][keep])
     p = np.asarray(params0, float)
     for _ in range(3):  # fit, drop outliers (unwrap slips, defects), refit
-        sol = least_squares(resid, p, args=(x, y, m), x_scale="jac", method="lm")
+        sol = least_squares(resid, p, jac=jac if ANALYTIC_JACOBIAN else "2-point", args=(x, y, m),
+                            x_scale="jac", method="lm")
         p = sol.x
         r = sol.fun.reshape(2, -1)
         e = np.hypot(r[0], r[1])

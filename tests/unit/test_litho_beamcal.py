@@ -277,3 +277,74 @@ def test_a_lattice_stretched_by_several_percent_is_fitted():
     _check(cal, 1.0, 0.94, 0.0, 0.0)
     img, px = synthetic_grid(1000, 100.0, sx=0.88, sy=1.0)
     _check(fit_grid(img, px), 0.88, 1.0, 0.0, 0.0)
+
+
+def test_row_cubic_model_matches_the_full_model():
+    """The demodulation fills each row from its cubic: the same values as the full model."""
+    from easyebl.litho import beamcal as bc
+
+    rng = np.random.default_rng(1)
+    p = rng.normal(0, 1e-3, 20)
+    p[0], p[1], p[2] = 0.3, 1.003, 0.997
+    p[4:12] = rng.normal(0, 0.3, 8)
+    p[12:14] = 0.3, -0.2
+    p[14:20] = rng.normal(0, 0.3, 6)
+    xs = (np.arange(3000) - 1499.5) * 0.1
+    ys = (1499.5 - np.arange(0, 3000, 7))[:, None] * 0.1
+    full = bc._model_cycles(p, xs[None, :], ys, 1.0, 212.0)
+    rows = bc._model_rows(p, xs, ys, 1.0, 212.0)
+    for a, b in zip(full, rows):
+        assert np.abs(a - b).max() < 1e-9
+
+
+def test_threaded_demodulation_gives_the_serial_fit(monkeypatch):
+    from easyebl.litho import beamcal as bc
+
+    img, px = synthetic_grid(600, 60.0, **TRUE, noise=0.05)
+    monkeypatch.setattr(bc, "USE_JIT", False)  # the numpy fallback
+    monkeypatch.setattr(bc, "DEMOD_THREADS", 1)
+    serial = fit_grid(img, px)
+    monkeypatch.setattr(bc, "DEMOD_THREADS", 8)
+    monkeypatch.setattr(bc, "DEMOD_BLOCK", 600 * 16)  # many blocks
+    threaded = fit_grid(img, px)
+    for name in ("sx", "sy", "shear", "rotation_mrad", "rms_um"):
+        assert getattr(threaded, name) == pytest.approx(getattr(serial, name), rel=1e-6, abs=1e-9)
+    assert threaded.cubic == pytest.approx(serial.cubic, rel=1e-4, abs=1e-12)
+
+
+def test_compiled_demodulation_gives_the_numpy_fit(monkeypatch):
+    from easyebl.litho import _jit, beamcal as bc
+
+    if not _jit.AVAILABLE:
+        pytest.skip("numba not installed")
+    img, px = synthetic_grid(600, 60.0, **TRUE, noise=0.05)
+    monkeypatch.setattr(bc, "USE_JIT", False)
+    plain = fit_grid(img, px)
+    monkeypatch.setattr(bc, "USE_JIT", True)
+    fast = fit_grid(img, px)
+    for name in ("sx", "sy", "shear", "rotation_mrad", "rms_um"):
+        assert getattr(fast, name) == pytest.approx(getattr(plain, name), rel=1e-6, abs=1e-9)
+    assert fast.shift_um == pytest.approx(plain.shift_um, abs=1e-7)
+    assert fast.cubic == pytest.approx(plain.cubic, rel=1e-4, abs=1e-12)
+
+
+def test_model_jacobian_matches_finite_differences():
+    from easyebl.litho import beamcal as bc
+
+    rng = np.random.default_rng(2)
+    p = rng.normal(0, 0.05, 20)
+    p[0], p[1], p[2], p[3] = 0.3, 1.003, 0.997, 0.002
+    x, y = rng.uniform(-250, 250, 300), rng.uniform(-250, 250, 300)
+    jac = bc._model_jacobian(p, x, y, 1.0, 353.0)
+
+    def f(q):
+        return np.concatenate(bc._model_cycles(q, x, y, 1.0, 353.0))
+
+    num = np.empty_like(jac)
+    for j in range(p.size):
+        h = 1e-6 * max(1.0, abs(p[j]))
+        hi, lo = p.copy(), p.copy()
+        hi[j] += h
+        lo[j] -= h
+        num[:, j] = (f(hi) - f(lo)) / (2 * h)
+    assert np.abs(jac - num).max(axis=0) / np.abs(num).max(axis=0) == pytest.approx(0, abs=1e-6)

@@ -9,6 +9,7 @@
 # core
 numpy>=1.24
 scipy>=1.10
+numba>=0.60  # compiled, multithreaded loops (beam calibration fit)
 
 # GUIs (SEM, EDS, lithography)
 PySide6>=6.5
