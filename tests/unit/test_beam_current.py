@@ -236,13 +236,13 @@ def _nominal_fieldcal():
 CAL = _nominal_fieldcal()  # an Exposure needs a field calibration (the nominal rotation)
 
 
-def _schedule(gds, current=0.0, skip=False):
+def _schedule(gds, current=0.0, mode="centre"):
     from easyebl.litho.height import ChipHeight
 
     s = Schedule.from_ops([ColumnSetting(field_size="100 µm")],
                           chips=[Chip("A", ORIGIN, ChipHeight("constant", 15.0, z_um=15000.0))])
-    s[1].reuse = True
-    s[2].skip, s[2].current_pa = skip, current
+    s[1].mode = "stored"
+    s[2].mode, s[2].current_pa = mode, current
     s.add(Exposure(chip="A", path=gds, layers=[(1, 0)], dose_uC_cm2=300.0, step_nm=20.0))
     return s
 
@@ -260,26 +260,26 @@ def test_which_current_applies():
     # two Field settings (steps 0–2 + chip A's two Exposures, steps 5–7 + chip B's Exposure)
     s = Schedule.from_ops([ColumnSetting(), BeamCalibrationStep(), BeamCurrentStep(current_pa=50.0)])
     s.add(Exposure(chip="A"), Exposure(chip="A"), ColumnSetting(preset="hi"),
-          BeamCurrentStep(skip=True, current_pa=80.0), Exposure(chip="B"))
+          BeamCurrentStep(mode="typed", current_pa=80.0), Exposure(chip="B"))
     assert beam_current_for(s, 3) == beam_current_for(s, 4) == (50.0, True)  # measured: 50 pA the reference
     assert beam_current_for(s, 6) == (0.0, False)  # another Field setting: no current until its step
-    assert beam_current_for(s, 8) == (80.0, False)  # a skipped step: its typed current
-    s[2].skip = True
+    assert beam_current_for(s, 8) == (80.0, False)  # Use typed value: its typed current
+    s[2].mode = "typed"
     assert beam_current_for(s, 3) == (50.0, False)
-    s[7].skip, s[7].current_pa = False, 0.0
+    s[7].mode, s[7].current_pa = "centre", 0.0
     assert beam_current_for(s, 8) == (0.0, True)  # measured at run time, no reference typed
 
 
 def test_plan_errors_without_a_current(frac_gds):
     lib = PatternLibrary()
     bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
-    s = _schedule(frac_gds, current=0.0, skip=True)
+    s = _schedule(frac_gds, current=0.0, mode="typed")
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
     assert any("no beam current" in e for e in ps[3].errors)
     s[2].current_pa = 120.0
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
     assert not ps[3].errors and ps[3].current_pa == 120.0 and not ps[3].measured
-    s[2].skip = False  # measured: no error, also with 0 pA typed
+    s[2].mode = "centre"  # measured: no error, also with 0 pA typed
     s[2].current_pa = 0.0
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
     assert not ps[3].errors and ps[3].measured
@@ -308,21 +308,6 @@ def test_measure_beam_current_then_expose(frac_gds):
     assert any(k == "beam_current" and d["current_pa"] == pytest.approx(250.0) for k, d in events)
     # the dwell of the Exposure from the measured current
     assert hw.exposures and hw.exposures[0]["params"].area_dwell() == pytest.approx(300.0 * 1e-14 * 0.02 ** 2 / 250e-12)
-    # zoomed in while focusing by hand at step 1, the Beam calibration reused (no column change): the
-    # magnification set back to the field size's before the cup is imaged
-    hw = SimulatedHardware(start=ORIGIN, cup_at=((CUP[0] + 4.0, CUP[1] - 3.0), 6.0), beam_current_a=250e-12)
-
-    def zoom_in(text):
-        hw.calls.append(("focus", hw.mag))
-        hw.mag = 5000.0
-        return True
-
-    hw.ask_focus = zoom_in
-    r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
-                       field_sizes=SIZES, calibration=CAL)
-    assert r.run() == "done", r.states
-    k = hw.calls.index(("move", CUP[0], CUP[1]))
-    assert ("mag", 1000) in hw.calls[:k] and hw.captures[0][0] == pytest.approx(100.0)
     # the cup not found automatically: its centre clicked (the SEM window's pick), then measured there
     import easyebl.litho.faraday as faraday
 
@@ -363,7 +348,7 @@ def test_measure_beam_current_then_expose(frac_gds):
     faraday.find_cup_centre = sometimes
     try:
         s = _schedule(frac_gds)
-        s[2].map_current, s[2].map_n, s[2].map_extent = True, (3, 3), 0.8
+        s[2].mode, s[2].map_n, s[2].map_extent = "map", (3, 3), 0.8
         events = []
         r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
                            calibration=CAL, on_event=lambda k, d: events.append((k, d)))
@@ -385,19 +370,14 @@ def test_measure_beam_current_then_expose(frac_gds):
     shows = [c for c in hw.calls if c[0] == "show_cup"]
     assert len([c for c in shows if c[1] is not None]) == 10 and shows[0][2] == "Faraday cup"
     assert shows[-1] == ("show_cup", None, "") and any(c[2] == "map 9/9" for c in shows)
-    # Use saved beam current map: the map saved for the field size corrects the Exposures (not measured again)
+    # Use saved map and measure at centre: the map saved for the field size corrects the Exposures (not
+    # measured again)
     hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0), beam_current_a=250e-12)
-    s = _schedule(frac_gds)
-    s[2].use_saved_map = True
+    s = _schedule(frac_gds, mode="saved_map")
     r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
                        calibration=CAL, current_maps={s.field_size: m})
     assert r.run() == "done", r.states
     assert len(hw.parked) == 1 and hw.exposures[0]["params"].current_map is m
-    s[2].skip, s[2].current_pa = True, 100.0  # skipped: the typed current, the saved map still
-    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0))
-    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
-                       calibration=CAL, current_maps={s.field_size: m})
-    assert r.run() == "done" and hw.exposures[0]["params"].current_map is m and not hw.parked
     # none saved for the field size: the plan and the step say so
     hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0))
     r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
@@ -414,11 +394,11 @@ def test_measure_beam_current_then_expose(frac_gds):
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
                        field_sizes=SIZES, calibration=CAL)
     assert r.run() == "failed" and r.states[2] == "failed" and not hw.exposures
-    # skipped: the typed current; none: the Exposure fails
+    # Use typed value: the typed current; none: the Exposure fails
     hw = SimulatedHardware(start=ORIGIN)
-    r = ScheduleRunner(_schedule(frac_gds, current=0.0, skip=True), hw, library=PatternLibrary(), positions=POS,
+    r = ScheduleRunner(_schedule(frac_gds, current=0.0, mode="typed"), hw, library=PatternLibrary(), positions=POS,
                        beamcals=bc, field_sizes=SIZES, calibration=CAL)
-    assert r.run() == "failed" and r.states[2] == "skipped" and r.states[3] == "failed" and not hw.exposures
+    assert r.run() == "failed" and r.states[2] == "done" and r.states[3] == "failed" and not hw.exposures
     # a run after the fixed steps uses the current measured last
     hw = SimulatedHardware(start=ORIGIN, start_z=15000.0)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
@@ -427,3 +407,33 @@ def test_measure_beam_current_then_expose(frac_gds):
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
                        field_sizes=SIZES, calibration=CAL, measured_pa=90.0)
     assert r.run(3) == "done" and r.current_pa == 90.0
+
+
+def test_a_failed_measurement_falls_back_when_the_user_says(frac_gds):
+    """Measure at centre fails (no cup): Retry / Use the typed value / Abort; the map fails: Retry / Use the
+    centre current without a map / Abort.  No typed value: nothing to fall back to."""
+    bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
+    kw = dict(library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES, calibration=CAL)
+    hw = SimulatedHardware(start=ORIGIN)  # no cup: the centre is not found
+    hw.error_answers = ["fallback"]
+    r = ScheduleRunner(_schedule(frac_gds, current=120.0), hw, **kw)
+    assert r.run() == "done" and r.current_pa == pytest.approx(120.0)
+    assert hw.errors[0].choices == ("retry", "fallback", "abort")
+    assert hw.errors[0].fallback == "Use the typed value (120 pA) and continue"
+    assert hw.exposures[0]["params"].area_dwell() == pytest.approx(300.0 * 1e-14 * 0.02 ** 2 / 120e-12)
+    # none typed: no fallback offered (Retry / Ignore / Abort of the step)
+    hw = SimulatedHardware(start=ORIGIN)
+    r = ScheduleRunner(_schedule(frac_gds, current=0.0), hw, **kw)
+    assert r.run() == "failed" and "fallback" not in hw.errors[0].choices and not hw.exposures
+    # the map fails: the centre's current, no map
+    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0), beam_current_a=250e-12)
+    hw.error_answers = ["fallback"]
+    r = ScheduleRunner(_schedule(frac_gds, mode="map"), hw, **kw)
+
+    def broken(*a):
+        raise RuntimeError("the map failed")
+
+    r._map_current = broken
+    assert r.run() == "done" and r.current_pa == pytest.approx(250.0) and r.current_map is None
+    assert hw.errors[0].fallback == "Use the centre current without a map and continue"
+    assert hw.exposures[0]["params"].current_map is None

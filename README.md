@@ -668,10 +668,12 @@ the **focus** does the rest:
    one); **the run sets it** at each Field setting: the magnification, and the stage Z to
    **Z_cal = 1000 × the nominal WD** (µm; X / Y stay; not limited by
    *largest Z move*).  The WD is kept when it is within **2 mm** of the nominal WD, else set to the
-   nominal.  Then the Beam calibration step takes the stage to the **calibration sample** and waits
-   while you **focus and stigmate by hand** (*Continue* / *Abort*; do not move Z) – also when it uses
-   a stored calibration.  When the magnification or Z will change, *Run* asks first.  A run from an
+   nominal.  Then the Beam calibration step, when it measures, takes the stage to the **calibration
+   sample** and waits while you **focus and stigmate by hand** (*Continue* / *Abort*; do not move Z).
+   When the magnification or Z will change, *Run* asks first.  A run from an
    Exposure sets the column the same way (no focus prompt) before it skips its Field setting's steps.
+   An Exposure that finds the stage off Z_cal (Z moved since) moves it back to Z_cal (X / Y stay) and
+   goes on; an information box says so (it does not stop the run).
 2. **Z_cal** needs no recording: it comes from the Field setting's field size.  Stage positions are
    X, Y only; *Goto* (the Stage group) moves X, Y, and the lithography's own moves to a position
    (calibration sample, field calibration, Faraday cup) go to its X, Y at Z_cal.
@@ -742,11 +744,22 @@ magnification and Z).  *Calibration → Run the selected Field setting's steps o
 just these.  A new Field setting forgets the beam current in force (its own measurement gives the
 new one).
 
-* **Beam calibration**: the stage goes to the calibration sample (its X, Y, Z_cal); the focus
-  stays.  The focus is always confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
+* **Beam calibration** – one menu:
+  - **Off (identity)**: the nominal beam (scale 1, no shear, no distortion) for the Field setting's
+    Exposures; nothing is done at the sample and nothing stored is used.
+  - **Use stored**: the calibration stored for the field size; nothing is done at the sample.  None
+    stored: the run does not start (the step's line and editor say so).
+  - **Measure** (default): below.  A failure – no grid found, a fit refused for its residual and
+    discarded – asks: *Retry*, **Use Off (identity) and continue** (this run only), or *Abort the run*.
+
+  Measure: the stage goes to the calibration sample (its X, Y, Z_cal); the focus stays.  The focus
+  is confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
   SEM window scans live, and a prompt waits – it does not block the other windows: focus and
   stigmate (it should be close), then *Continue* (or *Abort*); the WD read back (WD0) is where
-  the grid is in focus at Z_cal; the stage Z must not change.
+  the grid is in focus at Z_cal; the stage Z must not change.  A Z nudged by accident is moved
+  back (an information box says so): off before the prompt – to Z_cal first; moved while you
+  focused – back where it was and the prompt again (that focus was at the wrong height); Z moving
+  at 3 prompts in a row fails the step (the stage drifting?).
   **At the chips' WD**: when the schedule's chips (its enabled Exposures) have heights, the beam
   is calibrated in focus at their WD `T` (the mean of each chip's WD2 / WD2x, averaged over the
   chips).  The stage cannot reach it at Z_cal, so it is found by hand in turns: the focus set to
@@ -775,27 +788,33 @@ new one).
   *Accept* keeps it, saved in `litho.json`, for the **field size** (used at any WD on the chips);
   *Accept* (or *Use anyway*) and *Discard* close the window.
   Every accepted one is stored with its field size (the last one per field size and
-  magnification).  With *use a stored calibration* the step takes the one stored for the
-  schedule's field size instead of measuring (and measures when none is) – after the focus by
-  hand on the calibration sample, which always happens; the step's line and
-  editor show which one (its date and numbers).  One stored without a field size (an older file)
+  magnification); *Use stored* takes it – the step's line and editor show which one (its date and
+  numbers).  One stored without a field size (an older file)
   is not used; one saved before the other third-order terms has its pincushion `k` as the radial
   term.  The writing direction inverts the distortion by fixed-point iteration (4 steps: far below
   a nanometre).
-* **Measure beam current**: first sets the magnification back to the field size's when it differs
-  (e.g. zoomed in for the focus by hand, the Beam calibration reused); the image the Faraday cup is
-  found in covers the **full field** of
+* **Beam current** – one menu; the **typed value** (100 pA by default) is always shown: the
+  current with *Use typed value*, else the reference the Exposures are planned with until measured
+  ("(ref.)" in the list) and the fallback when the measurement fails.  The current of an Exposure is
+  its Field setting's.
+  - **Use typed value**: the typed current.
+  - **Measure at centre** (default): measured in the Faraday cup (below).  A failure asks: *Retry*,
+    **Use the typed value (… pA) and continue** (offered when one is typed), or *Abort the run*.
+  - **Measure beam current map**: measured at the centre, then mapped across the field (below), the map
+    saved for the field size.  A failed map asks: *Retry*, **Use the centre current without a map and
+    continue**, or *Abort the run*.
+  - **Use saved map and measure at centre**: measured at the centre; the map saved for the field size
+    corrects the dwell (not mapped again).  None saved: the run does not start.
+
+  Measuring first sets the magnification back to the field size's when it differs; the image the
+  Faraday cup is found in covers the **full field** of
   the field size by default (*image width* at its lowest: "full field"); a width can be typed.  The
   cup is found **wherever it is in the image, whatever else is in view**: the darkest round feature
   (dark blobs at several levels, scored by their contrast against their surroundings, roundness and
   compactness – lines, squares, edges and specks lose; at least ≈ 5 px across).  When the cup
   is **not found automatically**, the SEM window asks you to **click the centre of its hole** (as
-  for a marker; Esc cancels the run), and the beam is parked there for the reading.  The beam
-  current is set here: the **beam current** typed in the step (100 pA by default) can always be
-  edited.  *Skip* uses it at run time; not skipped, the step measures one at run time and the typed
-  current is the reference the following Exposures' dwell and exposure time are shown with until
-  then ("(ref.)" in the list).  The current of an Exposure is its Field setting's.
-  - **Map beam current** (optional group, off by default): for large fields, where the current is not
+  for a marker; Esc cancels the run), and the beam is parked there for the reading.
+  - **The map** (*Measure beam current map*): for large fields, where the current is not
     uniform across the field.  After the reading at the centre the stage moves the cup to an nx × ny
     grid of the field (default 4 × 4; *Extent*: the outer points' spacing, 80 % of the field), through
     the field calibration's stage → beam map; at each a full-field image (*Image* px) finds the cup
@@ -812,9 +831,6 @@ new one).
     spread in the *Beam current map* column, and **Beam current map…** plots it (the field coloured by
     the interpolated current against the centre, the measured points with their %; *Forget this map*
     drops it).
-  - **Use saved beam current map** (checkbox): without mapping again, the map saved for the Field
-    setting's field size corrects the following Exposures' dwell – also when the current is not measured.  None saved: an
-    error in the plan.  With *Map beam current* on, the map is measured (and saved) instead.
   - While the current is read – at the centre and at every map point – the cup's centre found is
     marked on the SEM image (a yellow ring).
 * **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a

@@ -8,7 +8,8 @@ import re
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..schedule import (FIXED_STEPS, KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, BeamCurrentStep, ColumnSetting,
+from ..schedule import (BEAMCAL_MODES, CURRENT_MODES, FIXED_STEPS, KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep,
+                        BeamCurrentStep, ColumnSetting,
                         Exposure, FieldSetting, Operation, dose_readout, format_duration, written_point)
 from ..writer import ORDERS
 
@@ -582,7 +583,7 @@ def _parse_layers(text: str):
 # ====================================================================== op editor
 class OpEditor(QtWidgets.QWidget):
     """Form for an Exposure (:meth:`set_op`) or a Field setting (:meth:`set_field`: its Beam setting,
-    Beam calibration and Beam current measurement, each in a group of its own – a *compact* editor
+    Beam calibration and Beam current, each in a group of its own – a *compact* editor
     each); edits apply at once (``changed``).
 
     The window sets the providers: ``presets()`` (beam preset names | None), ``positions()``
@@ -733,7 +734,7 @@ class OpEditor(QtWidgets.QWidget):
         v = QtWidgets.QVBoxLayout(self.body)
         v.setContentsMargins(0, 0, 0, 0)
         for key, title, op in (("column", "Beam setting", fset.column), ("beamcal", "Beam calibration", fset.beamcal),
-                               ("current", "Beam current measurement", fset.current)):
+                               ("current", "Beam current", fset.current)):
             g = QtWidgets.QGroupBox(title)
             gl = QtWidgets.QVBoxLayout(g)
             sub = OpEditor(compact=True)
@@ -793,17 +794,46 @@ class OpEditor(QtWidgets.QWidget):
         self.outer_form = f
         return form
 
+    def _step_mode(self, f, label: str, modes: dict, mode: str, tip: str, shown) -> QtWidgets.QFormLayout:
+        """The first row of a Field setting's step: its mode (a combo box of *modes*); returns the form the
+        step's own rows go to – shown while ``shown(mode)``."""
+        cb = QtWidgets.QComboBox()
+        for key, text in modes.items():
+            cb.addItem(text, key)
+        cb.setCurrentIndex(max(0, cb.findData(mode)))
+        cb.setToolTip(tip)
+        f.addRow(label, cb)
+        inner = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(inner)
+        form.setContentsMargins(0, 0, 0, 0)
+        inner.setVisible(bool(shown(mode)))
+        f.addRow(inner)
+
+        def changed(_):
+            m = cb.currentData()
+            self._set("mode", m)
+            inner.setVisible(bool(shown(m)))
+
+        cb.currentIndexChanged.connect(changed)
+        self.mode_combo = cb
+        self.outer_form = f
+        return form
+
     def _beamcal(self, f) -> None:
         op = self.op
-        f = self._step_switch(
-            f, "Calibrate the beam", op.enabled,
-            "On the calibration sample (Stage positions; the stage at Z_cal), focused by hand, then – when the "
-            "chips have heights – Z moved and focused by hand again until the beam is in focus at their WD (the "
-            "mean of their WDs); the stage goes back to Z_cal afterwards.  One image of its square grid over the "
-            "whole field of view, at ≤ 0.1 µm pixels (5000 × 5000 for a 500 µm field).  The fit gives the beam's "
-            "X / Y scale, shear and every third-order distortion term (radial, spiral, 2-fold, 4-fold); valid for "
-            "the field size, at any WD.  Off: the calibration stored for the field size is used.",
-            lambda on: (self._set("enabled", on), self._stored_text()))
+        f = self._step_mode(
+            f, "Beam calibration", BEAMCAL_MODES, op.mode,
+            "Off (identity): the nominal beam – scale 1, no shear, no distortion.\n"
+            "Measure: on the calibration sample (Stage positions; the stage at Z_cal), focused by hand, then – "
+            "when the chips have heights – Z moved and focused by hand again until the beam is in focus at their "
+            "WD (the mean of their WDs); the stage goes back to Z_cal afterwards.  One image of its square grid "
+            "over the whole field of view, at ≤ 0.1 µm pixels (5000 × 5000 for a 500 µm field).  The fit gives "
+            "the beam's X / Y scale, shear and every third-order distortion term (radial, spiral, 2-fold, "
+            "4-fold); valid for the field size, at any WD.  A failure asks: Retry, Use Off (identity), or Abort.\n"
+            "Use stored: the calibration stored for the field size, nothing done at the sample (none stored: the "
+            "run does not start).",
+            lambda m: m == "measure")
+        self.mode_combo.currentIndexChanged.connect(lambda _: self._stored_text())
         self._int_spin(f, "Image", "pixels", 200, 20000, 500, " px across")
         self._cfg_spin(f, "Grid pitch", "pitch_um", lo=0.05, hi=100, decimals=3, suffix=" µm", step=0.1)
         self._int_spin(f, "Frames averaged", "frames", 1, 64)
@@ -851,13 +881,6 @@ class OpEditor(QtWidgets.QWidget):
         sk.setToolTip("the strip at the image's left edge left out of the fit and of the residuals: every line "
                       "starts there right after the flyback, while the deflection is still settling")
         self.skip_left = sk
-        ru = QtWidgets.QCheckBox("Use a stored calibration of the field size (else measure)")
-        ru.setChecked(op.reuse)
-        ru.setToolTip("beam calibrations are stored per field size (litho.json, every accepted one); with this on "
-                      "the step uses the stored one of the field size and measures nothing – it measures when none "
-                      "is stored")
-        ru.toggled.connect(lambda on: (self._set("reuse", bool(on)), self._stored_text()))
-        f.addRow(ru)
         self.stored = QtWidgets.QLabel()
         self.stored.setWordWrap(True)
         self.outer_form.addRow(self.stored)  # shown also when the step is off
@@ -866,20 +889,27 @@ class OpEditor(QtWidgets.QWidget):
     def _beam_current(self, f) -> None:
         op = self.op
         f0 = f
-        f = self._step_switch(
-            f, "Measure the beam current", not op.skip,
-            "The stage goes to the Faraday cup's X / Y (Stage positions; Z is not moved), one image finds the cup's "
-            "centre, the beam is parked there and the picoammeter read.  The following Exposures calculate their "
-            "dwell from that current; until it is measured, their dwell and exposure time are planned with the "
-            "beam current below.  Off: the beam current below is used.",
-            lambda on: self._set("skip", not on))
-        cs = _spin(op.current_pa, 0, 1e6, 2, " pA", 10)
+        cs = _spin(op.current_pa, 0, 1e6, 2, " pA", 10)  # (its row below the mode)
+        f = self._step_mode(
+            f, "Beam current", CURRENT_MODES, op.mode,
+            "The beam current the following Exposures calculate their dwell from.\n"
+            "Use typed value: the beam current below.\n"
+            "Measure at centre: the stage goes to the Faraday cup's X / Y (Stage positions; Z is not moved), one "
+            "image finds the cup's centre, the beam is parked there and the picoammeter read.  A failure asks: "
+            "Retry, Use the typed value, or Abort.\n"
+            "Measure beam current map: measured at the centre, then mapped across the field (saved for the field "
+            "size); the dwell is corrected point by point.  A failed map asks: Retry, Use the centre current "
+            "without a map, or Abort.\n"
+            "Use saved map and measure at centre: measured at the centre, the map saved for the field size "
+            "corrects the dwell (none saved: the run does not start).",
+            lambda m: m != "typed")
         cs.setSpecialValueText("Not set")
-        cs.setToolTip("The beam current the following Exposures calculate their dwell from (dose · step² / I): "
-                      "when not measured, at run time too; else the reference until the step has measured one")
+        cs.setToolTip("The beam current typed: Use typed value – the Exposures' dwell at run time; measuring – the "
+                      "reference the Exposures are planned with until the step has measured one, and the fallback "
+                      "when the measurement fails")
         cs.valueChanged.connect(lambda val: self._set("current_pa", float(val)))
         self.current_field = cs
-        f0.addRow("Beam current", cs)  # (also when not measured)
+        f0.insertRow(f0.rowCount() - 1, "Typed value", cs)  # (always: the reference and the fallback)
         s = _spin(op.view_um or 0.0, 0, 5000, 1, " µm", 5)
         s.setSpecialValueText("Full field")
         s.setToolTip("width of the image the cup is found in (the cup must be fully inside); lowest: the full "
@@ -908,28 +938,19 @@ class OpEditor(QtWidgets.QWidget):
                                else "The Faraday cup's position is not recorded (Stage positions)")
         lab.setStyleSheet("color:#9aa" if fc is not None else "color:#f88")
         f.addRow(lab)
-        self._current_map(f0, f)
+        self._current_map(f)
 
-    def _current_map(self, f0, f) -> None:
-        """Use saved beam current map (also when not measured: in *f0*), and the optional Map beam current
-        group (*f*): the grid, its extent and the images' pixels."""
+    def _current_map(self, f) -> None:
+        """The map's settings (*f*; shown with Measure beam current map): the grid, its extent and the
+        images' pixels."""
         op = self.op
-        us = QtWidgets.QCheckBox("Use saved beam current map")
-        us.setChecked(op.use_saved_map)
-        us.setToolTip("the beam current map saved for the field size (measured by an earlier Map beam current; "
-                      "Calibration → Field sizes… shows it) corrects the following Exposures' dwell – also when the "
-                      "current is not measured.  Map beam current on: measured again (and saved) instead")
-        us.toggled.connect(lambda on: self._set("use_saved_map", bool(on)))
-        self.use_saved_map = us
-        f0.addRow(us)
-        g = QtWidgets.QGroupBox("Map beam current (across the field)")
-        g.setCheckable(True)
-        g.setChecked(op.map_current)
+        g = QtWidgets.QGroupBox("Map (across the field)")
         g.setToolTip("the stage moves the Faraday cup to an nx × ny grid of points of the field; at each a full-field "
                      "image finds it (or you click its centre) and the current is read there.  The following "
                      "Exposures' dwell is corrected point by point by the current there against the centre's, in "
                      "whole samples (the point step stays)")
-        g.toggled.connect(lambda on: self._set("map_current", bool(on)))
+        g.setVisible(op.mode == "map")
+        self.mode_combo.currentIndexChanged.connect(lambda _: g.setVisible(self.op.mode == "map"))
         self.map_group = g
         mf = QtWidgets.QFormLayout(g)
         row = QtWidgets.QHBoxLayout()
@@ -975,17 +996,19 @@ class OpEditor(QtWidgets.QWidget):
         f = self.schedule.field_of(self.op) if self.schedule is not None else None
         fs = f.field_size if f is not None else ""
         bc = self.stored_beamcal(fs)
-        uses = self.op.reuse or not self.op.enabled
+        mode = self.op.mode
         if not fs:
             text, col = "no field size chosen", "#fb4"
+        elif mode == "off":
+            text, col = "the identity (the nominal beam) is used – nothing stored is used", "#9aa"
         elif bc is None:
-            text, col = ((f"none stored for field size {fs}: the step measures", "#9aa") if self.op.enabled else
-                         (f"none stored for field size {fs}: calibrate the beam (an Exposure needs a calibration)",
-                          "#f88"))
+            text, col = ((f"none stored for field size {fs}: the step measures one", "#9aa") if mode == "measure" else
+                         (f"none stored for field size {fs}: the run will not start – measure one, or type it "
+                          "(Field sizes…)", "#f88"))
         else:
             text = (f"stored for field size {fs} ({bc.created.replace('T', ' ')}): {bc.describe()}"
-                    + (" – used, nothing measured" if uses else " – not used: the step measures a new one"))
-            col = "#5d5" if uses else "#9aa"
+                    + (" – used, nothing measured" if mode == "stored" else " – not used: the step measures a new one"))
+            col = "#5d5" if mode == "stored" else "#9aa"
         lab.setText(cap(text))
         lab.setStyleSheet(f"color:{col}")
 
@@ -1736,7 +1759,7 @@ class ScheduleTab(QtWidgets.QWidget):
             return "", "", None
         if op.active:
             if p.beam_measured and p.beam_pa:
-                m = self.measured_map() if op.map_current else None
+                m = self.measured_map() if op.mode == "map" else None
                 if m is not None:
                     lo, hi = m.spread()
                     return (f"{p.beam_pa:.4g} pA, map {100 * lo:+.1f}…{100 * hi:+.1f} %",

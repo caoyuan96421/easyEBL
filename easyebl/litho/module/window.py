@@ -104,6 +104,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         #: the progress dialog of a run's calculation (easyebl.gui.busy.BusyDialog) and its latest state
         self.busy_dialog = None
         self._busy_data: dict | None = None
+        self.notices: list = []  # the open information boxes of a run's notices (_notice)
         self._busy_timer = QtCore.QTimer(self)
         self._busy_timer.setSingleShot(True)
         self._busy_timer.timeout.connect(self._open_busy)
@@ -1885,6 +1886,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                 self._busy_timer.start(BUSY_DELAY_MS)
         elif kind == "idle":
             self._end_busy()
+        elif kind == "notice":
+            self._notice(data.get("title", "Lithography"), data["text"])
         elif kind == "beamcal":
             self.settings.set_beamcal(data["result"])
             self._save_settings()
@@ -1929,6 +1932,15 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.runner = None
             self._update_status()
             self._replan_soon()
+
+    def _notice(self, title: str, text: str) -> None:
+        """A message for the user that does not stop the run: an information box, closed with OK."""
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Information, title, text, QtWidgets.QMessageBox.Ok, self)
+        box.setWindowModality(QtCore.Qt.NonModal)
+        box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        box.finished.connect(lambda _=0, b=box: self.notices.remove(b) if b in self.notices else None)
+        self.notices.append(box)
+        box.show()
 
     # ================================================================ calculation progress
     def _open_busy(self) -> None:

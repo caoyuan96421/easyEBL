@@ -93,9 +93,9 @@ def make_demo_files(folder: str) -> dict:
     def chip():
         return Chip("Demo chip", DEMO_ORIGIN, ChipHeight("constant", wd, z_um=1000.0 * wd))
 
-    def fixed(skip=False, current_pa=0.0):
+    def fixed(mode="centre", current_pa=0.0):
         return [ColumnSetting(field_size=DEMO_FIELD_SIZE), BeamCalibrationStep(),
-                BeamCurrentStep(skip=skip, current_pa=current_pa)]
+                BeamCurrentStep(mode=mode, current_pa=current_pa)]
 
     s = Schedule.from_ops(fixed() + [
         Exposure(chip="Demo chip", path=gds, layers=[1], dose_uC_cm2=300.0, step_nm=20.0,
@@ -104,7 +104,7 @@ def make_demo_files(folder: str) -> dict:
         name="multifield demo", chips=[chip()])
     s.save(os.path.join(folder, "multifield_demo.ebls.json"))
 
-    d = Schedule.from_ops(fixed(skip=True, current_pa=100.0) + [
+    d = Schedule.from_ops(fixed(mode="typed", current_pa=100.0) + [
         Exposure(label="no alignment", chip="Demo chip", path=gds, layers=[1], dose_uC_cm2=300.0),
         Exposure(label="align only", chip="Demo chip", global_align=True,
                  global_markers=[(-MARK, -MARK), (MARK, MARK)])],

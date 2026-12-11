@@ -5,15 +5,17 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
 * **Column setting** – recall the beam preset (unless kept as is), take the nominal current; the
   first one also sets the schedule's field size (its magnification – the field follows the global
   field calibration – and the stage Z, Z_cal; the WD only when more than 2 mm from the nominal).
-* **Beam calibration** – the stage to the calibration sample (X, Y, Z_cal), zoomed in for the
-  user to focus and stigmate by hand (in focus at WD0) – also when a stored calibration is used.  Then, when the run's chips have heights, the beam is
+* **Beam calibration** – by its mode: *Off* – the identity (the nominal beam); *Use stored* – the
+  field size's stored calibration (nothing done at the sample); *Measure* – the stage to the
+  calibration sample (X, Y, Z_cal), zoomed in for the user to focus and stigmate by hand (in focus
+  at WD0).  Then, when the run's chips have heights, the beam is
   brought to their WD (the mean of their WD2 / WD2x, ``T``): the focus set to ``T`` and Z moved
   by the WD still missing – Z' = Z_cal + (T − WD0),
   focused by hand (WD'), Z'' = Z' + (T − WD'), … – until the focus found is within the
   tolerance of ``T`` (depth of focus / 4, at least 4 fine-focus steps; else an error after
   ``focus_iterations`` tries).  The grid image is taken there and fitted
   (:mod:`easyebl.litho.beamcal`), shown for Accept / Discard (``review_beam``); the stage goes
-  back to Z_cal, the focus stays at ``T``.  Or a stored calibration of the field size (``reuse``).
+  back to Z_cal, the focus stays at ``T``.  A failure asks: Retry, Use Off (identity), or Abort.
 * **Exposure** – every field of the GDS (the Global Align field first), each:
 
   1. stage → ``G(c_f)`` (the chip's CCS → SCS map, nominal from the chip origin until a Global
@@ -36,7 +38,7 @@ A run sets the column to the schedule's field size: its magnification and the st
 1000 × its nominal WD); the WD is kept when it is within :data:`WD_RANGE_MM` of the nominal WD,
 else set to it; the Beam calibration step then has the user focus by hand on the calibration
 sample.  A run from a step after the
-three fixed ones (Column setting, Beam calibration, Measure beam current) skips
+three fixed ones (Column setting, Beam calibration, Beam current) skips
 them: the column is set the same way, and a beam calibration of the field size must be in force
 (the beam current: the last measured one, else the Column setting's).
 
@@ -48,9 +50,11 @@ is caught before every step and field the same way; *Retry* then resynchronises 
 resent: check the instrument before) and reads the stage back.  Only the user's own Abort / Cancel
 ends a run at once.
 
-*Measure beam current*: the stage to the Faraday cup's X / Y (Z stays), one image, the cup's
-centre found (:mod:`easyebl.litho.faraday`), the beam parked there and the picoammeter read; the
-Exposures after it calculate their dwell from that current (``dwell = dose · step² / I``).
+*Beam current*, by its mode: the typed value; or measured – the stage to the Faraday cup's X / Y (Z
+stays), one image, the cup's centre found (:mod:`easyebl.litho.faraday`), the beam parked there and
+the picoammeter read – with a map measured across the field, or the saved map; the Exposures after it
+calculate their dwell from that current (``dwell = dose · step² / I``).  A failed measurement asks:
+Retry, fall back (the map to the centre's current, the centre to the typed one), or Abort.
 When a run finishes the stage goes to the Faraday cup (X, Y, Z_cal; the focus stays).
 While it runs the GUI locks the column (the Lithography window's ``runLock``): only brightness /
 contrast, ABC and zoom by beam stay free; focus and stigmation too while a focus by hand is asked.
@@ -91,6 +95,9 @@ FOCUS_TOL_FINE_STEPS = 4
 #: … or this (mm) when the fine-focus step is not known
 FOCUS_TOL_DEFAULT_MM = 0.002
 
+#: the focus on the calibration grid: the stage Z moved back and the focus asked again after a nudge,
+#: at most this many focus prompts in a row (then the step fails: the stage drifting?)
+Z_NUDGE_TRIES = 3
 #: the progress dialog's updates (``"busy"`` events) at most this often while compiling (s)
 BUSY_INTERVAL_S = 0.1
 
@@ -135,7 +142,8 @@ class RunError:
     the microscope link's problem when it is not connected (Retry resynchronises it first);
     *link_log*: the link failure log written; *written*: the error came while the field was being
     written – part of it may be (Retry writes all of it again; an error the hardware marks
-    ``nothing_written`` does not count); *choices*: of :data:`ERROR_CHOICES`."""
+    ``nothing_written`` does not count); *choices*: of :data:`ERROR_CHOICES` or ``"fallback"`` – go on
+    with *fallback* (its button's text, e.g. "Use Off (identity) and continue")."""
 
     index: int
     step: str
@@ -145,6 +153,7 @@ class RunError:
     link: str | None = None
     link_log: str | None = None
     written: bool = False
+    fallback: str = ""
 
     def text(self) -> str:
         head = (f"Step {self.index + 1} ({self.step})" if self.index >= 0 else self.step) + (
@@ -738,7 +747,8 @@ class ScheduleRunner:
     condition, field_um}), ``"calibration_image"`` ({k, n, shift, image, reference}),
     ``"calibration"`` ({result}), ``"beamcal_start"`` ({index, position, condition, field_um, pixels}),
     ``"beamcal_image"`` ({image, pixel_um}), ``"beamcal"`` ({result}), ``"focus_request"`` ({index,
-    position, magnification}), ``"exposed"`` ({index, report}), ``"busy"`` ({text, detail, fraction}: a
+    position, magnification}), ``"exposed"`` ({index, report}), ``"notice"`` ({title, text}: for the user,
+    the run goes on – e.g. the stage Z moved to Z_cal), ``"busy"`` ({text, detail, fraction}: a
     calculation – reading the GDS, preparing or compiling a field; fraction None: unknown) and ``"idle"``
     ({}: it is over), ``"beamcal_progress"`` ({fraction, text}: the grid fit) and ``"finished"`` ({state,
     message}).
@@ -778,7 +788,7 @@ class ScheduleRunner:
         self.on_event = on_event or (lambda kind, data: None)
         self.current_pa = None
         #: the beam current measured last (pA; kept by the window between runs): used by a run that
-        #: skips the fixed steps when its Measure beam current step is not skipped
+        #: skips the fixed steps when its Beam current step measures
         self.measured_pa = measured_pa
         #: the beam current map in force (Map beam current; None: no correction) and the one measured last
         self.current_map = None
@@ -944,9 +954,10 @@ class ScheduleRunner:
             return str(getattr(op, "TITLE", type(op).__name__))
         return "before the steps" if i < 0 else "after the steps"
 
-    def _ask_error(self, i: int, err: BaseException, where: str, choices: tuple, written: bool = False) -> str:
-        """Pause and ask the user (Retry / Ignore / Abort, of *choices*); Retry with the link not
-        connected resynchronises it first."""
+    def _ask_error(self, i: int, err: BaseException, where: str, choices: tuple, written: bool = False,
+                   fallback: str = "") -> str:
+        """Pause and ask the user (Retry / Ignore / Abort / the *fallback*, of *choices*); Retry with the
+        link not connected resynchronises it first."""
         link = None
         try:
             link = self.hw.link_problem()
@@ -959,9 +970,10 @@ class ScheduleRunner:
             except Exception:  # noqa: BLE001
                 pass
         text = f"{type(err).__name__}: {err}"
-        rep = RunError(i, self._step_name(i), where, text, tuple(choices), link, log_path, bool(written))
+        rep = RunError(i, self._step_name(i), where, text, tuple(choices), link, log_path, bool(written), fallback)
         here = (f"step {i + 1}" if i >= 0 else self._step_name(i)) + (f", {where}" if where else "")
-        self.log(f"{here}: ERROR {text} – waiting for you ({' / '.join(c.capitalize() for c in choices)})")
+        self.log(f"{here}: ERROR {text} – waiting for you ("
+                 + " / ".join(fallback if c == "fallback" else c.capitalize() for c in choices) + ")")
         self._step(i, "waiting", text)
         self._emit("error", report=rep)
         try:
@@ -1002,6 +1014,29 @@ class ScheduleRunner:
                                         + (f", {where}" if where else "") + f": {type(e).__name__}: {e}")
                     self.last_ignored = f"{type(e).__name__}: {e}"
                     return _IGNORED
+                raise _Decided(e) from e
+
+    def _with_fallback(self, i: int, fn: Callable, fallbacks: list):
+        """``fn()``; an error asks the user: Retry, the first of *fallbacks* (``(button text, fallback)``;
+        ``fallback()`` is then what the step does – it may fail and fall back again to the next), or
+        Abort (the run fails with the error)."""
+        while True:
+            try:
+                return fn()
+            except (RunAborted, _Decided):
+                raise
+            except Exception as e:  # noqa: BLE001 - the user decides
+                if not fallbacks:
+                    raise
+                label, nxt = fallbacks[0]
+                ans = self._ask_error(i, e, "", ("retry", "fallback", "abort"), fallback=label)
+                if ans == "retry":
+                    self._check()
+                    continue
+                if ans == "fallback":
+                    self.log(f"step {i + 1}: {label[:1].lower() + label[1:]} (after {type(e).__name__}: {e})")
+                    fn, fallbacks = nxt, fallbacks[1:]
+                    continue
                 raise _Decided(e) from e
 
     def _need_link(self) -> None:
@@ -1099,6 +1134,28 @@ class ScheduleRunner:
             raise ScheduleError(f"the stage is at Z {z:.1f} µm, not at the field size's Z {zc:.1f} µm "
                                 "(the chip heights are WDs at that Z)")
 
+    def _ensure_z_cal(self, i: int) -> None:
+        """Before an Exposure: the stage at Z_cal (chip heights are WDs at that Z) – if not, moved there
+        (X / Y stay, as the Column setting does), logged and a ``"notice"`` for the user; the run goes on."""
+        z = self.hw.stage_z()
+        zc = self.z_cal
+        if z is None or zc is None:
+            raise ScheduleError("the stage Z or the field size's Z is not known")
+        if abs(z - zc) <= max(self.tolerance, Z_MATCH_UM):
+            return
+        self._move_z_back(z, zc, f"Step {i + 1}: the stage Z was {z:.1f} µm, not the field size's Z {zc:.1f} µm "
+                                 f"– moved it to {zc:.1f} µm before the Exposure (the chip heights are WDs at that Z).")
+
+    def _move_z_back(self, z: float, z_target: float, text: str) -> None:
+        """The stage Z (at *z*) back to *z_target* (X / Y stay; not limited by the largest Z move), *text*
+        logged and a ``"notice"`` for the user (the run goes on)."""
+        pos = self.hw.read_stage()
+        if pos is None:
+            raise StageError("the stage position could not be read")
+        self.move_stage(pos[0], pos[1], z_target, z_limit=False)
+        self.log(text)
+        self._emit("notice", title="Stage Z", text=text)
+
     def _set_magnification(self, label: str):
         """The magnification to the field size's in force when it differs (e.g. changed while
         focusing by hand); returns the field size."""
@@ -1144,19 +1201,21 @@ class ScheduleRunner:
         meas = fset.current
         if meas.active:
             if not self.measured_pa:
-                raise ScheduleError("no beam current measured yet: run the Field setting (or skip its Beam "
-                                    "current measurement and type the current there)")
+                raise ScheduleError("no beam current measured yet: run the Field setting (or set its Beam "
+                                    "current to Use typed value)")
             self.current_pa = float(self.measured_pa)
             self.log(f"the beam current measured last: {self.current_pa:.4g} pA")
-            if meas.map_current and self.measured_map is not None:
+            if meas.mode == "map" and self.measured_map is not None:
                 self.current_map = self.measured_map
                 self.log(f"the beam current map measured last: {self.current_map.describe()}")
         else:
             self.current_pa = float(meas.current_pa) if meas.current_pa > 0 else None
-        if self.current_map is None and meas.use_saved_map and not (meas.active and meas.map_current):
+        if meas.mode == "saved_map":
             self._use_saved_map("the Field setting's steps skipped")
         if first.beam():
             self.preset = first.beam()
+        if fset.beamcal.mode == "off":
+            self._identity_beamcal(next(k for k, o in enumerate(self.schedule.operations) if o is fset.beamcal), "off")
         cond = self.condition
         bc = self.beamcal(cond)
         if bc is None:
@@ -1196,16 +1255,38 @@ class ScheduleRunner:
                 f"Z {zc:g} µm" + ("" if wd is None else f", WD {wd:g} mm"))
 
     def _beam_current(self, i: int, op: BeamCurrentStep) -> str:
-        """Measure beam current (see the module docstring); *skip*: the typed current."""
+        """The beam current by the step's mode (:data:`~easyebl.litho.schedule.CURRENT_MODES`): typed,
+        measured at the centre, mapped, or measured at the centre with the saved map.  A measurement
+        that fails asks the user: Retry, fall back (the map to the centre's current, the centre to the
+        typed one), or Abort."""
+        self.current_map = None  # a new current: the map (if any) is measured again, or the saved one used
+        typed = lambda: self._typed_current(i, op)  # noqa: E731
+        if op.mode == "typed":
+            return typed()[0]
+        back = ([(f"Use the typed value ({op.current_pa:g} pA) and continue", typed)] if op.current_pa > 0
+                else [])
+        text, cup = self._with_fallback(i, lambda: self._centre_current(i, op), back)
+        if op.mode == "saved_map":
+            text += f"; saved {self._use_saved_map(f'step {i + 1}').describe()}"
+        elif op.mode == "map" and cup is not None:  # (fallen back to the typed value: nothing to map against)
+            m = self._with_fallback(i, lambda: self._map_current(i, op, *cup),
+                                    [("Use the centre current without a map and continue", lambda: None)])
+            if m is not None:
+                text += f"; {m.describe()}"
+            else:
+                text += "; no map (fell back)"
+        return text
+
+    def _typed_current(self, i: int, op: BeamCurrentStep) -> tuple:
+        """The typed current in force: (text, None)."""
+        self.current_pa = float(op.current_pa) if op.current_pa > 0 else None
+        self.log(f"step {i + 1}: the beam current typed: {op.current_pa:g} pA")
+        return f"typed: {op.current_pa:g} pA", None
+
+    def _centre_current(self, i: int, op: BeamCurrentStep) -> tuple:
+        """Measured in the Faraday cup at the field's centre: (text, (stage, cup centre, current A))."""
         from ..hal.picoammeter import format_current
 
-        self.current_map = None  # a new current: the map (if any) is measured again, or the saved one used
-        if op.skip:
-            self.current_pa = float(op.current_pa) if op.current_pa > 0 else None
-            self.log(f"step {i + 1}: beam current not measured: {op.current_pa:g} pA typed")
-            if op.use_saved_map:
-                self._use_saved_map(f"step {i + 1}")
-            return "skipped"
         p = next((q for q in self.positions.values() if q.role == "faraday"), None)
         if p is None:
             raise ScheduleError("the Faraday cup's position is not recorded (Stage positions)")
@@ -1226,21 +1307,16 @@ class ScheduleRunner:
         self.current_pa = a * 1e12
         self.measured_pa = self.current_pa
         self._emit("beam_current", index=i, current_pa=self.current_pa, centre_um=(cx, cy))
-        text = f"{format_current(a)} (cup centre {cx:+.2f}, {cy:+.2f} µm)"
-        if op.map_current:
-            m = self._map_current(i, op, (float(p.x), float(p.y)), (cx, cy), a)
-            text += f"; {m.describe()}"
-        elif op.use_saved_map:
-            text += f"; saved {self._use_saved_map(f'step {i + 1}').describe()}"
-        return text
+        return (f"{format_current(a)} (cup centre {cx:+.2f}, {cy:+.2f} µm)",
+                ((float(p.x), float(p.y)), (cx, cy), a))
 
     def _use_saved_map(self, label: str):
         """The beam current map saved for the field size in force corrects the following Exposures."""
         fs = self.fs_name
         m = self.current_maps.get(fs) if fs else None
         if m is None:
-            raise ScheduleError(f"no beam current map saved for field size {fs or '?'}: map it once (Measure beam "
-                                "current → Map beam current)")
+            raise ScheduleError(f"no beam current map saved for field size {fs or '?'}: measure one (Beam current: "
+                                "Measure beam current map)")
         self.current_map = m
         self.log(f"{label}: the beam current map saved for field size {fs}" + (f" ({m.measured})" if m.measured else "")
                  + f": {m.describe()}")
@@ -1324,19 +1400,41 @@ class ScheduleRunner:
         return m
 
     def _beam_calibrate(self, i: int, op: BeamCalibrationStep) -> str:
+        """The beam calibration by the step's mode (:data:`~easyebl.litho.schedule.BEAMCAL_MODES`): off –
+        the identity; stored – the field size's (nothing done at the sample); measure – a failure asks
+        the user: Retry, Use Off (identity), or Abort."""
+        if op.mode == "off":
+            return self._identity_beamcal(i, "off")
+        if op.mode == "stored":
+            cond = self.condition
+            bc = self.beamcal(cond)
+            if bc is None:
+                raise ScheduleError(f"no beam calibration stored for {cond.describe()}")
+            self.log(f"step {i + 1}: the stored beam calibration for {cond.describe()}: {bc.describe()}")
+            return f"stored: {bc.describe()}"
+        return self._with_fallback(i, lambda: self._measure_beamcal(i, op),
+                                   [("Use Off (identity) and continue", lambda: self._identity_beamcal(i, "fell back"))])
+
+    def _identity_beamcal(self, i: int, why: str) -> str:
+        """The identity (the nominal beam) in force for the field size, this run only (not stored)."""
+        from .beamcal import BeamCalibration
+
+        cond = self.condition
+        self.beamcals = [b for b in self.beamcals if not b.condition.matches(cond, preset=False)] + \
+            [BeamCalibration(condition=cond)]
+        self.log(f"step {i + 1}: beam calibration {why}: the identity (the nominal beam) for {cond.describe()}")
+        return "off: the identity" if why == "off" else "fell back to Off: the identity"
+
+    def _measure_beamcal(self, i: int, op: BeamCalibrationStep) -> str:
+        """Measure: focused by hand on the calibration sample (at the chips' WD when they have heights),
+        the grid imaged and fitted, reviewed."""
         from .beamcal import BeamCalError, measure_beam_calibration
 
         cfg = op.config
         p = self._need_calibration_sample()
         x, y, zc = p.x, p.y, self.z_cal
         self.move_stage(x, y, zc)
-        found = self._manual_focus(i, cfg)  # always: also when a stored calibration is used
-        cond = self.condition
-        if op.reuse:
-            bc = self.beamcal(cond)
-            if bc is not None:
-                self.log(f"step {i + 1}: the stored beam calibration for {cond.describe()}: {bc.describe()}")
-                return f"stored: {bc.describe()}"
+        found = self._manual_focus(i, cfg)
         target = self.target_wd()
         z = zc
         if target is not None:
@@ -1444,23 +1542,37 @@ class ScheduleRunner:
 
     def _ask_focus(self, i: int, cfg, text: str, z_expected: float) -> float:
         """Zoom in (*cfg.focus_magnification*), wait while the user focuses and stigmates by hand,
-        back to the step's magnification; returns the WD in focus.  The stage Z must still be
-        *z_expected*."""
+        back to the step's magnification; returns the WD in focus.  The stage Z should still be
+        *z_expected*: moved (a nudge) – Z back there, a notice, and the focus asked again (at most
+        :data:`Z_NUDGE_TRIES` prompts, then the step fails)."""
         mag = int(cfg.focus_magnification)
-        back = self.magnification
-        self._emit("focus_request", index=i, position=self.cal_position.name, magnification=mag)
-        self.hw.set_magnification(mag)
-        try:
-            ok = self.hw.ask_focus(text)
-        finally:
-            if back is not None:
-                self.field = float(self.hw.set_magnification(back))
-        if not ok:
-            raise RunAborted("focus cancelled")
-        self._check()
-        zr = self.hw.stage_z()
-        if zr is None or abs(zr - z_expected) > max(self.tolerance, Z_MATCH_UM):
-            raise ScheduleError(f"the stage Z changed during the focus ({zr} µm, not {z_expected:.1f} µm)")
+        prompt = text
+        for k in range(1, Z_NUDGE_TRIES + 1):
+            back = self.magnification
+            self._emit("focus_request", index=i, position=self.cal_position.name, magnification=mag)
+            self.hw.set_magnification(mag)
+            try:
+                ok = self.hw.ask_focus(prompt)
+            finally:
+                if back is not None:
+                    self.field = float(self.hw.set_magnification(back))
+            if not ok:
+                raise RunAborted("focus cancelled")
+            self._check()
+            zr = self.hw.stage_z()
+            if zr is None:
+                raise ScheduleError("the stage Z cannot be read after the focus")
+            if abs(zr - z_expected) <= max(self.tolerance, Z_MATCH_UM):
+                break
+            if k == Z_NUDGE_TRIES:
+                raise ScheduleError(f"the stage Z changed during the focus {k} times in a row (last {zr:.1f} µm, "
+                                    f"not {z_expected:.1f} µm): is the stage drifting?")
+            # moved (a nudge): Z back, the focus found at the wrong height discarded – focused again
+            self._move_z_back(zr, z_expected, f"Step {i + 1}: the stage Z moved to {zr:.1f} µm during the focus – "
+                                              f"moved it back to {z_expected:.1f} µm; focus again (the last focus "
+                                              "was at the wrong height).")
+            prompt = (f"The stage Z had moved to {zr:.1f} µm: it is back at {z_expected:.1f} µm and that focus "
+                      f"is discarded – focus and stigmate again.\n\n{text}")
         wd = self._wd()
         if wd is None:
             raise ScheduleError("the working distance cannot be read after the focus")
@@ -1473,7 +1585,12 @@ class ScheduleRunner:
         """Zoom in on the calibration sample at Z_cal and wait while the user focuses and stigmates
         by hand; returns the WD in focus."""
         p = self.cal_position
-        self._check_z_cal()
+        z, zc = self.hw.stage_z(), self.z_cal
+        if z is None or zc is None:
+            raise ScheduleError("the stage Z or the field size's Z is not known")
+        if abs(z - zc) > max(self.tolerance, Z_MATCH_UM):
+            self._move_z_back(z, zc, f"Step {i + 1}: the stage Z was {z:.1f} µm, not the field size's Z {zc:.1f} "
+                                     f"µm – moved it to {zc:.1f} µm before the focus on the calibration grid.")
         self.log(f"step {i + 1}: ×{int(cfg.focus_magnification):g} on {p.name!r}: focus and stigmate by hand")
         wd = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on the calibration grid ({p.name}, "
                                      f"×{int(cfg.focus_magnification):,}) – then Continue.\n\nDo not move the "
@@ -1621,7 +1738,7 @@ class ScheduleRunner:
         w = chip.height.problem()
         if w:
             raise ScheduleError(f"chip {chip.name}: {w}")
-        self._check_z_cal()
+        self._ensure_z_cal(i)
         cond = self.condition
         b, calibrated = self.stage_to_beam(cond)
         bc = self.beamcal(cond)
@@ -1639,8 +1756,7 @@ class ScheduleRunner:
             params = None  # nothing is written
         else:
             if not self.current_pa or self.current_pa <= 0:
-                raise ScheduleError("no beam current: measure it (Measure beam current) or type it in a skipped "
-                                    "Measure beam current step")
+                raise ScheduleError("no beam current: measure it or type it (the Field setting's Beam current)")
             params = params_for_dose(op.dose_uC_cm2, op.step_nm * 1e-3, self.current_pa * 1e-12,
                                      self.schedule.settings, settings.rate, settings.min_point_samples,
                                      getattr(op, "order", None))

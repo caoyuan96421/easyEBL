@@ -105,7 +105,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     tab.select(1)  # a Field setting's step: its row – the three steps in their groups
     assert not tab.b_del.isEnabled() and not tab.b_up.isEnabled() and tab.editor.title.text().startswith("Field setting")
     assert [b.title() for b in tab.editor.body.findChildren(QtWidgets.QGroupBox)][:3] == [
-        "Beam setting", "Beam calibration", "Beam current measurement"]
+        "Beam setting", "Beam calibration", "Beam current"]
 
     assert win.open_schedule(demo["schedule"])
     assert len(win.schedule) == 4 and "(9 fields)" in tab.row_text(3) and tab.row_text(0) == "Field setting: 250 µm"
@@ -153,8 +153,8 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     # run the demo (a stored beam calibration): the field size, WD0; the Exposure with Global Align (confirmed) +
     # Local markers; the stage moves in X, Y only, the focus to the chip's WD2; parked at the Faraday cup
     assert win.open_schedule(demo["schedule"])
-    win.schedule[1].reuse = True
-    win.schedule[2].skip, win.schedule[2].current_pa = True, 100.0  # no Faraday cup here: the typed current
+    win.schedule[1].mode = "stored"
+    win.schedule[2].mode, win.schedule[2].current_pa = "typed", 100.0  # no Faraday cup here: the typed current
     _stored_beamcal(win)
     _typed_fieldcal(win.settings, win.axes)
     win.replan()
@@ -164,7 +164,7 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     win.hw.calls.clear()
     assert win.run(confirm=False), win.run_problems(0)
     assert win.wait(30)
-    assert tab.states == ["done", "done", "skipped", "done"], win.log_box.toPlainText()
+    assert tab.states == ["done", "done", "done", "done"], win.log_box.toPlainText()
     assert len(win.hw.exposures) == 9 and "9 of 9 field(s) exposed" in tab._item_of_step(3).toolTip(0)
     # the written pattern: every field filled solid
     v = win.view
@@ -202,8 +202,9 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     win.replan()
     win.replan()
     calls = win.hw.calls
-    assert calls[:2] == [("prepare",), ("move", 2000.0, 2000.0, ZC)] and ("wd", 11.3) in calls  # ×500, Z_cal, WD
-    assert ("focus", 10000.0) in calls  # kept; then on the calibration sample focused by hand (a stored beam cal.)
+    assert calls[0] == ("prepare",) and ("wd", 11.3) in calls  # ×500 already, Z_cal, WD
+    assert ("move", 2000.0, 2000.0, ZC) not in calls and not any(c[0] == "focus" for c in calls)  # Use stored: not
+    # at the calibration sample, no focus by hand
     assert all(len(c) == 3 or c[3] == ZC for c in calls if c[0] == "move") and win.hw.z == ZC  # Z stays at Z_cal
     assert calls[-1] == ("move", 4700.0, 5000.0, ZC)  # parked: the Faraday cup, at Z_cal (the focus stays)
     assert len(win.hw.measurements) == 4 + 8  # the Global Align markers twice, 8 Local markers
@@ -273,21 +274,29 @@ def test_editor_types_chips_and_warnings(win, demo):
     t0 = ed.image_time.text()
     sc.setCurrentIndex(sc.findData("Slow 3"))
     assert win.schedule[1].config.speed == "Slow 3" and ed.image_time.text() != t0
-    assert "None stored for field size 250 µm: the step measures" in ed.stored.text()
-    boxes = {b.text(): b for b in ed.findChildren(QtWidgets.QCheckBox)}
-    boxes["Use a stored calibration of the field size (else measure)"].setChecked(True)
-    assert win.schedule[1].reuse
-    _stored_beamcal(win)  # stored with its field size: the step reuses it
+    assert "None stored for field size 250 µm: the step measures one" in ed.stored.text()
+    # its mode: Off (identity) / Measure / Use stored – the measuring settings shown with Measure only
+    mc = ed.mode_combo
+    assert [mc.itemText(k) for k in range(mc.count())] == ["Off (identity)", "Measure", "Use stored"]
+    assert mc.currentData() == "measure" and ed.focus_tries.isVisibleTo(ed)
+    mc.setCurrentIndex(mc.findData("stored"))
+    assert win.schedule[1].mode == "stored" and not ed.focus_tries.isVisibleTo(ed)
+    assert "the run will not start" in ed.stored.text()
+    assert any("no beam calibration stored" in w for i, w in win.validate() if i == 1)
+    _stored_beamcal(win)  # stored with its field size: the step uses it
     win.settings.set_beamcal(BeamCalibration(sx=1.01, condition=Condition(500.0, None, WD0, "500 µm")))  # not this
     win.replan()
     ed = tab.editor.subs["beamcal"]
     assert "Stored for field size 250 µm" in ed.stored.text() and "used, nothing measured" in ed.stored.text()
-    ed.switch.setChecked(False)  # not calibrated: the stored one
-    assert not win.schedule[1].enabled and "used, nothing measured" in ed.stored.text()
-    # its Beam current measurement: the current typed also when not measured
+    assert not any("no beam calibration stored" in w for i, w in win.validate() if i == 1)
+    ed.mode_combo.setCurrentIndex(ed.mode_combo.findData("off"))
+    assert win.schedule[1].mode == "off" and "identity" in ed.stored.text()
+    ed.mode_combo.setCurrentIndex(ed.mode_combo.findData("stored"))
+    # its Beam current: the typed value always shown; the cup's settings only when measuring
     cur = tab.editor.subs["current"]
-    cur.switch.setChecked(False)
-    assert win.schedule[2].skip and cur.current_field.isEnabled() and not cur.cup_width.isEnabled()
+    cur.mode_combo.setCurrentIndex(cur.mode_combo.findData("typed"))
+    assert win.schedule[2].mode == "typed" and cur.current_field.isVisibleTo(cur)
+    assert not cur.cup_width.isVisibleTo(cur)
     # every label of the settings starts with a capital
     texts = [w.text() for w in tab.editor.findChildren(QtWidgets.QLabel) if w.text()]
     texts += [w.text() for w in tab.editor.findChildren(QtWidgets.QCheckBox)]
@@ -490,7 +499,7 @@ def _beam_schedule(win):
     """The fixed steps at field size "100 µm" (×1200: 83 µm on the simulator), 800 px."""
     s = Schedule.from_ops([ColumnSetting(field_size="100 µm")])
     s[1].config = BeamCalConfig(pixels=800)
-    s[2].skip = True  # no Faraday cup on the simulator here
+    s[2].mode = "typed"  # no Faraday cup on the simulator here
     st = win.settings
     st.set_field_sizes([FieldSize("100 µm", 1200, WD0)] + [f for f in st.field_sizes if f.name != "100 µm"])
     win.set_schedule(s)  # Z_cal = ZC
@@ -515,7 +524,7 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     bc = win.beamcal()
     assert bc is not None and bc.sx == pytest.approx(1.002, abs=3e-5) and bc.sy == pytest.approx(0.999, abs=3e-5)
     assert bc.condition.field_size == "100 µm" and len(LithoSettings.load(win.settings.path).beamcals) == 1  # saved
-    assert win.tab_schedule.states == ["done", "done", "skipped"], win.log_box.toPlainText()
+    assert win.tab_schedule.states == ["done", "done", "done"], win.log_box.toPlainText()
     win._update_status()
     assert _detail(win, "Beam calibration").startswith("Beam calibration: sx") and _detail(win, "WD") == "WD 11.000 mm"
     # now the schedule may run from a step after the fixed ones
@@ -1635,13 +1644,13 @@ def test_litho_runs_on_the_simulated_backend(ui, qtbot, demo):
     s = Schedule.from_ops([ColumnSetting(preset="test", field_size="t"),
                   Exposure(chip="A", path=gds, layers=[1], dose_uC_cm2=0.08, step_nm=500.0)],
                  chips=[Chip("A", (300.0, 400.0), ChipHeight("constant", wd, z_um=z))])  # 0.08 µC/cm² · (0.5 µm)² / 200 pA = 1 µs
-    s[1].reuse = True
-    s[2].skip, s[2].current_pa = True, 200.0  # the typed 200 pA
+    s[1].mode = "stored"
+    s[2].mode, s[2].current_pa = "typed", 200.0  # the typed 200 pA
     w.settings.set_position("Faraday cup", x + 500.0, y)  # parked there when the run is done
     w.set_schedule(s)
     assert w.run(confirm=False)
     qtbot.waitUntil(lambda: w.runner is None, timeout=180000)
-    assert w.tab_schedule.states == ["done", "done", "skipped", "done"], w.log_box.toPlainText()
+    assert w.tab_schedule.states == ["done", "done", "done", "done"], w.log_box.toPlainText()
     assert mic.sem.magnification() == 900
     assert w.hw.stage_position() == pytest.approx((x + 500.0, y), abs=1.0)  # parked at the Faraday cup
     assert w.hw.move_dialogs >= 9 and w.hw.move_dialog is None
@@ -1889,7 +1898,7 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     assert win.measured_pa is None and win.measured_map is None and not tab.b_clear_current.isEnabled()
     assert tab.row_text(2, 1) == "100 pA (ref.)" and tab.row_text(3, 1) == "300 µC/cm² · 12 µs · 20 nm"
     assert not any("no beam current" in w for i, w in win.validate() if i == 3)
-    # the Field setting's Beam current measurement group
+    # the Field setting's Beam current group
     tab.select(2)
     assert tab.editor.title.text() == "Field setting: 250 µm"
     cur = tab.editor.subs["current"]
@@ -1899,34 +1908,40 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     assert win.schedule[2].view_um == 40.0
     cw.setValue(0.0)
     assert win.schedule[2].view_um is None
-    # Map beam current: off by default; on, a 4 × 4 grid over 80 % of the field
-    mg = cur.map_group
-    assert not mg.isChecked() and not win.schedule[2].map_current
-    mg.setChecked(True)
+    # the mode: Measure at centre by default; Measure beam current map shows the map's settings (a 4 × 4 grid
+    # over 80 % of the field)
+    from easyebl.litho.schedule import CURRENT_MODES
+
+    mg, mc = cur.map_group, cur.mode_combo
+    assert [mc.itemText(k) for k in range(mc.count())] == list(CURRENT_MODES.values())
+    assert mc.itemText(3) == "Use saved map and measure at centre"
+    assert mc.currentData() == "centre" and not mg.isVisibleTo(cur) and cw.isVisibleTo(cur)
+    mc.setCurrentIndex(mc.findData("map"))
+    assert mg.isVisibleTo(cur)
     cur.map_nx.setValue(5)
     cur.map_extent.setValue(60.0)
     op = win.schedule[2]
-    assert op.map_current and op.map_n == (5, 4) and op.map_extent == pytest.approx(0.6) and "mapped 5×4" in op.summary()
+    assert op.mode == "map" and op.map_n == (5, 4) and op.map_extent == pytest.approx(0.6) and "mapped 5×4" in op.summary()
     assert Schedule.from_dict(win.schedule.to_dict())[2].map_n == (5, 4)
     from easyebl.litho.currentmap import CurrentMap
 
     win.sig.event.emit("beam_current", {"current_pa": 200.0, "index": 2, "centre_um": (0.0, 0.0)})
     win.sig.event.emit("beam_current_map", {"index": 2, "current_map": CurrentMap([[0, 0], [40, 0]], [1.0, 0.95], 200.0)})
     qtbot.waitUntil(lambda: tab.row_text(2, 1) == "200 pA, map -5.0…+0.0 %")
-    mg.setChecked(False)
+    mc.setCurrentIndex(mc.findData("centre"))
+    assert not mg.isVisibleTo(cur)
     win.measured_pa = win.measured_map = None
-    # Use saved beam current map: none saved for the field size – an error in the plan; saved – fine
+    # Use saved map and measure at centre: none saved for the field size – an error in the plan; saved – fine
     win.settings.current_maps.pop(win.schedule.field_size, None)
-    cur.use_saved_map.setChecked(True)
-    assert win.schedule[2].use_saved_map and "the saved current map" in win.schedule[2].summary()
+    mc.setCurrentIndex(mc.findData("saved_map"))
+    assert win.schedule[2].mode == "saved_map" and "the saved current map" in win.schedule[2].summary()
     assert any("no beam current map saved" in w for i, w in win.validate() if i == 2)
     win.settings.current_maps[win.schedule.field_size] = CurrentMap([[0, 0]], [1.0])
     assert not any("no beam current map saved" in w for i, w in win.validate() if i == 2)
-    cur.use_saved_map.setChecked(False)
     win.settings.current_maps.pop(win.schedule.field_size, None)
-    # not measured: the typed current (still editable); none → the Exposure cannot run
-    cur.switch.setChecked(False)
-    assert win.schedule[2].skip and cur.current_field.isEnabled() and not cw.isEnabled()
+    # Use typed value: the typed current; none → the Exposure cannot run
+    mc.setCurrentIndex(mc.findData("typed"))
+    assert win.schedule[2].mode == "typed" and cur.current_field.isVisibleTo(cur) and not cw.isVisibleTo(cur)
     assert not any("no beam current" in w for i, w in win.validate() if i == 3)  # the typed 100 pA
     assert tab.row_text(2, 1) == "100 pA"
     cur.current_field.setValue(0.0)
@@ -1945,10 +1960,10 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     dose.setValue(150.0)
     assert win.schedule[3].dose_uC_cm2 == 150.0 and "Dwell 6 µs/point" in tab.editor.readout.text()
     assert not any("no beam current" in w for i, w in win.validate() if i == 3)
-    # another Field setting has a Beam current measurement of its own (measured, 100 pA the reference)
+    # another Field setting has a Beam current of its own (Measure at centre, 100 pA the reference)
     tab.add_field()
     f2 = win.schedule.fields[1]
-    assert isinstance(f2.current, BeamCurrentStep) and not f2.current.skip and f2.current.current_pa == 100.0
+    assert isinstance(f2.current, BeamCurrentStep) and f2.current.mode == "centre" and f2.current.current_pa == 100.0
 
 
 def test_the_exposure_array(win, tmp_path, qtbot):
@@ -1966,7 +1981,7 @@ def test_the_exposure_array(win, tmp_path, qtbot):
     lib.write_gds(path)
     s = Schedule.from_ops([ColumnSetting(field_size="250 µm"),
                   Exposure(chip="A", path=path, dose_uC_cm2=300.0, step_nm=20.0)], chips=[Chip("A", ORIGIN, _focus())])
-    s[2].skip, s[2].current_pa = True, 100.0
+    s[2].mode, s[2].current_pa = "typed", 100.0
     win.set_schedule(s)
     tab = win.tab_schedule
     tab.select(3)
@@ -2197,8 +2212,8 @@ def test_a_runs_calculations_show_a_progress_dialog_with_abort(win, demo, monkey
 
     monkeypatch.setattr(wmod, "BUSY_DELAY_MS", 0)
     assert win.open_schedule(demo["schedule"])
-    win.schedule[1].reuse = True
-    win.schedule[2].skip, win.schedule[2].current_pa = True, 100.0
+    win.schedule[1].mode = "stored"
+    win.schedule[2].mode, win.schedule[2].current_pa = "typed", 100.0
     _stored_beamcal(win)
     _typed_fieldcal(win.settings, win.axes)
     _set_height(win, "Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC))
@@ -2237,3 +2252,15 @@ def test_a_runs_calculations_show_a_progress_dialog_with_abort(win, demo, monkey
     assert win.run(3, confirm=False), win.run_problems(3)
     assert win.wait(30) and win.tab_schedule.states[3] == "aborted" and len(win.hw.exposures) == n0
     assert win.busy_dialog is None
+
+
+def test_a_runs_notice_is_an_information_box_that_does_not_block(win, qtbot):
+    """A run's "notice" (e.g. the stage Z moved to the field size's Z): an information box, not modal."""
+    text = "Step 4: the stage Z was 11120.0 µm, not the field size's Z 11000.0 µm – moved it to 11000.0 µm"
+    win.sig.event.emit("notice", {"title": "Stage Z", "text": text})
+    qtbot.waitUntil(lambda: len(win.notices) == 1 and win.notices[0].isVisible())
+    box = win.notices[0]
+    assert box.windowTitle() == "Stage Z" and box.text() == text
+    assert box.windowModality() == QtCore.Qt.NonModal
+    box.button(QtWidgets.QMessageBox.Ok).click()
+    qtbot.waitUntil(lambda: not win.notices)

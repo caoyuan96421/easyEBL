@@ -385,6 +385,9 @@ class BackendHardware(LithoHardware):
             if "retry" in report.choices:
                 buttons["retry"] = box.addButton("Resync and retry" if report.link else "Retry",
                                                  QtWidgets.QMessageBox.AcceptRole)
+            if "fallback" in report.choices:
+                buttons["fallback"] = box.addButton(report.fallback or "Fall back and continue",
+                                                    QtWidgets.QMessageBox.AcceptRole)
             if "ignore" in report.choices:
                 buttons["ignore"] = box.addButton("Ignore and continue", QtWidgets.QMessageBox.DestructiveRole)
             if "abort" in report.choices:

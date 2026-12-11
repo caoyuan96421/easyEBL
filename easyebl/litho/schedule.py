@@ -51,7 +51,7 @@ from .gds import GdsFile, dose_summary, dose_warnings, load_library, pattern_fro
 from .geometry import Dot, Pattern, Polyline, Shapes, as_shapes, clip_pattern, rectangle
 from .height import ChipHeight
 
-__all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
+__all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "BEAMCAL_MODES", "CURRENT_MODES", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
            "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
            "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration",
@@ -424,51 +424,76 @@ class _CalibrationStep(Operation):
         return op
 
 
+#: the Beam calibration step's modes: mode → label
+BEAMCAL_MODES = {
+    "off": "Off (identity)",
+    "measure": "Measure",
+    "stored": "Use stored",
+}
+
+
 @dataclass
 class BeamCalibrationStep(_CalibrationStep):
-    """Beam calibration: one image of the calibration grid on the calibration sample (at Z_cal,
-    focused by hand), fitted (:mod:`easyebl.litho.beamcal`); valid for the field
-    size (at any WD)."""
+    """Beam calibration (*mode*: :data:`BEAMCAL_MODES`): ``measure`` – one image of the calibration
+    grid on the calibration sample (at Z_cal, focused by hand), fitted (:mod:`easyebl.litho.beamcal`;
+    failed: the user may fall back to ``off``); ``stored`` – the calibration stored for the field size
+    (none stored: the run does not start); ``off`` – the identity (the nominal beam: scale 1, no shear,
+    no distortion).  Valid for the field size (at any WD)."""
 
     TYPE: ClassVar[str] = "beam_calibration"
     TITLE: ClassVar[str] = "Beam calibration"
     CONFIG: ClassVar[type] = BeamCalConfig
     config: BeamCalConfig = field(default_factory=BeamCalConfig)
-    reuse: bool = False  # use a stored beam calibration of the field size (else measure)
+    mode: str = "measure"
+
+    def __post_init__(self):
+        if self.mode not in BEAMCAL_MODES:
+            raise ScheduleError(f"beam calibration mode must be one of {', '.join(BEAMCAL_MODES)} (not {self.mode!r})")
 
     def summary(self) -> str:
-        return "on the calibration sample" + (", stored one if there is" if self.reuse else "")
+        return {"off": "off: the identity", "measure": "measured on the calibration sample",
+                "stored": "the stored one of the field size"}[self.mode]
+
+
+#: the Beam current step's modes: mode → label
+CURRENT_MODES = {
+    "typed": "Use typed value",
+    "centre": "Measure at centre",
+    "map": "Measure beam current map",
+    "saved_map": "Use saved map and measure at centre",
+}
 
 
 @dataclass
 class BeamCurrentStep(Operation):
-    """Measure beam current: the stage to the Faraday cup's X / Y (Z is not moved: slightly out of
-    focus is fine), one image to find the cup's centre, the beam parked there, the picoammeter read.
-    The following Exposures calculate their dwell from that current.  *current_pa* is always typed:
-    the reference current the following Exposures' dwell and exposure time are planned with until the
-    step has measured one (at run time the measured current is used); *skip*: not measured – the typed
-    current is used.  A Field setting (another field size and beam) forgets the current in force."""
+    """The beam current the following Exposures calculate their dwell from (*mode*:
+    :data:`CURRENT_MODES`): ``typed`` – *current_pa*; ``centre`` – measured: the stage to the
+    Faraday cup's X / Y (Z is not moved: slightly out of focus is fine), one image to find the cup's
+    centre, the beam parked there, the picoammeter read; ``map`` – measured at the centre, then mapped
+    across the field (saved for the field size); ``saved_map`` – measured at the centre, the map saved
+    for the field size correcting the dwell (none saved: the run does not start).  A measurement that
+    fails may fall back (the user's choice): the map to the centre's current, the centre to the typed
+    one.  *current_pa* is always typed: the reference the Exposures are planned with until the step
+    has measured one.  A Field setting (another field size and beam) forgets the current in force."""
 
     TYPE: ClassVar[str] = "beam_current"
-    TITLE: ClassVar[str] = "Beam current measurement"
-    skip: bool = False
+    TITLE: ClassVar[str] = "Beam current"
+    mode: str = "centre"
     current_pa: float = 100.0  # the typed (reference) beam current, pA; 0: not set
     view_um: float | None = None  # width of the image the cup is found in (None: the full field)
     pixels: int = 256
     settle_s: float = 0.5  # beam parked in the cup before reading
     samples: int = 5  # readings averaged
-    #: Map beam current: the cup moved by the stage to an nx × ny grid of the field (the outer points
-    #: *map_extent* of the field apart), a full-field image of *map_pixels* finds it at each (else a
-    #: click), the current read there; the following Exposures' dwell is corrected by the map
-    map_current: bool = False
-    #: not mapped: the map saved for the schedule's field size (from an earlier Map beam current) corrects
-    #: the following Exposures' dwell
-    use_saved_map: bool = False
+    #: ``map``: the cup moved by the stage to an nx × ny grid of the field (the outer points *map_extent*
+    #: of the field apart), a full-field image of *map_pixels* finds it at each (else a click), the
+    #: current read there; the following Exposures' dwell is corrected by the map
     map_n: tuple = (4, 4)
     map_extent: float = 0.8
     map_pixels: int = 512
 
     def __post_init__(self):
+        if self.mode not in CURRENT_MODES:
+            raise ScheduleError(f"beam current mode must be one of {', '.join(CURRENT_MODES)} (not {self.mode!r})")
         if self.view_um is not None and not float(self.view_um) > 0:
             self.view_um = None
         self.map_n = (int(self.map_n[0]), int(self.map_n[1]))
@@ -485,14 +510,19 @@ class BeamCurrentStep(Operation):
 
     @property
     def active(self) -> bool:
-        return self.enabled and not self.skip
+        """The current is measured (in the Faraday cup)."""
+        return self.mode != "typed"
+
+    @property
+    def maps(self) -> bool:
+        """A map corrects the dwell: measured (``map``) or saved (``saved_map``)."""
+        return self.mode in ("map", "saved_map")
 
     def summary(self) -> str:
-        if self.skip:
-            return ((f"skipped: {self.current_pa:g} pA" if self.current_pa else "skipped: no current set")
-                    + (", the saved current map" if self.use_saved_map else ""))
-        return ("in the Faraday cup" + (f", mapped {self.map_n[0]}×{self.map_n[1]}" if self.map_current else
-                                        ", the saved current map" if self.use_saved_map else "")
+        if self.mode == "typed":
+            return f"typed: {self.current_pa:g} pA" if self.current_pa else "typed: no current set"
+        return ({"centre": "in the Faraday cup", "map": f"in the Faraday cup, mapped {self.map_n[0]}×{self.map_n[1]}",
+                 "saved_map": "in the Faraday cup, the saved current map"}[self.mode]
                 + (f" (reference {self.current_pa:g} pA)" if self.current_pa else ""))
 
 
@@ -626,7 +656,8 @@ class FieldSetting:
 
     def __post_init__(self):
         self.column.enabled = True  # (Beam setting on / off: column.set_beam)
-        self.current.enabled = True  # (measured or not: current.skip)
+        self.beamcal.enabled = True  # (its mode says what it does)
+        self.current.enabled = True
 
     @property
     def field_size(self) -> str:
@@ -1048,6 +1079,7 @@ class Schedule:
                 self.fields.append(FieldSetting(op))
             elif isinstance(op, BeamCalibrationStep):
                 last.beamcal = op
+                op.enabled = True
             elif isinstance(op, BeamCurrentStep):
                 last.current = op
                 op.enabled = True
@@ -1434,6 +1466,10 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
         if i < start:  # not run: the Field setting's steps assumed in force
             if isinstance(op, ColumnSetting):
                 preset = op.beam() or preset
+            elif isinstance(op, BeamCalibrationStep) and op.mode == "off":
+                from .beamcal import BeamCalibration
+
+                beams.append(BeamCalibration(condition=Condition(mag, preset, None, fs.name if fs is not None else None)))
             cur, measured = _current_after(op, i, cur, measured)
             continue
         if not op.enabled and not isinstance(op, (ColumnSetting, BeamCurrentStep)):
@@ -1456,22 +1492,32 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                 if w:
                     sp.warnings.append(w)
             elif isinstance(op, BeamCalibrationStep):
-                w = calibration_problem(cal_pos)
-                if w and not (op.reuse and find_beamcal(beams, cond) is not None):
-                    sp.warnings.append(w)
-                if op.reuse and find_beamcal(beams, cond) is not None:
+                if op.mode == "measure":
+                    w = calibration_problem(cal_pos)
+                    if w:
+                        sp.warnings.append(w)
+                    beam_measured.append(cond)
+                elif op.mode == "stored":
                     sp.beamcal = find_beamcal(beams, cond)
-                beam_measured.append(cond)
+                    if sp.beamcal is None:
+                        e = (f"no beam calibration stored for field size {fs_name or '?'}: measure one (Beam "
+                             "calibration: Measure) or type it (Field sizes…)")
+                        sp.errors.append(e)
+                        sp.warnings.append("ERROR: " + e)
+                else:  # off: the identity in force for the Field setting's Exposures
+                    from .beamcal import BeamCalibration
+
+                    sp.beamcal = BeamCalibration(condition=cond)
+                    beams.append(sp.beamcal)
             elif isinstance(op, BeamCurrentStep):
                 if op.active:
                     w = faraday_problem(positions)
                     if w:
                         sp.errors.append(w)
                         sp.warnings.append("ERROR: " + w)
-                if (op.use_saved_map and not (op.active and op.map_current) and current_maps is not None
-                        and fs_name not in current_maps):
-                    e = (f"no beam current map saved for field size {fs_name or '?'}: map it once "
-                         "(Map beam current)")
+                if op.mode == "saved_map" and current_maps is not None and fs_name not in current_maps:
+                    e = (f"no beam current map saved for field size {fs_name or '?'}: measure one (Beam current: "
+                         "Measure beam current map)")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 cur, measured = _current_after(op, i, cur, measured)
@@ -1487,8 +1533,8 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 if bc is None and not any(c.matches(cond, False) for c in beam_measured):
-                    e = (f"no beam calibration for {cond.describe()}: turn on its Field setting's Beam calibration "
-                         "or type it (Field sizes…)")
+                    e = (f"no beam calibration for {cond.describe()}: set its Field setting's Beam calibration to "
+                         "Measure (or Off), or type one (Field sizes…)")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 if op.array and not op.alignment_only and op.array_dose_factors()[0] < 0:
