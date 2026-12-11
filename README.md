@@ -935,8 +935,11 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
     within one field size: a dummy **Field 0** centred on them (drawn and labelled on the plot) is
     aligned first and nothing written there, then every field in cell-name order (with its Local
     marker, or no further alignment); wider than a field: an error, the schedule does not run.
-    Cell-name order compares numbers as numbers (Field_2 before Field_10).  They are measured twice (1 → 2 → 1 → 2), the second pass predicted from the
-    first, and the two passes must agree within the *alignment tolerance* (default 0.5 µm; the
+    Cell-name order compares numbers as numbers (Field_2 before Field_10).  They are measured twice (1 → 2 → 1 → 2).  The
+    first pass predicts each marker from the ones before it: marker 1 from the chip's map, marker 2
+    shifted by how far marker 1 was off, marker 3 with the rotation and scale of the first two, marker 4
+    with the full affine of the first three – so the later ones are nearly where predicted.  The second
+    pass is predicted from the whole first pass (an independent check), and the two passes must agree within the *alignment tolerance* (default 0.5 µm; the
     mean is used) – else *Repeat* (one more pass, predicted from the last and compared with it;
     nothing starts over), *Continue anyway* (an override) or *Abort*; **Local
     markers**, assigned automatically to fields whose field of view holds them, at most one per

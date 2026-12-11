@@ -1536,3 +1536,31 @@ def test_use_stored_without_one_stops_the_run_before_it_starts(frac_gds):
     s[1].mode = "off"  # the identity in force: the Exposure is planned with it, nothing stored needed
     ps = plan(s, 1e5, positions=POS, field_sizes=SIZES, calibration=kw["calibration"], beamcals=[])
     assert not ps[1].errors and ps[1].beamcal.is_identity and not ps[N_FIXED].errors
+
+
+def test_global_align_predicts_each_marker_from_the_ones_before(demo):
+    """The first pass one marker at a time: after one the shift, after two the rotation and scale, after
+    three the full affine – each prediction closer; the confirmation pass from the whole first pass."""
+    from easyebl.litho.demo import MARK
+
+    marks = [(-MARK, -MARK), (MARK, MARK), (MARK, -MARK), (-MARK, MARK)]
+    s = _schedule(Exposure(chip="C", global_align=True, global_markers=marks), fs="250 µm",
+                  chips=[Chip("C", ORIGIN)])
+    sample = np.array([[1.002, 0.003], [0.0, 0.998]]) @ _rot(0.4)  # rotated, scaled, sheared …
+    # … about a point 2.5 mm away: the chip also off by ≈ 17 µm
+    hw = SimulatedHardware(sample, **{**DEMO_HW, "pivot": (ORIGIN[0] - 2000.0, ORIGIN[1] - 1500.0)})
+    kw = _calibrated(mag=500, fs="250 µm")
+    kw["field_sizes"] = None
+    log = []
+    r = ScheduleRunner(s, hw, on_event=lambda k, d: log.append(d.get("text", "")), **kw)
+    assert r.run(N_FIXED) == "done" and len(hw.measurements) == 8  # 4 markers, twice
+    off = [float(np.hypot(*(np.asarray(m) - req.predicted_xcs))) for req, m in hw.measurements]
+    first, confirm = off[:4], off[4:]
+    assert first[0] > 10.0  # the nominal map: well off
+    assert first[1] < 0.05 * first[0] and first[2] < first[1] and first[3] < 1e-6, first  # each closer (3: the
+    # shear is left – 2 markers fit rotation and uniform scale)
+    assert max(confirm) < 1e-6
+    assert sum("Global Align, global marker" in t for t in log) == 4  # a line per marker of the first pass
+    g = r.chips["C"]
+    np.testing.assert_allclose(g.to_scs(np.array(marks)), hw.true_position(Chip("C", ORIGIN).nominal(hw.axes)
+                                                                             .to_scs(np.array(marks))), atol=1e-6)

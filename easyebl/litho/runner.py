@@ -1670,16 +1670,34 @@ class ScheduleRunner:
         self.log(f"step {i + 1}: {kind} – markers off the prediction by {dev} µm (stage)")
         return scs
 
+    def _measure_progressive(self, i: int, op: Exposure, marks: list, g: ChipTransform, nominal: ChipTransform,
+                             stage, b, bc, kind: str) -> np.ndarray:
+        """:meth:`_measure` one marker at a time, each predicted from the markers measured so far: the
+        first from *g*; after one, *g* shifted by how far it was off; after two, the shift, rotation
+        and uniform scale; after three, the full affine (:func:`fit_chip`)."""
+        ccs = np.array([m for _, m in marks], float).reshape(-1, 2)
+        got: list = []
+        now = g
+        for j, (name, m) in enumerate(marks):
+            if j == 1:
+                now = g.copy()
+                now.offset = g.offset + (got[0] - g.to_scs(ccs[0]))
+            elif j >= 2:
+                now, _ = fit_chip(ccs[:j], np.array(got), self.axes)
+            got.append(self._measure(i, op, [(name, m)], now, nominal, stage, b, bc, f"{kind}, {name}")[0])
+        return np.array(got)
+
     def _global_align(self, i: int, op: Exposure, g: ChipTransform, nominal: ChipTransform, stage, b, bc):
-        """Global Align, confirmed: every marker measured, then all again (1 → 2 → 1 → 2), each
-        pass predicted from the one before.  The last two passes must agree within the Exposure's
+        """Global Align, confirmed: every marker measured – the first pass one at a time, each
+        predicted from the markers before it (:meth:`_measure_progressive`) – then all again
+        (1 → 2 → 1 → 2), each later pass predicted from the one before.  The last two passes must agree within the Exposure's
         alignment tolerance, else ``ask_alignment``: repeat (one more pass, predicted from the last,
         compared with it – nothing starts over) / continue (an override) / abort.  Returns the chip
         map fitted to the mean of the last two passes."""
         ccs = np.asarray(op.global_markers, float)
         marks = [(f"global marker {j + 1}", m) for j, m in enumerate(op.global_markers)]
         tol = float(op.align_tolerance_um)
-        prev = self._measure(i, op, marks, g, nominal, stage, b, bc, "Global Align")
+        prev = self._measure_progressive(i, op, marks, g, nominal, stage, b, bc, "Global Align")
         n_pass = 1
         while True:
             g_prev, _ = fit_chip(ccs, prev, self.axes)
