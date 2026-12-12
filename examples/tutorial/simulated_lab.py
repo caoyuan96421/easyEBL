@@ -16,6 +16,10 @@ What is on the simulated holder (stage coordinates, µm):
 * the **sample chip**: alignment markers (the squares of the design's marker layer) under resist,
   placed a few µm and a few mrad away from where the schedule expects them.
 
+**The SEM's knobs** – focus, stigmator, magnification, contrast, brightness – are a floating panel like the
+S-3000N's manual controller (:mod:`sem_panel`; *Tutorial → SEM manual controller*).  The image brightness
+follows the beam current, the contrast and the brightness, as on the instrument.
+
 The beam current follows the condenser (beam coarse 50: about 300 pA, 77: about 5 nA).  What is
 written is kept as a dose map in chip coordinates (:attr:`Lab.written`), and :meth:`Lab.develop`
 (*Tutorial → Develop the chip*) turns it into a developed pattern with a *simple* proximity model – an illustration, not a
@@ -33,8 +37,9 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _p in (str(ROOT), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 DEFAULT_GDS = HERE / "Chip_prime_contact_test_small.gds"
 MARKER_LAYER = 1
@@ -181,7 +186,8 @@ class Lab:
             out = self._cup(s - np.asarray(CUP_XY)[:, None])
         else:
             out = self._chip(self.g_inv @ (s - self.chip0[:, None]))
-        return out.reshape(np.shape(x_um))
+        gain = self.current_a() / 303e-12 * math.exp((self._sem("CONT", 2324) - 2324) / 227.0)
+        return (out * gain + (self._sem("BRT", 1717) - 1717) / 1500.0).reshape(np.shape(x_um))
 
     @staticmethod
     def _add_dust(out, p, dust, blur) -> None:
@@ -356,8 +362,8 @@ def isolate(folder: Path) -> Path:
 
 
 def first_settings(folder: Path) -> None:
-    """The settings an instrument in use has already: field size, stage positions, field calibration,
-    beam presets (written once; what you change is kept)."""
+    """The settings an instrument in use has already: field size, stage positions, field calibration, beam
+    delay, beam presets (written once; what you change is kept)."""
     from easyebl.litho.fieldcal import Condition, FieldCalResult
     from easyebl.litho.settings import FieldSize, LithoSettings
     from easyebl.microscope.settings import MicroscopeSettings
@@ -369,6 +375,8 @@ def first_settings(folder: Path) -> None:
         st.set_position(st.faraday.name, *CUP_XY)
         cond = Condition(250, None, 27.0, "500 µm")
         st.fieldcals["500 µm"] = FieldCalResult(Lab().b, cond, 500.0, CAL_XY, 0.05, 9, typed=True)
+        # Calibration → Beam delay…, measured on this simulator
+        st.beam_delay_measured = {"x_us": 0.77, "y_us": 0.77, "detector_us": 1.0, "sample_us": 0.5}
         st.save(str(folder / "litho.json"))
     if not (folder / "microscope.json").exists():
         ms = MicroscopeSettings.load()
@@ -429,8 +437,13 @@ def start_app(folder: Path, gds: Path | None = None, confirm=None, delay_s: floa
 
 
 def add_menu(app, lab: Lab):
-    """The *Tutorial* menu: develop the chip (its SEM image then shows the pattern), or take a new one."""
+    """The *Tutorial* menu: the SEM's knobs, develop the chip (its SEM image then shows the pattern), or
+    take a new one."""
+    from sem_panel import SEMPanel
+
     m = app.main.menuBar().addMenu("&Tutorial")
+    app.knobs = SEMPanel(lab.instrument, app.main)
+    m.addAction("SEM manual controller (the knobs)", lambda: (app.knobs.show(), app.knobs.raise_()))
     m.addAction("Develop the chip", lambda: (lab.develop_all(), app.main.notify(
         "Tutorial: the chip is developed – go to it in the SEM tab; cleared resist is bright")))
     m.addAction("New chip (forget what was written)", lambda: (lab.reset(), app.main.notify(
@@ -457,6 +470,7 @@ def main(argv=None) -> int:
     app, lab = start_app(args.folder, None if args.plain else args.gds)
     app.main.setWindowTitle("easyEBL – tutorial (simulated instrument)")
     add_menu(app, lab)
+    app.knobs.show()
     return qapp.exec()
 
 

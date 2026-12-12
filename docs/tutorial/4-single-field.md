@@ -21,7 +21,7 @@ Each marker is a large square and a small square that touch at one corner. **The
 
 1. The markers at ±200 µm lie 200 µm from the chip's centre. In this design, chip X runs *against* stage X, so the marker at chip (200, 200) is at stage X = 55800, Y = 25800. Move there.
 2. In the **SEM** tab, choose **×1k** and press **Run**.
-3. Focus until the edges are sharp, then correct the stigmator.
+3. Turn **FOCUS** until the edges are sharp, then correct the stigmator with **STIGMATOR X** and **Y**.
 
 | Out of focus | In focus |
 |---|---|
@@ -32,7 +32,7 @@ The touching point is about 8 µm away from the centre of the image. That is nor
 4. Press **Stop**.
 5. In the **Lithography** tab, add a chip with its **Origin** at (56000, 25600). Under **Focus**, press **Set**.
 
-> Save your stigmator values: open **Beam Preset…**, select **300 pA** and press **Update from SEM**. Otherwise the run recalls the old ones.
+> If you changed the stigmator, save it: open **Beam Preset…**, select **300 pA** and press **Update from SEM**. Otherwise the run recalls the old ones.
 
 ## Step 2. Add the pattern and choose the layer
 
@@ -64,6 +64,10 @@ The **Dose factor** line reads *Layer 3: dose factor 0.726 … 1.442 (16 levels)
 ## Step 5. Run
 
 Check the field setting as in Example 1 (**300 pA**, **Measure**, **Measure at centre**), then press **Run**. Focus on the grid, accept the calibration and wait for the current measurement.
+
+This time the grid is nearly sharp at once: easyEBL starts at the focus you used on it before.
+
+![The first focus prompt of the second run](images/focus-second-run.png)
 
 > **Already calibrated today, with the same beam and focus?** You can set *Beam calibration* to **Use stored** and skip the grid.
 
@@ -131,7 +135,7 @@ Light areas are developed resist. The gold squares are the markers that were alr
 
 ![The developed contacts and the markers](images/single-result.png)
 
-In the simulator we can measure the true error: the contacts landed **18 nm in X and 10 nm in Y** from where they should be. Without alignment they would have been about 8 µm off.
+In the simulator we can measure the true error: the contacts landed **24 nm in X and 9 nm in Y** from where they should be. Without alignment they would have been about 8 µm off.
 
 Look at the corners: **the resist around every marker is cleared too**. That is the dose from the pictures you took. If you now deposit metal, it will stick there as well. This is usually harmless around markers, but never put anything delicate inside the marker view.
 

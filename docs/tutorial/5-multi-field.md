@@ -26,7 +26,7 @@ At 100 pA this file would take **11 hours 34 minutes**. The pads are large and s
 
 A chip is never perfectly level. Ours is tilted by about 5 µm for each mm, so the focus changes by some 70 µm of WD between the far corners. One focus value is not enough.
 
-1. Recall the **5 nA** preset. Focus, correct the stigmator, and press **Update from SEM**.
+1. Recall the **5 nA** preset. Focus and correct the stigmator with the knobs, and press **Update from SEM**.
 2. In the chip's **Focus** group choose **Height map**.
 3. Go to a marker near a corner of the chip, focus on it and press **Record here**. Repeat at the other corners and near the centre.
 
@@ -79,8 +79,8 @@ These are the errors the local markers found in our run:
 
 | Local markers at | Error before the local click |
 |---|---|
-| ±400 µm (4 fields) | 0.03 to 0.29 µm |
-| ±1000 µm (4 fields) | 0.06 to 0.97 µm |
+| ±400 µm (4 fields) | 0.05 to 0.29 µm |
+| ±1000 µm (4 fields) | 0.06 to 1.00 µm |
 | ±5000 µm (4 fields) | 0.25 to 1.21 µm |
 
 Most are small, but two fields are off by about 1 µm, and **nothing warned us about them before we looked at the markers.** That is the argument for local alignment.
@@ -108,7 +108,7 @@ We can measure where each field really landed on the simulated chip:
 
 | Fields | Average overlay error | Largest |
 |---|---|---|
-| Pad fields with a local marker (4) | 0.07 µm | 0.12 µm |
+| Pad fields with a local marker (4) | 0.07 µm | 0.13 µm |
 | Pad fields without one (14) | 0.16 µm | **0.99 µm** |
 
 Thirteen of the fourteen fields without a marker are also good, within about 0.25 µm. But one of them, `Field_0019`, is 1 µm off: the stage stopped short there, and no marker was there to catch it. For these pads that is harmless. If that field had held a fine contact, the device could have failed.

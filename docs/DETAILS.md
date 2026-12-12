@@ -35,6 +35,8 @@ The sections below describe `d706144`. Newer than that:
 - Never suggest a Z move, a smaller field size or a shorter WD without telling the user to check the clearance to the lens first. Column setup moves Z to 1000 × the nominal WD, and that move is not limited by *Largest Z move*.
 - A Faraday cup or calibration sample that was never set counts as stage (0, 0). Runs drive there, and each finished run parks at the cup.
 - Imaging exposes resist. Dose per frame = I · dwell / pixel² (303 pA, 5 µs, 62.5 nm pixels: 39 µC/cm²).
+- **Focusing and stigmating: tell users to turn the knobs of the SEM's manual controller** (FOCUS, STIGMATOR/ALIGNMENT X / Y), not to type values in Column → Advanced…. easyEBL polls the focus, so *Focus (WD)* follows within about a second; *Set*, *Record here* and *Continue* take the value read back, so wait for it. The stigmator is read only on demand (*Update from SEM*, *Read All*).
+- Keep off the MAGNIFICATION knob during a run: it is set back with `WARNING the magnification was …: set back`.
 - *Use typed value* sets the dose from a number nobody measured. Measured 300 pA with 100 pA typed = 3× overdose.
 - *Run from selected* reuses the last measured current, whatever Field setting it came from.
 - The app never adjusts the beam current; a preset's name is only a label.
@@ -44,7 +46,8 @@ The sections below describe `d706144`. Newer than that:
 
 | Symptom | Short answer |
 |---|---|
-| Grid not visible at the focus prompt | Out of focus, not the wrong place. The run set Z to Z_cal and kept the WD if it was within 2 mm of nominal. The grid's WD at Z_cal = WD at another Z + (Z_cal − Z)/1000 |
+| Run refused: `no focus (WD) set` | A new chip has no WD (0.0000 mm) since 0.9.5: focus on the chip, *Set* |
+| Grid not visible at the focus prompt | Out of focus, not the wrong place. Since 0.9.5 a run starts at the WD last used on the grid (`grid_focus`); without one: The run set Z to Z_cal and kept the WD if it was within 2 mm of nominal. The grid's WD at Z_cal = WD at another Z + (Z_cal − Z)/1000 |
 | Stigmation lost after starting a run | *Recall a beam preset* sent the preset's stig X / Y. Use *Beam Preset… → Update from SEM* first |
 | Asked to focus repeatedly | By design: Z' = Z_cal + (T − WD0)·1000 until the focus found is within the tolerance (fixed at 2 µm by a bug) of T, the chips' mean WD; at most *Focus tries* (6) |
 | Which focus the write uses | The chip's stored WD (single, or the height map's plane at the field centre), at Z_cal. Never the live WD, and no autofocus |
@@ -54,7 +57,7 @@ The sections below describe `d706144`. Newer than that:
 
 ### Tutorial simulator
 
-`examples/tutorial/simulated_lab.py` starts the normal program (`EasyEBLApp`, `SystemConfig.simulators()`) with a custom sample under the simulated beam. Settings: `--folder` (default `~/easyEBL-tutorial`), through the `EASYEBL_*` environment variables. `--gds` gives the markers (corner-touching squares on layer 1). `--plain`: no markers. Menu *Tutorial*: *Develop the chip* (`Lab.develop_all`), *New chip* (`Lab.reset`).
+`examples/tutorial/simulated_lab.py` starts the normal program (`EasyEBLApp`, `SystemConfig.simulators()`) with a custom sample under the simulated beam. Settings: `--folder` (default `~/easyEBL-tutorial`), through the `EASYEBL_*` environment variables. `--gds` gives the markers (corner-touching squares on layer 1). `--plain`: no markers. Menu *Tutorial*: *SEM manual controller* (the knobs), *Develop the chip* (`Lab.develop_all`), *New chip* (`Lab.reset`).
 
 | Property | Value |
 |---|---|
@@ -64,6 +67,9 @@ The sections below describe `d706144`. Newer than that:
 | WD in focus at Z_cal | grid 27.420, chip 27.080 (tilt 4, −3 µm per mm), cup 27.300 mm |
 | Best stigmator | X 2210, Y 1905; presets start at 2150 / 1960 |
 | Scan distortion | sx 1.0035, sy 0.9972, shear 4.1 mrad, radial 0.35 µm at the corner, ripple about 12 nm |
+| Knobs | `examples/tutorial/sem_panel.py:SEMPanel`, laid out like the S-3000N manual controller; they change the simulated SEM's own values (`instrument.sem`), never easyEBL. FOCUS: 2 FOCUS F counts per notch (1.4 µm of WD at 27 mm), × 16 turned fast, running over into FOCUS C; STIGMATOR 4 counts; MAGNIFICATION one table step; CONTRAST / BRIGHTNESS 12 counts; IMAGE SHIFT does nothing |
+| Video level | yield · I/303 pA · e^((CONT − 2324)/227) + (BRT − 1717)/1500 |
+| Beam delay | lag 1 µs (first order) and video delay 0.5 µs; the settings start with a stored calibration of 0.77 µs |
 | Current | 303 pA · e^((coarse − 50)/9.6); read by the meter only with the beam inside the cup (radius 60 µm) |
 | Patched at start | `SystemBackend._sim_beam_current`, `BackendHardware.SIMULATED_RATE` = 2e6; the DAQ simulator's sample, dose map and `volts_to_true_um` |
 | Dose record | `Lab.written` in chip coordinates: `fine` ±270 µm at 0.1 µm, `wide` ±1300 at 1 µm, `corner` around (5085, 5085) |

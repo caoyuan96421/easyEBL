@@ -30,4 +30,5 @@ Get trained by your lab's instrument owner before you use the real microscope. T
 The screenshots come from real runs of easyEBL on its simulators, with the sample in [`examples/tutorial/simulated_lab.py`](../../examples/tutorial/simulated_lab.py). The software is the real thing; the physics is simplified. In particular:
 
 - The "developed" pictures use a simple resist model. **Do not copy doses from this tutorial.** Your resist, thickness, substrate and voltage need their own dose test.
+- The screenshots show easyEBL 0.9.5.
 - The simulated beam has the same sharpness at every current. A real high-current beam is wider.

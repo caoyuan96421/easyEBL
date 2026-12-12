@@ -7,7 +7,7 @@
 You need Python 3.10 or newer. In a terminal, in the folder where you want easyEBL:
 
 ```bash
-git clone https://github.com/caoyuan96421/easyEBL.git
+git clone -b main https://github.com/caoyuan96421/easyEBL.git
 cd easyEBL
 python -m venv .venv
 .venv\Scripts\activate            # Linux or macOS: source .venv/bin/activate
@@ -33,7 +33,7 @@ Finished schedules for all three examples are in `examples/tutorial` (*Schedule 
 
 ![The main window](images/window.png)
 
-1. **Column:** voltage, magnification, focus (WD) and beam presets.
+1. **Column:** voltage, magnification, the focus as a working distance (WD), and beam presets.
 2. **Stage:** where the sample is, and buttons to go to saved places. **STOP ALL AXES** stops any movement.
 3. **Beam monitor:** the live beam current, the **last measured** current, and where the beam is now.
 4. **Tabs:** *SEM* for imaging, *EDS* for X-ray analysis, *Lithography* for writing.
@@ -56,17 +56,35 @@ The simulated holder is laid out like a real one:
 
 Press **Goto** beside a saved position to move there.
 
+## The knobs
+
+**You focus and stigmate with the knobs on the microscope, not on the screen.** Your hand is faster and finer than a mouse, and you can keep your eyes on the image. The S-3000 has a small box of knobs, the *manual controller*. The simulator shows one with the same layout:
+
+![The simulated manual controller](images/knobs.png)
+
+1. **FOCUS** changes the focus. Clockwise makes the WD longer. Turn slowly for fine steps and quickly for large ones.
+2. **STIGMATOR X and Y** correct astigmatism.
+3. **MAGNIFICATION** moves one step per notch. Do not touch it during a run.
+4. **CONTRAST** and **BRIGHTNESS** set the detector signal.
+
+On the simulator, turn a knob with the **mouse wheel** while the pointer is over it, or drag it round. For the finest steps, click it and use the arrow keys.
+
+The knobs act on the microscope itself. easyEBL reads the result back, so after you stop turning, **wait about a second until *Focus (WD)* in the Column group shows the new value** before you press a button that uses it.
+
+> On the real controller the stigmator knobs also serve for *alignment*. Make sure that the microscope is set to stigmator, not alignment, before you turn them.
+
 ## The Tutorial menu
 
 Only the simulator has this menu:
 
+- **SEM manual controller** opens the knobs if you closed them.
 - **Develop the chip** shows what you wrote. Go to the chip in the **SEM** tab; cleared resist is bright.
 - **New chip** gives you fresh resist.
 
 ## Three things to practise first
 
 1. Open the **SEM** tab and press **Run**. The image is noisy and blurred: you are not in focus yet.
-2. Change **Focus (WD)** in small steps and watch the image. Use **Auto levels** on the right whenever it becomes too dark or too bright.
+2. Turn the **FOCUS** knob and watch the image and the *Focus (WD)* value. Use **Auto levels** on the right whenever it becomes too dark or too bright.
 3. Press **Stop**. The beam is now *blanked*, so it no longer reaches the sample. Make this a habit.
 
 Next: [Example 1, the dose test](3-dose-test.md)

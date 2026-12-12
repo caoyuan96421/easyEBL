@@ -21,7 +21,7 @@ A preset stores the condenser setting (*Beam C* and *Beam F*, which control the 
 1. Check that the stage **Z is 27000**. The 500 µm field is written at this height, so you must focus here too.
 2. Open the **SEM** tab, set the magnification to **×5k** and press **Run**.
 3. Find a speck of dust or a scratch. Clean resist shows nothing, so you need *something* to focus on. Press **Auto levels** if the image is too dark or bright.
-4. Change **Focus (WD)** until the speck is sharp. On the simulated chip that is near **27.08 mm**.
+4. Turn the **FOCUS** knob until the speck is sharp: go slightly past the best focus, then back. On the simulated chip it is near **27.08 mm**.
 5. Press **Stop** to blank the beam.
 
 | Before: WD 27.00 mm | After: WD 27.08 mm |
@@ -36,7 +36,7 @@ Open the **Lithography** tab.
 
 1. Press **Add ▾ → Chip**.
 2. Under **Placement**, check the **Origin**. This is where the (0, 0) point of your design will go. A new chip starts at the current stage position.
-3. Under **Focus**, choose **Single height** and press **Set**. This saves the focus you just found.
+3. Wait until *Focus (WD)* in the Column group shows the value you found. Then, under **Focus**, choose **Single height** and press **Set** to save it. A new chip shows 0.0000 mm, which means *not set*: the schedule refuses to run until you do this.
 
 ![The chip's placement and focus](images/chip-settings.png)
 
@@ -87,24 +87,37 @@ Press **Run**. The stage goes to the calibration grid, the magnification changes
 ![The focus prompt with the grid out of focus](images/focus-prompt.png)
 
 1. This window waits until you press **Continue**. The rest of the program stays usable.
-2. Adjust the focus here. The rest of the column is locked during a run.
+2. Turn the **FOCUS** and **STIGMATOR** knobs to make the grid sharp.
+3. The WD that easyEBL reads back. The rest of the column is locked during a run.
 
-**Where is the grid?** It is there, but out of focus: the grid chip is 0.34 mm lower than your chip. Beginners often think they are in the wrong place. Change the WD slowly and it will appear:
+**Where is the grid?** It is there, but out of focus: the grid chip is 0.34 mm lower than your chip. Beginners often think they are in the wrong place. Turn **FOCUS** slowly and it will appear:
 
 ![Focusing on the grid step by step](images/focus-series.png)
 
 | Picture | What you see | What to do |
 |---|---|---|
-| 27.00 mm | Grey, with a vague blob | Far out of focus. Raise the WD in steps of about 0.05 mm |
-| 27.25 mm | The blob (dust) gets smaller | Right direction. Keep going |
+| 27.00 mm | Grey, with a vague blob | Far out of focus. Turn FOCUS clockwise |
+| 27.25 mm | The blob (dust) gets smaller | Right direction. Keep going, more slowly |
 | 27.38 mm | Lines in **one** direction only | Just *below* focus, with astigmatism |
 | 27.47 mm | Lines in the **other** direction | Just *above* focus, with astigmatism |
-| 27.42 mm | Both directions equal, but soft | Best focus. Now correct the stigmator |
+| 27.42 mm | Both directions equal, but soft | Best focus. Now turn the STIGMATOR knobs |
 | 27.42 mm, stigmator corrected | Sharp squares | Press **Continue** |
 
-**To correct astigmatism:** set the focus halfway between the two line directions. Then open **Column → Advanced…** and change **Stigmation X** until the image is sharpest, then **Stigmation Y**. Refocus and repeat once.
+**To correct astigmatism:**
 
-![The Advanced window with the stigmator](images/advanced.png)
+1. With **FOCUS**, stop halfway between the two line directions.
+2. Turn **STIGMATOR X** until the image is sharpest. Go past the best point and come back.
+3. Do the same with **STIGMATOR Y**.
+4. Refocus, and repeat once.
+
+![The grid in focus, with the knobs](images/focus-sharp.png)
+
+1. The three knobs you need: STIGMATOR X, STIGMATOR Y and FOCUS.
+2. The WD that easyEBL has read back. Wait until it stops changing, then press **Continue**: easyEBL uses this value.
+
+> **Leave the MAGNIFICATION knob alone during a run.** easyEBL checks the magnification before every step and field. If it has changed, easyEBL sets it back and writes a warning in Messages.
+
+**Next time it is easier.** easyEBL remembers the focus last used on the calibration grid and starts there, so the grid is normally close to sharp from your second run on.
 
 ### It asks again. Is something wrong?
 
@@ -114,12 +127,12 @@ No. Having learned the grid's height, easyEBL sets the WD to *your chip's* 27.08
 
 In our run it asked four times:
 
-| Prompt | Stage Z (µm) | Focus found (mm) | Distance from 27.0806 |
+| Prompt | Stage Z (µm) | Focus found (mm) | Distance from 27.0808 |
 |---|---|---|---|
-| 1 | 27000.0 | 27.4243 | 344 µm |
-| 2 | 26656.3 | 27.0728 | 7.8 µm |
-| 3 | 26664.1 | 27.0847 | 4.1 µm |
-| 4 | 26660.0 | 27.0806 | 0 µm: accepted |
+| 1 | 27000.0 | 27.4242 | 343 µm |
+| 2 | 26656.6 | 27.0737 | 7.1 µm |
+| 3 | 26663.7 | 27.0847 | 3.9 µm |
+| 4 | 26659.8 | 27.0806 | 0.2 µm: accepted |
 
 It stops asking once you are within the tolerance, shown in Messages (2 µm here). After 6 tries the step fails. Two habits help: **never touch Z**, and always come to focus the same way.
 
@@ -172,9 +185,11 @@ Messages lists what was really used:
 step 4: 200 µC/cm² at 303 pA: dwell 2.5 µs/point (5 samples at 2 MS/s), point step 19.46 nm (nominal 20 nm)
 ```
 
-easyEBL can only wait for a whole number of clock ticks, so it rounds the dwell time and adjusts the step slightly. The dose stays exact.
+easyEBL can only wait for a whole number of clock ticks, so it rounds the dwell time and adjusts the step slightly. The dose stays exact. It also corrects for the [beam delay](SOP.md#beam-delay), so that lines start and end where they should.
 
 When the write ends, the stage parks at the Faraday cup with the beam blanked.
+
+**Save your stigmator setting now.** Open **Beam Preset…**, select **300 pA** and press **Update from SEM**. Otherwise the next run recalls the old values and undoes your correction.
 
 ## Step 10. Develop and read the result
 
@@ -195,10 +210,10 @@ Now compare the doses. In each row of the pattern the shapes get wider from left
 | Dose (µC/cm²) | What you see | Width of the 2 µm line |
 |---|---|---|
 | 200 | Speckle: resist is left in most shapes, and the smallest are missing | Not cleared |
-| 240 | Large shapes clear, the smallest do not | 1.69 µm |
+| 240 | Large shapes clear, the smallest do not | 1.70 µm |
 | 260 | Nearly everything clears | 1.76 µm |
 | **300** | **Everything clears, with some margin** | **1.90 µm** |
-| 360 | On size | 2.01 µm |
+| 360 | On size | 2.00 µm |
 | 420 | Slightly too wide | 2.10 µm |
 
 **How to choose:**
@@ -213,6 +228,7 @@ We use **300 µC/cm²** in the next examples. If the size of the 2 µm line were
 
 - The chip's focus must be **saved** with **Set**.
 - Focusing on the grid takes several rounds, and that is normal.
+- Focus and stigmate with the knobs, then wait for the WD readout.
 - Check the fit rms and the residual before accepting a calibration.
 - The measured current sets the dose.
 - Imaging exposes resist.

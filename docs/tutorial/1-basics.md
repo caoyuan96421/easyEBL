@@ -60,7 +60,7 @@ Your chip and the calibration grid sit at slightly different heights. The grid h
 
 ![Focus on the grid, bring it to the chip's focus, then write](images/concept-focus.png)
 
-**Astigmatism** makes the beam oval instead of round. Details smear in one direction just above focus, and in the other direction just below it. You correct it with the **stigmator** (X and Y).
+**Astigmatism** makes the beam oval instead of round. Details smear in one direction just above focus, and in the other direction just below it. You correct it with the two **STIGMATOR** knobs on the SEM (X and Y).
 
 ## Alignment
 

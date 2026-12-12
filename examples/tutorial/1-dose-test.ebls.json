@@ -7,7 +7,11 @@
   "serpentine": false,
   "order": "least_travel",
   "on_out_of_field": "ask",
-  "max_z_change_um": 2000.0
+  "max_z_change_um": 2000.0,
+  "beam_delay": "calibrated",
+  "beam_delay_us": 0.0,
+  "image_lag": "calibrated",
+  "image_lag_us": 0.0
  },
  "vector_settings": {},
  "fields": [
@@ -64,7 +68,7 @@
      ],
      "height": {
       "mode": "constant",
-      "wd_mm": 27.0806,
+      "wd_mm": 27.0808,
       "points": [],
       "z_um": 27000.0
      },
