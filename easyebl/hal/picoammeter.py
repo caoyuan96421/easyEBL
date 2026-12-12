@@ -52,6 +52,8 @@ UNZERO_SETTLE_S = 1.0
 VISA_TIMEOUT_MS = 5000
 #: how often the monitor reads the picoammeter (s)
 POLL_INTERVAL_S = 0.2
+#: how often the monitor retries a lost / missing picoammeter (s)
+RETRY_S = 3.0
 
 # the whole string: a status word ("486A0B0C0…") left in the output queue is not a reading
 _READING = re.compile(r"^\s*([A-Z]*)\s*([-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?)\s*$")
@@ -59,6 +61,11 @@ _READING = re.compile(r"^\s*([A-Z]*)\s*([-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?)\s*$")
 
 class PicoammeterError(HALError):
     pass
+
+
+class PicoammeterLostError(PicoammeterError):
+    """The instrument is gone (I/O failure, closed): the monitor closes it and reconnects (an
+    overflow or an unreadable reading is a plain :class:`PicoammeterError`: still connected)."""
 
 
 def parse_reading(text: str) -> float:
@@ -143,11 +150,11 @@ class Keithley486(Picoammeter):
 
     def _write(self, cmd: str) -> None:
         if self.inst is None:
-            raise PicoammeterError("not connected")
+            raise PicoammeterLostError("not connected")
         try:
             self.inst.write(cmd)
         except Exception as e:  # noqa: BLE001
-            raise PicoammeterError(f"{cmd}: {e}") from e
+            raise PicoammeterLostError(f"{cmd}: {e}") from e
 
     def zero_correct(self) -> None:
         """The parameters first (REL off, autorange, ASCII with prefix, line-cycle integration,
@@ -174,16 +181,16 @@ class Keithley486(Picoammeter):
             try:
                 return self.inst.read().strip()
             except Exception as e:  # noqa: BLE001
-                raise PicoammeterError(f"status: {e}") from e
+                raise PicoammeterLostError(f"status: {e}") from e
 
     def read_current_a(self) -> float:
         with self._lock:
             if self.inst is None:
-                raise PicoammeterError("not connected")
+                raise PicoammeterLostError("not connected")
             try:
                 text = self.inst.read()
             except Exception as e:  # noqa: BLE001
-                raise PicoammeterError(f"read: {e}") from e
+                raise PicoammeterLostError(f"read: {e}") from e
         return parse_reading(text)
 
     @property
@@ -214,7 +221,7 @@ class SimulatedPicoammeter(Picoammeter):
 
     def read_current_a(self) -> float:
         if not self.opened:
-            raise PicoammeterError("not connected")
+            raise PicoammeterLostError("not connected")
         # the cup collects electrons: a negative current at the input
         return -float(self.source()) + float(self._rng.normal(0.0, self.noise_a))
 
@@ -224,12 +231,20 @@ class CurrentReading:
     current_a: float | None  # absolute value; None: no valid reading
     t: float  # time.monotonic()
     error: str = ""
+    connected: bool = False  # the monitor's connection when this was taken
 
 
 class BeamCurrentMonitor:
     """The global beam current: polls *meter* every *interval_s* in a thread.  :attr:`current_a`
     is the latest absolute reading (A), None when there is none (not connected, overflow, error).
-    Listeners get every :class:`CurrentReading` (from the polling thread)."""
+
+    A long-lived handle: :attr:`connected` is True or False, a lost instrument is closed (so the
+    next connect really reopens it, with the zero correction) and retried every
+    :data:`RETRY_S`; :meth:`reconnect` closes and reopens it now, in the polling thread.
+    Listeners get every :class:`CurrentReading` (from the polling thread, or the caller of
+    :meth:`read`); its ``connected`` tells a connection change: one with ``connected=False`` is
+    emitted on every loss / failed connect / reconnect, the first reading after a connect has
+    ``connected=True``."""
 
     def __init__(self, meter: Picoammeter | None, interval_s: float = POLL_INTERVAL_S):
         self.meter = meter
@@ -240,18 +255,38 @@ class BeamCurrentMonitor:
         self._listeners: list = []
         self._lock = threading.RLock()  # one reader of the instrument at a time
         self._stop = threading.Event()
+        self._wake = threading.Event()  # cut the polling wait short (stop, reconnect)
+        self._reconnect = threading.Event()  # a reconnect asked for, done by the polling thread
         self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ life cycle
     def start(self) -> "BeamCurrentMonitor":
         """Connect (with the zero correction) and start polling; a failed connect is kept in
         :attr:`error` and retried by the polling thread."""
-        self._connect()
-        if self._thread is None and self.meter is not None:
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name="beam-current", daemon=True)
-            self._thread.start()
+        if not self._connect():
+            self._emit(self.last)
+        self._start_thread()
         return self
+
+    def _start_thread(self) -> None:
+        if self.meter is None or (self._thread is not None and self._thread.is_alive()):
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="beam-current", daemon=True)
+        self._thread.start()
+
+    def reconnect(self) -> None:
+        """Close the picoammeter and connect again (with the zero correction), at once, in the
+        polling thread (started if need be): returns immediately, any thread.  The result comes
+        to the listeners (``connected``) and :attr:`connected` / :attr:`error`."""
+        if self.meter is None:
+            self.error = "no picoammeter"
+            self.last = CurrentReading(None, time.monotonic(), self.error)
+            self._emit(self.last)
+            return
+        self._reconnect.set()
+        self._wake.set()
+        self._start_thread()
 
     def _connect(self) -> bool:
         if self.meter is None:
@@ -265,12 +300,30 @@ class BeamCurrentMonitor:
             except Exception as e:  # noqa: BLE001
                 self.error = str(e) or type(e).__name__
                 self.last = CurrentReading(None, time.monotonic(), self.error)
+                try:  # nothing half open left behind
+                    self.meter.close()
+                except Exception:  # noqa: BLE001
+                    pass
                 return False
             self.connected, self.error = True, ""
             return True
 
+    def _disconnect(self, why: str) -> CurrentReading:
+        """Close the meter (VISA session released: the next connect reopens it and zero corrects),
+        not connected, *why* kept in :attr:`error`; the reading to emit."""
+        with self._lock:
+            if self.meter is not None:
+                try:
+                    self.meter.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.connected, self.error = False, why
+            self.last = CurrentReading(None, time.monotonic(), why)
+            return self.last
+
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
+        self._wake.set()
         t, self._thread = self._thread, None
         if t is not None and t is not threading.current_thread():
             t.join(timeout)
@@ -287,12 +340,20 @@ class BeamCurrentMonitor:
 
     def _run(self) -> None:
         retry = 0.0
-        while not self._stop.wait(self.interval_s):
+        while True:
+            self._wake.wait(self.interval_s)
+            self._wake.clear()
+            if self._stop.is_set():
+                return
+            if self._reconnect.is_set():
+                self._reconnect.clear()
+                self._emit(self._disconnect("reconnecting"))
+                retry = 0.0
             if not self.connected:
                 if time.monotonic() < retry:
                     continue
                 if not self._connect():
-                    retry = time.monotonic() + 5.0
+                    retry = time.monotonic() + RETRY_S
                     self._emit(self.last)
                     continue
             self.read()
@@ -305,12 +366,14 @@ class BeamCurrentMonitor:
                 r = CurrentReading(None, time.monotonic(), self.error or "not connected")
             else:
                 try:
-                    r = CurrentReading(abs(float(self.meter.read_current_a())), time.monotonic())
-                except PicoammeterError as e:
-                    r = CurrentReading(None, time.monotonic(), str(e))
-                except Exception as e:  # noqa: BLE001 - lost instrument: reconnect
-                    self.connected, self.error = False, str(e) or type(e).__name__
-                    r = CurrentReading(None, time.monotonic(), self.error)
+                    r = CurrentReading(abs(float(self.meter.read_current_a())), time.monotonic(),
+                                       connected=True)
+                except PicoammeterLostError as e:  # lost instrument: closed, reconnected later
+                    r = self._disconnect(str(e) or type(e).__name__)
+                except PicoammeterError as e:  # overflow, unreadable: still connected
+                    r = CurrentReading(None, time.monotonic(), str(e), connected=True)
+                except Exception as e:  # noqa: BLE001 - lost instrument
+                    r = self._disconnect(str(e) or type(e).__name__)
             self.last = r
         self._emit(r)
         return r
@@ -334,7 +397,11 @@ class BeamCurrentMonitor:
         with self._lock:
             if not self.connected:
                 raise PicoammeterError(self.error or "not connected")
-            self.meter.zero_correct()
+            try:
+                self.meter.zero_correct()
+            except PicoammeterLostError as e:
+                self._emit(self._disconnect(str(e)))
+                raise
 
     @property
     def current_a(self) -> float | None:

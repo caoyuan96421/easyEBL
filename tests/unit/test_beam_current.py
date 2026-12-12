@@ -129,7 +129,72 @@ def test_the_monitor_keeps_the_absolute_current():
     ov = BeamCurrentMonitor(Keithley486(resource_manager=FakeRM(FakeInstrument(["ODCI+0E+00"])), sleep=lambda s: 0))
     ov._connect()
     r = ov.read()
-    assert ov.connected and r.current_a is None and "overflow" in r.error
+    assert ov.connected and r.current_a is None and "overflow" in r.error and r.connected
+
+
+def test_a_lost_486_is_closed_and_really_reopened():
+    """A read failure closes the VISA session, so the next connect reopens it and zero corrects."""
+    class Dying(FakeInstrument):
+        dead = False
+
+        def read(self):
+            if self.dead:
+                raise OSError("VI_ERROR_TMO")
+            return super().read()
+
+    rm = FakeRM(Dying())
+    m = BeamCurrentMonitor(Keithley486(resource_manager=rm, sleep=lambda s: None))
+    seen = []
+    m.add_listener(seen.append)
+    assert m._connect() and rm.opened == ["GPIB0::22::INSTR"]
+    assert m.read().connected and seen[-1].current_a == pytest.approx(1.2345e-10)
+    rm.inst.dead = True
+    r = m.read()
+    assert not m.connected and not r.connected and r.current_a is None and "VI_ERROR_TMO" in m.error
+    assert rm.inst.closed and m.meter.inst is None and seen[-1] is r
+    rm.inst.dead, rm.inst.written = False, []
+    assert m._connect() and rm.opened == ["GPIB0::22::INSTR"] * 2
+    assert rm.inst.written[:4] == [CMD_SETUP, "C1X", "C2X", "C0X"]  # the zero correction again
+
+
+def test_reconnect_reopens_in_the_polling_thread():
+    import threading
+    import time
+
+    meter = SimulatedPicoammeter(lambda: 50e-12, noise_a=0.0)
+    m = BeamCurrentMonitor(meter, interval_s=10.0)  # a long wait: the reconnect must wake the thread
+    seen, gate = [], threading.Event()
+    m.add_listener(seen.append)
+    m.start()
+    try:
+        assert m.connected and meter.zero_corrections == 1
+        t0 = time.monotonic()
+        m.reconnect()
+        assert time.monotonic() - t0 < 0.5  # never blocks the caller
+        deadline = time.monotonic() + 3.0
+        while meter.zero_corrections < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        while not (seen and seen[-1].connected) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert meter.zero_corrections == 2 and m.connected and time.monotonic() - t0 < 3.0
+        assert any(not r.connected and r.error == "reconnecting" for r in seen)
+        assert seen[-1].connected and seen[-1].current_a == pytest.approx(50e-12)
+    finally:
+        m.close()
+    assert not m.connected
+    # never started: reconnect starts the polling thread and connects
+    m2 = BeamCurrentMonitor(SimulatedPicoammeter(noise_a=0.0), interval_s=10.0)
+    m2.add_listener(lambda r: r.connected and gate.set())
+    m2.reconnect()
+    try:
+        assert gate.wait(3.0) and m2.connected
+    finally:
+        m2.close()
+    # no picoammeter at all: the error, emitted
+    none, got = BeamCurrentMonitor(None), []
+    none.add_listener(got.append)
+    none.reconnect()
+    assert not none.connected and got and got[-1].error == "no picoammeter"
 
 
 # ====================================================================== the cup's centre
