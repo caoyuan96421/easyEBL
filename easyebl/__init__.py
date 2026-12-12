@@ -1,4 +1,4 @@
-"""easyEBL – DIY SEM imaging / e-beam lithography control on top of NI-DAQmx.
+"""easyEBL – electron-beam lithography, SEM imaging and EDS for a converted scanning electron microscope.
 
 Subpackages
 -----------
@@ -12,4 +12,4 @@ microscope SEM column and stage control over RS-232 (Hitachi S-3000)
 eds        EDS acquisition and analysis
 app        the easyEBL program: the main window, the backend (run: easyebl)
 """
-__version__ = "0.1.0"
+__version__ = "0.9.5"

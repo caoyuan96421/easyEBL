@@ -109,7 +109,7 @@ def test_sem_window_live_controls_capture(qtbot, sem, tmp_path):
     assert any(f.endswith(".tif") for f in files) and any(f.endswith("_databar.png") for f in files)
     assert any(f.endswith(".json") for f in files)
     qtbot.waitUntil(lambda: eng.state == EngineState.FROZEN, timeout=5000)
-    assert w.scan.b_run.text() == "Run"
+    qtbot.waitUntil(lambda: w.scan.b_run.text() == "Run", timeout=5000)  # (shown at the window's next tick)
     assert not hasattr(w, "column")  # the column is the main window's side bar
 
 

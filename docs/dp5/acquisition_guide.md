@@ -45,7 +45,7 @@ reset preamp ──> analog front end ──> ADC ──┬──> fast channel 
 | `CUSP` | Blends a cusp shape (more weight near the step) into the trapezoid | A few % better FWHM at long peaking. Unreadable on FPGA 7.07, and not used by the presets. |
 | `RTDE` | Rise-time discrimination | `OFF` for an SDD. |
 
-Every command, with SDK limits and Amptek's defaults, is in [settings_reference.md](settings_reference.md).
+Every command, with SDK limits and Amptek's defaults, is in `COMMANDS` (`easyebl/hal/dp5/commands.py`).
 
 ## 3. MCA mode vs Delta mode
 

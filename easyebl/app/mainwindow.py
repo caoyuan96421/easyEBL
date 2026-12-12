@@ -496,14 +496,9 @@ class MainWindow(QtWidgets.QMainWindow):
         return d
 
     def about_text(self) -> str:
+        from .. import __version__ as ver
         from .backend import COMPONENTS
 
-        try:
-            from importlib.metadata import version
-
-            ver = version("easyebl")
-        except Exception:  # noqa: BLE001
-            ver = "?"
         st = self.app.backend.status()
         rows = "".join(f"<br>{COMPONENTS[k]}: {s.text}" for k, s in st.items())
         return (f"<b>easyEBL {ver}</b><br>SEM imaging, EDS, microscope control and e-beam lithography."

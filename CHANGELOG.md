@@ -1,0 +1,38 @@
+# Changes
+
+## 0.9.5 (2026-12-12)
+
+The first numbered version of easyEBL (source code only): electron-beam lithography, SEM imaging and EDS in one
+program, for a Hitachi S-3000 with an NI USB-6363, an Amptek DP5 and a Keithley 486 picoammeter. Everything
+also runs on simulators.
+
+**Before you use it on an instrument:** easyEBL drives real hardware. Check every signal with the beam off
+and wire the blanker fail-safe. The newest features, marked * below, have only been tested on the simulators.
+
+### What it does
+
+- **SEM imaging**: live scans, capture and recording, autofocus and stigmation, measurements, beam monitor.
+- **EDS**: spectra, line scans, maps, composition, with a data manager.
+- **Lithography**: GDS import, chips and an exposure schedule, dose arrays, Global and Local alignment,
+  beam and field calibration, focus maps, beam current from a Faraday cup.
+- **Microscope**: column, beam presets and stage, with saved positions.
+
+### New in the last weeks
+
+- The stage runs on its own serial port, so its position is live during a move and the SEM never waits for it.
+- Every device reconnects in place: from the Hardware menu, by a click on its red light, or by itself.
+- Beam delay calibration and correction, with a run-in and run-out on every line.*
+- The magnification is checked before every step, field and marking, and set back when it changed.*
+- The beam calibration starts at the focus last used on the calibration sample.*
+- Global Align predicts each marker from the ones before.*
+- Fixed: the program could freeze when Python's garbage collection ran on a background thread.*
+
+### Known problems
+
+- Rarely, Python crashed while the main window was being built (seen only in repeated automatic tests). If it
+  happens at the start, start easyEBL again.
+
+### Documentation
+
+A tutorial with three worked examples on a simulated instrument, a standard operating procedure and a
+troubleshooting page: <https://caoyuan96421.github.io/easyEBL/>

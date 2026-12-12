@@ -1,30 +1,42 @@
 # easyEBL
 
-Prototype control software that turns a conventional SEM (target: Hitachi S‑3000N) into a
-simple **e‑beam lithography** and **imaging** tool, driven by an NI‑DAQmx multifunction device
-(e.g. USB‑6341):
+**easyEBL turns a conventional scanning electron microscope into an electron-beam lithography system.** It is
+one desktop program, in Python, that images the sample, writes GDS patterns into resist, aligns them to existing
+markers and does X-ray analysis. It drives the microscope's external scan inputs and beam blanker with an
+NI-DAQmx card, and the column and stage over RS-232.
 
-* 2 × AO → external X/Y scan inputs (DBC port)
-* 1 × hardware‑timed DO → beam blanker (plus optional hardware‑timed sync lines)
-* AI → SEM video signal, sampled on the **same clock** as the deflection
-* software‑timed DO → internal/external scan switch (the HAL's *external control* function)
+Version 0.9.5 · [Documentation](https://caoyuan96421.github.io/easyEBL/) · [What is new](CHANGELOG.md)
 
-It also does **EDS** (energy-dispersive X-ray spectroscopy) with an Amptek **DP5** pulse
-processor: spectra, AutoID, standardless quantification, line scans and spectrum maps, in an
-Oxford-AZtec-like window that shares the DAQ with SEM imaging (see [EDS](#eds-amptek-dp5)).
+**What it does**
 
-The SEM column and the five-axis **stage** are controlled over the S-3000's **RS-232** remote
-interface (see [Microscope](#microscope-hitachi-s-3000-rs-232)).
+* **Electron-beam lithography**: GDS import, several chips on one holder, dose arrays, multi-field exposure
+  schedules, Global and Local alignment to markers, beam and field calibration, focus maps, and the beam
+  current from a Faraday cup.
+* **SEM imaging**: live scans, capture and recording, autofocus and stigmation, measurements.
+* **EDS** (energy-dispersive X-ray spectroscopy): spectra, automatic element identification, standardless
+  quantification, line scans and maps (see [EDS](#eds-amptek-dp5)).
+* **Microscope control**: high voltage, magnification, focus, beam presets and the five-axis stage (see
+  [Microscope](#microscope-hitachi-s-3000-rs-232)).
+* **Simulators for every device**: the whole program runs without hardware, to learn it or to develop it.
 
-Everything is written on top of a **hardware abstraction layer (HAL)** and ships with a
-physics‑flavoured **SEM simulator**, so all subsystems, tests and GUIs run without hardware.
+**Hardware it is built for**
 
-> ⚠️ **Status: prototype.** The NI‑DAQmx backend is written against `nidaqmx` 1.x and exercised
-> against an in‑memory fake, but it has **not yet been validated on hardware**. Before the first
-> real run, check every signal on an oscilloscope with the beam off, and make sure the blanker
-> is wired **fail‑safe** (undriven = blanked).
+| Part | Device | Connection |
+|---|---|---|
+| Microscope | Hitachi S-3000 with external scan inputs and a beam blanker | RS-232, one port for the column and one for the stage |
+| Scan and blanking | NI USB-6363 (another NI-DAQmx card with hardware-timed analog and digital outputs may work) | 2 analog outputs: X / Y; digital outputs: blanker and external scan; analog input: video. One sample clock for all |
+| X-ray detector | Amptek DP5 pulse processor | USB |
+| Beam current | Keithley 486 picoammeter | GPIB |
+
+Each device is optional: what is not connected is greyed out. The hardware sits behind a **hardware abstraction
+layer (HAL)**, so another microscope or card can be added there.
+
+> ⚠️ **easyEBL drives real hardware.** Before the first run on a new or rewired setup, check every signal on an
+> oscilloscope with the beam off, and make sure the blanker is wired **fail-safe** (undriven = blanked).
 
 ## Documentation
+
+Read it online at <https://caoyuan96421.github.io/easyEBL/>, or here:
 
 * **[Tutorial](docs/tutorial/README.md)**: EBL from the beginning, with three worked examples on a simulated
   instrument (a dose test, one field with global alignment, many fields with global and local alignment).
@@ -575,8 +587,7 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   between the SEM's two beam-current memories.
 
 The serial ports are opened once by the easyEBL backend and shared by the SEM, EDS and microscope
-windows.  Only the simulator has been used so far; see
-*hitachi_s3000_control_lib/docs/commissioning.md* for what is verified on the instrument.
+windows.
 
 ## Lithography
 

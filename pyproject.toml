@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "easyebl"
-version = "0.1.0"
-description = "DIY SEM imaging, EDS and e-beam lithography control over NI-DAQmx (prototype)"
+version = "0.9.5"
+description = "Electron-beam lithography, SEM imaging and EDS for a converted scanning electron microscope (Hitachi S-3000, NI-DAQmx)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "scipy>=1.10", "numba>=0.60"]

@@ -1,0 +1,28 @@
+# The documentation site: docs/ -> branch gh-pages -> https://caoyuan96421.github.io/easyEBL/
+name: Docs
+on:
+  push:
+    branches: [main]
+    paths: ["docs/**", "tools/docs_site.py", ".github/workflows/docs.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: docs
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/docs_site.py "$RUNNER_TEMP/site"
+      - name: Push to gh-pages
+        run: |
+          git fetch origin gh-pages
+          git worktree add -B gh-pages "$RUNNER_TEMP/pages" origin/gh-pages
+          cd "$RUNNER_TEMP/pages"
+          git rm -rq --ignore-unmatch .
+          cp -r "$RUNNER_TEMP/site/." .
+          git add -A
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --cached --quiet || git commit -qm "Docs from ${GITHUB_SHA::7}"
+          git push origin gh-pages

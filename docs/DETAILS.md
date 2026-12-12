@@ -8,6 +8,17 @@ Dense implementation reference for agents answering users' questions. People: st
 - **Units:** µm (stage, chip, field), mm (WD), mrad, pA/nA, µC/cm², s unless stated. 1 mm of WD = 1000 µm of stage Z.
 - **Coordinates:** GDS → CCS (chip) → SCS (stage) → BCS (beam, true µm) → XCS (scan µm) → volts.
 
+## Changes since `d706144`, in 0.9.5
+
+The sections below describe `d706144`. Newer than that:
+
+- **Beam delay** (*Calibration → Beam delay…*, `litho/beamdelay.py`): `litho.json:beam_delay_measured`; schedule settings `beam_delay` and `image_lag` = `off` / `calibrated` (default) / `typed`, with `beam_delay_us` / `image_lag_us`. Exposures: the blanker is sent later by whole samples; each line gets a blanked run-in (3 delays, out of the settle) and run-out (1 delay, out of the hold), shortened at the DAC range. `blanker_delay_s` is now `beam_delay_s`. Never calibrated: nothing is corrected and the log warns.
+- **Magnification**: read from the SEM before every step, field and marking and right before the beam writes; set back with a log warning when it changed. A measurement during which it changed is refused, markers are asked for again.
+- **Focus on the calibration sample**: the WD and Z are noted while the stage is within 3 mm of it (`litho.json:grid_focus`); a measured beam calibration starts at that WD, corrected for Z.
+- **Center with stage / beam** (SEM): refused when the magnification, scan rotation or stage (> 1.5 µm) changed since the last completed scan. Uses the field size at or closest to the magnification.
+- **Garbage collection** runs on the Qt main thread only (`gui/maingc.py`): on a worker it could freeze the program.
+- **S-3000 simulator**: the stage never stops farther from its target than it started.
+
 ## How to use this file
 
 | Question is about | Section |
@@ -372,7 +383,7 @@ Fill (`fill.py`): points at `(k + ½)·step'` of a grid whose origin is the **fi
 | `settle_per_um_s` | 0.5e-6 | `min_samples_per_point` | 5 |
 | `settle_max_s` | 300e-6 | `chunk_samples` | 65536 |
 | `blank_lead_s` | 2.5e-6 | `park_um` | [0, 0] |
-| `blanker_delay_s` | 0.0 | `park_samples` | 8 |
+| `beam_delay_s` | 0.0 | `park_samples` | 8 |
 | `max_unblanked_step_um` | null | `quantization` | "diffuse" ("round") |
 | `merge_runs_within_um` | null | | |
 
@@ -774,7 +785,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | Plot | right click: Move stage…, Move pattern…, Zoom to all; left click on a field selects its Exposure; pick mode: snaps within 12 px (`SNAP_PX`) to polygon corners / centres of any layer, Shift-click = the point itself, Esc or right click ends |
 | Schedule panel | Add ▾, Dup, Del, ▲, ▼, Schedule settings…, Clear Measured Current, Run, Run from selected, Pause, Abort |
 
-- New chip: origin = present stage position, WD = the field size's nominal, recorded at Z_cal.
+- New chip: origin = present stage position, no WD (shown as 0.0000 mm): a run that exposes it is refused until one is set.
 - *Move stage…* moves X / Y only. *Go to* (height map point) and *Go to the selected step's first field* also set Z = Z_cal and the WD.
 - Plot: green FoV solid = field calibration valid at the present magnification; dashed "FoV (inferred)" = rotation from the calibration of the closest magnification, or the stage axes only; red = SEM window's scan area; gray = GDS content; magenta = Global, cyan = Local markers.
 - Simulate write sends nothing to the hardware.
@@ -861,7 +872,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 
 ## HAL, core and imaging
 
-Scope: `easyebl/core`, `easyebl/hal` (without DP5 / MCA), `easyebl/imaging`, `easyebl/alignment`, `easyebl/gui`. Version `0.1.0`, Python ≥ 3.10. References are `file.py:symbol`. Where README, docs or UI text contradict the code, the code's behaviour is given here (list near the end).
+Scope: `easyebl/core`, `easyebl/hal` (without DP5 / MCA), `easyebl/imaging`, `easyebl/alignment`, `easyebl/gui`. Version `0.9.5`, Python ≥ 3.10. References are `file.py:symbol`. Where README, docs or UI text contradict the code, the code's behaviour is given here (list near the end).
 
 ### Module map
 
