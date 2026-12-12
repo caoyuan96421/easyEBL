@@ -79,6 +79,9 @@ class SystemBackend:
         self.errors: dict[str, str] = {}
         self.started = False
         self._lock = threading.RLock()
+        self._auto_stop = threading.Event()
+        self._auto_thread: threading.Thread | None = None
+        self._auto_busy: set = set()  # devices with an automatic reconnect in progress
 
     # ------------------------------------------------------------------ start / stop
     def start(self, progress=None) -> "SystemBackend":
@@ -95,7 +98,43 @@ class SystemBackend:
                 fn()
                 if key in self.errors and progress is not None:
                     progress(f"{name}: failed – {self.errors[key]}")
+            self._auto_stop.clear()
+            self._auto_thread = threading.Thread(target=self._auto_reconnect, name="easyebl-auto-reconnect",
+                                                 daemon=True)
+            self._auto_thread.start()
             return self
+
+    #: a device that is not connected is tried again this often (s) – the DAQ and the picoammeter
+    #: retry by themselves (their own threads)
+    AUTO_RECONNECT_S = 3.0
+
+    def _auto_down(self) -> list[str]:
+        """The devices this loop reconnects that are not connected now (SEM, stage, EDS)."""
+        out = []
+        b = self.microscope
+        if b is not None and b.link is not None:
+            if b.link.state == "disconnected":
+                out.append("microscope")
+            if b.link.stage_link is not None and b.link.stage_link.state == "disconnected" \
+                    and not (b.stage is not None and b.stage.busy):
+                out.append("stage")
+        if self.eds is not None and not self.eds.connected and not self.eds.busy:
+            out.append("eds")
+        return out
+
+    def _auto_reconnect(self) -> None:
+        """Every :data:`AUTO_RECONNECT_S`: reconnect what is not connected, quietly (one try each at a
+        time; the light and the messages say when it is back)."""
+        while not self._auto_stop.wait(self.AUTO_RECONNECT_S):
+            for key in self._auto_down():
+                if key in self._auto_busy:
+                    continue
+                try:
+                    fut = self.reconnect(key)
+                except Exception:  # noqa: BLE001 - refused (busy) or gone: the next round tries again
+                    continue
+                self._auto_busy.add(key)
+                fut.add_done_callback(lambda _f, key=key: self._auto_busy.discard(key))
 
     def start_steps(self) -> list:
         """[(component key, name, progress text, open function)] in the order :meth:`start` opens
@@ -237,6 +276,10 @@ class SystemBackend:
     def close(self, release_blanker: bool = False) -> None:
         """Stop and disconnect everything (the end of the easyEBL session).  *release_blanker*
         (shutting down): the beam is left on for the SEM – blanker released – instead of blanked."""
+        self._auto_stop.set()
+        t, self._auto_thread = self._auto_thread, None
+        if t is not None and t is not threading.current_thread():
+            t.join(5.0)
         with self._lock:
             if self.beam_current is not None:
                 self.beam_current.close()

@@ -97,7 +97,9 @@ window of the program, which runs in the foreground:
 * The status bar has a light for each device – the scan DAQ, the EDS pulse processor, the **SEM**,
   the **Stage** and the picoammeter: connected (green), simulated (blue), needing attention (orange)
   or **not connected** (red, the label reads *… – Reconnect*; the tooltip says why).  A device is only
-  ever connected or not connected; clicking a red light reconnects that device.
+  ever connected or not connected; clicking a red light reconnects that device.  A device that is not
+  connected is also **tried again by itself every 3 s** (the DAQ every 0.5 s, or 5 s while another
+  program holds it), and the messages say when it is connected again.
 * **Every subsystem is always built**, whatever is connected: what needs a device that is not
   connected is greyed out (e.g. the Column / Stage groups, the EDS Acquire buttons) and comes back by
   itself when the device is connected again.

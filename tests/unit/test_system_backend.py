@@ -73,3 +73,48 @@ def test_start_reports_each_step(tmp_path):
     hw = SystemBackend(SystemConfig.hardware(device="Dev2", port="COM7"))
     texts = [t for _, _, t, _ in hw.start_steps()]
     assert texts[0] == "Opening the DAQ (Dev2)…" and texts[2] == "Connecting to the microscope (COM7)…"
+
+
+def test_devices_that_drop_reconnect_by_themselves(tmp_path):
+    """The SEM, the stage and the EDS are tried again every AUTO_RECONNECT_S while not connected."""
+    import time
+
+    c = SystemConfig()
+    b = SystemBackend(c, eds_settings_path=str(tmp_path / "eds.json"), microscope_delay_s=0.01)
+    b.AUTO_RECONNECT_S = 0.3
+    b.start()
+    try:
+        link = b.microscope.link
+        for k in (link, link.stage_link):
+            k._set_state("disconnected", "test: a reply was lost")
+        assert b.status()["microscope"].state == "error" and b.status()["stage"].state == "error"
+        t0 = time.monotonic()
+        while (link.state != "connected" or link.stage_link.state != "connected") and time.monotonic() - t0 < 10:
+            time.sleep(0.05)
+        assert link.state == "connected" and link.stage_link.state == "connected"
+        assert b.status()["microscope"].state == "sim" and b.status()["stage"].state == "sim"
+    finally:
+        b.close()
+    assert b._auto_thread is None
+
+
+def test_an_unplugged_dp5_comes_back_by_itself(tmp_path):
+    import time
+
+    b = SystemBackend(SystemConfig(), eds_settings_path=str(tmp_path / "eds.json"), microscope_delay_s=0.01)
+    b.AUTO_RECONNECT_S = 0.3
+    b.start()
+    try:
+        assert b.eds.connected
+        b.mca.mock_transport.unplug()
+        t0 = time.monotonic()
+        while b.eds.connected and time.monotonic() - t0 < 15:
+            time.sleep(0.05)
+        assert not b.eds.connected and b.status()["eds"].state == "error"
+        b.mca.mock_transport.plug()
+        t0 = time.monotonic()
+        while not b.eds.connected and time.monotonic() - t0 < 15:
+            time.sleep(0.05)
+        assert b.eds.connected and b.status()["eds"].state == "sim"
+    finally:
+        b.close()
