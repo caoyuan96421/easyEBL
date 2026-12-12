@@ -62,12 +62,14 @@ Press **Goto** beside a saved position to move there.
 
 ![The simulated manual controller](images/knobs.png)
 
-1. **FOCUS** changes the focus. Clockwise makes the WD longer. Turn slowly for fine steps and quickly for large ones.
+1. **FOCUS** changes the focus, and with it the WD.
 2. **STIGMATOR X and Y** correct astigmatism.
 3. **MAGNIFICATION** moves one step per notch. Do not touch it during a run.
 4. **CONTRAST** and **BRIGHTNESS** set the detector signal.
 
-On the simulator, turn a knob with the **mouse wheel** while the pointer is over it, or drag it round. For the finest steps, click it and use the arrow keys.
+On the simulator, turn a knob with the **mouse wheel** while the pointer is over it, or drag it round. Turn FOCUS slowly for fine steps and quickly for large ones; clockwise makes the WD longer. For the finest steps, click the knob and use the arrow keys.
+
+The real knobs may feel different, and may turn the other way. Watch *Focus (WD)* to see which way you are going.
 
 The knobs act on the microscope itself. easyEBL reads the result back, so after you stop turning, **wait about a second until *Focus (WD)* in the Column group shows the new value** before you press a button that uses it.
 
