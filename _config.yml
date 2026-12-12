@@ -1,0 +1,7 @@
+title: easyEBL
+description: Electron-beam lithography, SEM imaging and EDS for a converted SEM
+theme: jekyll-theme-primer
+plugins:
+  - jekyll-relative-links
+relative_links:
+  enabled: true
