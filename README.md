@@ -24,6 +24,14 @@ physics‑flavoured **SEM simulator**, so all subsystems, tests and GUIs run wit
 > real run, check every signal on an oscilloscope with the beam off, and make sure the blanker
 > is wired **fail‑safe** (undriven = blanked).
 
+## Documentation
+
+* **[Tutorial](docs/tutorial/README.md)**: EBL from the beginning, with three worked examples on a simulated
+  instrument (a dose test, one field with global alignment, many fields with global and local alignment).
+* **[Standard operating procedure](docs/tutorial/SOP.md)** and
+  **[troubleshooting](docs/tutorial/troubleshooting.md)** for the real instrument.
+* **[Details](docs/DETAILS.md)**: a dense implementation reference for AI agents that answer users' questions.
+
 ## Install
 
 Python 3.10 or newer.

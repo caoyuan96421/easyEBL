@@ -1,0 +1,209 @@
+{
+ "format": "easyebl-schedule",
+ "version": 7,
+ "name": "",
+ "settings": {
+  "fill_direction": "x",
+  "serpentine": false,
+  "order": "least_travel",
+  "on_out_of_field": "ask",
+  "max_z_change_um": 2000.0
+ },
+ "vector_settings": {},
+ "fields": [
+  {
+   "column": {
+    "type": "column",
+    "label": "",
+    "enabled": true,
+    "preset": "5 nA",
+    "field_size": "500 \u00b5m",
+    "set_beam": true
+   },
+   "beam_calibration": {
+    "type": "beam_calibration",
+    "label": "",
+    "enabled": true,
+    "config": {
+     "pitch_um": 1.0,
+     "pixels": 5000,
+     "frames": 1,
+     "speed": "Slow 1",
+     "max_rms_um": 0.05,
+     "position": "",
+     "filter_periods": 3.0,
+     "focus_magnification": 10000,
+     "focus_iterations": 6,
+     "skip_left_um": 20.0
+    },
+    "mode": "measure"
+   },
+   "beam_current": {
+    "type": "beam_current",
+    "label": "",
+    "enabled": true,
+    "mode": "centre",
+    "current_pa": 5000.0,
+    "view_um": null,
+    "pixels": 256,
+    "settle_s": 0.5,
+    "samples": 5,
+    "map_n": [
+     4,
+     4
+    ],
+    "map_extent": 0.8,
+    "map_pixels": 512
+   },
+   "chips": [
+    {
+     "name": "Sample",
+     "origin": [
+      56000.0,
+      25600.0
+     ],
+     "height": {
+      "mode": "map",
+      "wd_mm": null,
+      "points": [
+       [
+        -5000.0,
+        -5000.0,
+        27.075
+       ],
+       [
+        5000.0,
+        -5000.0,
+        27.1161
+       ],
+       [
+        5000.0,
+        5000.0,
+        27.086
+       ],
+       [
+        -5000.0,
+        5000.0,
+        27.0446
+       ],
+       [
+        200.0,
+        200.0,
+        27.08
+       ]
+      ],
+      "z_um": 27000.0
+     },
+     "rotation_mrad": 0.0,
+     "scale": 1.0,
+     "shear_mrad": 0.0,
+     "exposures": [
+      {
+       "type": "exposure",
+       "label": "Chip_prime_contact_test_small.gds",
+       "enabled": true,
+       "chip": "Sample",
+       "path": "Chip_prime_contact_test_small.gds",
+       "top": "",
+       "layers": [
+        1
+       ],
+       "offset": [
+        0.0,
+        0.0
+       ],
+       "cell_origin": false,
+       "dose_uC_cm2": 300.0,
+       "step_nm": 60.0,
+       "order": "least_travel",
+       "global_align": true,
+       "global_markers": [
+        [
+         -200.0,
+         -200.0
+        ],
+        [
+         200.0,
+         -200.0
+        ],
+        [
+         200.0,
+         200.0
+        ],
+        [
+         -200.0,
+         200.0
+        ]
+       ],
+       "local_align": true,
+       "local_markers": [
+        [
+         -400.0,
+         -400.0
+        ],
+        [
+         400.0,
+         -400.0
+        ],
+        [
+         400.0,
+         400.0
+        ],
+        [
+         -400.0,
+         400.0
+        ],
+        [
+         -1000.0,
+         -1000.0
+        ],
+        [
+         1000.0,
+         -1000.0
+        ],
+        [
+         1000.0,
+         1000.0
+        ],
+        [
+         -1000.0,
+         1000.0
+        ],
+        [
+         -5000.0,
+         -5000.0
+        ],
+        [
+         5000.0,
+         -5000.0
+        ],
+        [
+         5000.0,
+         5000.0
+        ],
+        [
+         -5000.0,
+         5000.0
+        ]
+       ],
+       "view_um": 40.0,
+       "align_tolerance_um": 0.5,
+       "array": false,
+       "array_n": [
+        2,
+        2
+       ],
+       "array_pitch": [
+        10.0,
+        10.0
+       ],
+       "array_dose_step": 0.1,
+       "array_same_field": true,
+       "array_centered": false
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
