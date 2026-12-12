@@ -24,6 +24,14 @@ dead time of the last interval only - handy for checking the beam current.
 Jobs stop it for their duration (they own the MCA) and it re-arms afterwards.
 The beam is not touched (the SEM positions it).
 
+Connection
+----------
+The controller is built whether or not the pulse processor is there (it may be passed
+unopened).  :attr:`EDSController.connected` says if it answers; :meth:`EDSController.reconnect`
+(re)opens it in the same objects (refused while an acquisition runs).  Every change is an
+event: ``connected`` (data: ``info``, ``channels``) or ``disconnected`` (data: ``reason``).
+Spectra, maps and line scans are refused while not connected; electron images (DAQ only) are not.
+
 Each pixel is a separate preset-real-time acquisition while the beam is held
 on it (see :mod:`easyebl.eds.beam`): move → wait for the beam to be there (+
 settle) → enable the MCA (it stops itself after the preset) → move to the next
@@ -226,6 +234,61 @@ class EDSController:
         self._idle_armed = False
         self._idle_error: str | None = None
         self.idle_spectrum: Spectrum | None = None
+        if hasattr(mca, "add_connection_listener"):
+            mca.add_connection_listener(self._mca_connection)
+
+    # ------------------------------------------------------------ connection
+    #: job kinds that need the pulse processor
+    MCA_JOBS = ("spectrum", "map", "linescan")
+
+    @property
+    def connected(self) -> bool:
+        """True while the pulse processor is open and answers."""
+        return bool(self.mca.is_open)
+
+    def reconnect(self) -> bool:
+        """Close the pulse processor (if open) and open it again – also its first open, after a
+        failed one or after it was unplugged.  Model, serial, channels and preset are re-read.
+
+        Refused (``RuntimeError``) while an acquisition runs or another owner (e.g. the processor
+        dialog) holds the processor: stop it first.  Raises the processor's error (``MCAError``)
+        if it does not answer; the controller then stays not connected.  Returns True."""
+        if self._closed:
+            raise RuntimeError("EDS controller closed")
+        if self.busy:
+            raise RuntimeError(f"EDS busy ({self._job.description}): stop the acquisition before reconnecting")
+        owner = getattr(self.mca, "owner", None)
+        if owner is not None and owner != self.handle.owner:
+            raise RuntimeError(f"the pulse processor is in use by '{owner}'")
+        with self._mca_lock:  # no idle read-out meanwhile; a job cannot start (it takes this lock)
+            if self.busy:
+                raise RuntimeError(f"EDS busy ({self._job.description}): stop the acquisition before reconnecting")
+            self._idle_armed = False
+            self._idle_error = None
+            if hasattr(self.mca, "reconnect"):
+                self.mca.reconnect()
+            else:
+                with contextlib.suppress(Exception):
+                    self.mca.close()
+                self.mca.open()
+        self._idle_wake.set()
+        return True
+
+    def _mca_connection(self, connected: bool, reason: str = "") -> None:
+        """Connection listener of the pulse processor (any thread)."""
+        if connected:
+            self._idle_armed = False
+            self._idle_error = None
+            info = self.mca.info()
+            n = int(self.mca.channels)
+            what = " ".join(str(info[k]) for k in ("model", "serial") if info.get(k) not in (None, ""))
+            self.events.emit("connected", f"{self.mca.name} connected" + (f": {what}" if what else "")
+                             + f", {n} channels", info=info, channels=n)
+            self._idle_wake.set()
+        else:
+            self._idle_armed = False
+            self.events.emit("disconnected", f"{self.mca.name} not connected" + (f": {reason}" if reason else ""),
+                             reason=reason)
 
     # ------------------------------------------------------------ settings
     @property
@@ -275,6 +338,8 @@ class EDSController:
                 raise RuntimeError("EDS controller closed")
             if self.busy:
                 raise RuntimeError(f"EDS busy: {self._job.description}")
+            if kind in self.MCA_JOBS and not self.connected:
+                raise RuntimeError(f"EDS not connected ({self.mca.name}): reconnect it first")
             job = EDSJob(kind, description, next(self._ids))
             self._job = job
         t = threading.Thread(target=self._run_job, args=(job, fn, args), name=f"easyebl-eds-{kind}", daemon=True)
@@ -388,6 +453,8 @@ class EDSController:
             except Exception:  # noqa: BLE001
                 pass
         self.stop_idle_monitor()
+        if hasattr(self.mca, "remove_connection_listener"):
+            self.mca.remove_connection_listener(self._mca_connection)
         self.handle.close()
 
     # ------------------------------------------------------------ idle monitor

@@ -458,3 +458,44 @@ def test_chamberscope_warning_over_the_live_plot(qtbot, eds):
                                              + 400 * np.exp(-0.5 * ((e - 1.74) / 0.04) ** 2)), 0)
     w._show_live(Spectrum(normal, cal, 0.25, 0.2))
     assert lb.isHidden()
+
+
+def test_window_without_a_connected_processor(qtbot, tmp_path):
+    """The window builds on a controller whose DP5 is not open: acquisition controls greyed
+    ("EDS not connected"), enabled when it connects, greyed again when it is unplugged."""
+    from easyebl.eds.gui.window import EDSWindow
+
+    cfg = DAQConfig.usb6363()
+    mgr = DAQManager(SimulatedBackend(cfg, SimParams(realtime=True))).open()
+    dpp = create_pulse_processor("mock", call_timeout=2.0, heartbeat_s=0.1)  # not opened
+    settings = EDSSettings(path=str(tmp_path / "eds.json"))
+    settings.idle_update_s = 0.2
+    ctrl = EDSController(mgr, dpp, FieldCalibration(100.0, cfg.ao_limit_v), settings.energy_calibration)
+    w = EDSWindow(ctrl, settings, simulated=True)
+    w._ask_unsaved = lambda items: "discard"
+    qtbot.addWidget(w)
+    w.show()
+    try:
+        controls = (w.b_acquire, w.b_map, w.b_line, w.sp_speed, w.b_processor, w.a_processor)
+        assert not any(c.isEnabled() for c in controls)
+        assert w.b_acquire.toolTip() == "EDS not connected" and w.b_image.isEnabled()
+        assert w._context({})["processor"]["channels"] == 1024
+        w.open_processor()  # refused quietly, no dialog
+        assert w.reconnect()
+        qtbot.waitUntil(lambda: all(c.isEnabled() for c in controls), timeout=5000)
+        assert w.b_acquire.toolTip().startswith("acquire a spectrum")
+        assert not w._emin_pending  # the slow threshold was written on connect
+        assert float(dpp.get_settings(["THSL"])["THSL"]) == pytest.approx(
+            ctrl.thsl_for(settings.min_energy_kev), abs=0.01)
+        dpp.mock_transport.unplug()
+        qtbot.waitUntil(lambda: not w.b_acquire.isEnabled(), timeout=5000)
+        assert w.b_acquire.toolTip() == "EDS not connected" and not w.sp_speed.isEnabled()
+        assert "not connected" in w.log.toPlainText()
+        assert not w.reconnect()  # still unplugged: reported, nothing raised
+        dpp.mock_transport.plug()
+        assert w.reconnect()
+        qtbot.waitUntil(lambda: w.b_acquire.isEnabled() and w.sp_speed.isEnabled(), timeout=5000)
+    finally:
+        w.close()
+        dpp.close()
+        mgr.close()

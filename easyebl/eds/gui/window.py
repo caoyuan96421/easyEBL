@@ -245,10 +245,15 @@ class EDSWindow(QtWidgets.QMainWindow):
         self.timer.start(self.TICK_MS)
         cap = controller.handle.capabilities()
         self.setWindowTitle(f"easyEBL EDS – {controller.mca.name} + {cap.name}[*]")
-        self.notify(f"Pulse processor: {controller.mca.name} ({controller.mca.channels} channels); "
-                    f"DAQ: {cap.name}; beam {controller.beam_kv:g} kV")
+        self._connected_shown = None  # the connection state the controls show (see _sync_connection)
+        if controller.connected:
+            self.notify(f"Pulse processor: {controller.mca.name} ({controller.mca.channels} channels); "
+                        f"DAQ: {cap.name}; beam {controller.beam_kv:g} kV")
+        else:
+            self.notify(f"Pulse processor: {controller.mca.name} not connected; "
+                        f"DAQ: {cap.name}; beam {controller.beam_kv:g} kV")
         self._emin_pending = True
-        self.apply_min_energy()
+        self._sync_connection()  # enables / disables the acquisition controls; writes Min. energy
         if self.settings.idle_monitor:
             self.ctrl.start_idle_monitor(self.settings.idle_update_s)
         self._update_status()
@@ -499,6 +504,7 @@ class EDSWindow(QtWidgets.QMainWindow):
         b = QtWidgets.QPushButton("Processor…")
         b.setToolTip("pulse processor settings")
         b.clicked.connect(self.open_processor)
+        self.b_processor = b
         r.addWidget(b)
         v.addLayout(r)
         return g
@@ -825,7 +831,9 @@ class EDSWindow(QtWidgets.QMainWindow):
         m.addAction("Save electron image…", self.save_image)
         m = mb.addMenu("&Tools")
         m.addAction("Energy calibration…", self.open_calibration)
-        m.addAction("Pulse processor…", self.open_processor)
+        self.a_processor = m.addAction("Pulse processor…", self.open_processor)
+        self.a_reconnect = m.addAction("Reconnect pulse processor", self.reconnect)
+        self.a_reconnect.setToolTip("close and reopen the pulse processor (e.g. after it was unplugged)")
 
     def _make_status(self):
         sb = self.statusBar()
@@ -1937,7 +1945,7 @@ class EDSWindow(QtWidgets.QMainWindow):
         else:
             self.sp_speed.addItem("custom (set in the processor dialog)", None)
             self.sp_speed.setCurrentIndex(self.sp_speed.count() - 1)
-        self.sp_speed.setEnabled(bool(speeds))
+        self.sp_speed.setEnabled(bool(speeds) and self.ctrl.connected)
         self.sp_speed.blockSignals(False)
 
     def _speed_chosen(self, i: int):
@@ -1964,7 +1972,7 @@ class EDSWindow(QtWidgets.QMainWindow):
         """Write the slow threshold for the minimum energy (deferred while an acquisition runs)."""
         e = float(self.sp_emin.value())
         self.settings.min_energy_kev = e
-        if self.ctrl.busy:
+        if self.ctrl.busy or not self.ctrl.connected:  # written after the acquisition / on connect
             self._emin_pending = True
             return
         try:
@@ -1990,6 +1998,9 @@ class EDSWindow(QtWidgets.QMainWindow):
 
     def open_processor(self):
         if self._busy():
+            return
+        if not self.ctrl.connected:
+            self.notify(self.NOT_CONNECTED)
             return
         d = ProcessorDialog(self.ctrl.mca, self)
         d.channelsChanged.connect(lambda o, n: self.notify(
@@ -2074,6 +2085,7 @@ class EDSWindow(QtWidgets.QMainWindow):
 
     def _tick(self):
         self._follow_microscope_kv()
+        self._sync_connection()
         f = self._field()
         if f != getattr(self, "_field_shown", None):
             self._field_changed()
@@ -2106,8 +2118,10 @@ class EDSWindow(QtWidgets.QMainWindow):
 
     def _event(self, ev):
         d = ev.data
-        if ev.kind in ("error", "warning", "job_started", "job_done", "settings", "info"):
+        if ev.kind in ("error", "warning", "job_started", "job_done", "settings", "info", "disconnected"):
             self.notify(ev.message)
+        if ev.kind in ("connected", "disconnected"):
+            self._sync_connection()
         if ev.kind in ("job_started", "job_done"):
             self._live_prev = self._live_px = None
         if ev.kind == "spectrum":
@@ -2230,6 +2244,49 @@ class EDSWindow(QtWidgets.QMainWindow):
                     f"{sm.sum_spectrum().total:,} counts" + (f", overhead {oh * 1e3:.0f} ms/px" if oh else ""))
         self._maps_changed()  # final maps of the whole scan (E0 from its sum spectrum)
         self._update_maps(force=True)
+
+    # ================================================================ connection
+    NOT_CONNECTED = "EDS not connected"
+
+    def _mca_controls(self) -> list:
+        """Controls that need the pulse processor (disabled while it is not connected)."""
+        return [self.b_acquire, self.b_map, self.b_line, self.sp_speed, self.b_processor, self.a_processor]
+
+    def _sync_connection(self) -> None:
+        """Show the processor's connection state: on a change the acquisition controls are
+        greyed (tooltip "EDS not connected") or enabled again, and on connect the speed list,
+        the slow threshold (Min. energy) and the channel count are refreshed."""
+        on = bool(self.ctrl.connected)
+        if on == self._connected_shown:
+            return
+        first = self._connected_shown is None
+        self._connected_shown = on
+        for wd in self._mca_controls():
+            if not hasattr(wd, "_tip_connected"):
+                wd._tip_connected = wd.toolTip()
+            wd.setToolTip(wd._tip_connected if on else self.NOT_CONNECTED)
+            wd.setEnabled(on)
+        if on:
+            self._fill_speeds()  # enables the speed box if the processor has presets
+            self._emin_pending = True
+            self.apply_min_energy()
+            if not first:
+                self.notify(f"{self.ctrl.mca.name} connected ({self.ctrl.mca.channels} channels)")
+        elif not first:
+            self._fill_speeds()
+
+    def reconnect(self) -> bool:
+        """Reconnect the pulse processor (refused while an acquisition runs)."""
+        if self._busy():
+            return False
+        try:
+            self.ctrl.reconnect()
+        except Exception as e:  # noqa: BLE001 - shown to the user
+            self.notify(f"reconnect failed: {e}")
+            self._sync_connection()
+            return False
+        self._sync_connection()
+        return True
 
     def _update_status(self):
         st = self.ctrl.idle_state

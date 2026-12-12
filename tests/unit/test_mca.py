@@ -1,5 +1,6 @@
 """Pulse-processor HAL: the DP5 adapter (on the driver's mock device)."""
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from easyebl.hal.mca import (
     DP5PulseProcessor,
     MCABusyError,
+    MCAError,
     MCAReading,
     create_pulse_processor,
 )
@@ -98,3 +100,106 @@ def test_speed_preset_table():
 
     assert SPEEDS[1]["config"]["TPFA"] == "100"  # 50 ns did not work reliably
     assert {s["config"]["BLRU"] for s in SPEEDS.values()} == {"0"}  # one baseline restorer setting
+
+
+# ------------------------------------------------------------------ connection (open / loss / reopen)
+def test_dp5_driver_opens_again_after_a_failed_open():
+    from easyebl.hal.dp5 import DP5
+    from easyebl.hal.dp5.mock import MockTransport
+
+    t = MockTransport(seed=1)
+    t.present = False
+    dev = DP5(t, call_timeout=2.0)
+    with pytest.raises(IOError):
+        dev.open()
+    assert not dev.is_open
+    t.plug()
+    try:
+        assert dev.open().is_open and dev.status().serial_number  # no early return on the dead worker
+    finally:
+        dev.close()
+
+
+def test_processor_unopened_then_failed_open_then_open():
+    p = DP5PulseProcessor(mock=True, call_timeout=2.0)
+    seen = []
+    p.add_connection_listener(lambda on, why: seen.append(on))
+    assert not p.connected and p.channels == DP5PulseProcessor.DEFAULT_CHANNELS and p.info() == {}
+    with pytest.raises(MCAError, match="not connected"):
+        p.status()
+    p.mock_transport.unplug()
+    t0 = time.monotonic()
+    with pytest.raises(MCAError, match="cannot open"):
+        p.open()
+    assert time.monotonic() - t0 < 1.0 and not p.connected and "cannot open" in p.last_error
+    p.mock_transport.plug()
+    try:
+        assert p.open().connected and p.info()["serial"] and p.status().real_time >= 0
+        assert seen == [True] and p.last_error == ""
+    finally:
+        p.close()
+    assert seen == [True, False] and not p.connected
+    assert p.reconnect().connected  # the same object opens again after close
+    p.close()
+
+
+def test_unplugged_dp5_is_detected_and_reconnects():
+    p = DP5PulseProcessor(mock=True, call_timeout=2.0, heartbeat_s=0.1).open()
+    seen = []
+    p.add_connection_listener(lambda on, why: seen.append((on, why)))
+    try:
+        p.mock_transport.unplug()
+        deadline = time.monotonic() + 3.0
+        while p.connected and time.monotonic() < deadline:  # nobody uses it: the heartbeat notices
+            time.sleep(0.02)
+        assert not p.connected and seen and seen[0][0] is False and "lost" in seen[0][1]
+        with pytest.raises(MCAError, match="not connected"):
+            p.read()
+        with pytest.raises(MCAError):  # still unplugged
+            p.reconnect()
+        p.mock_transport.plug()
+        assert p.reconnect().connected and seen[-1] == (True, "")
+        r = p.read(clear=True)
+        assert r.counts.size == p.channels
+    finally:
+        p.close()
+
+
+def test_dp5_lost_on_transport_errors_while_in_use():
+    p = DP5PulseProcessor(mock=True, call_timeout=2.0, heartbeat_s=None).open()
+    try:
+        p.mock_transport.unplug()
+        with pytest.raises(Exception):
+            p.status()  # ENODEV: lost at once
+        assert not p.connected and p.device.lost is not None
+    finally:
+        p.close()
+
+
+def test_dp5_lost_after_repeated_call_timeouts():
+    from easyebl.hal.dp5 import DP5
+    from easyebl.hal.dp5.mock import MockTransport
+
+    class Hanging(MockTransport):
+        hang = False
+
+        def transact(self, *a, **kw):
+            if self.hang:
+                time.sleep(0.6)
+            return super().transact(*a, **kw)
+
+    t = Hanging(seed=1)
+    dev = DP5(t, call_timeout=0.2)
+    events = []
+    dev.add_listener(lambda ev, payload: events.append(ev))
+    dev.open()
+    try:
+        t.hang = True
+        for _ in range(DP5.max_call_timeouts):
+            with pytest.raises(TimeoutError):
+                dev.status()
+        assert not dev.is_open and "lost" in events
+        t.hang = False
+        assert dev.open().is_open and dev.status() is not None
+    finally:
+        dev.close()

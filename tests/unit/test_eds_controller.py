@@ -197,3 +197,67 @@ def test_min_energy_sets_the_slow_threshold(rig):
     k = int(ctrl.energy_calibration.channel(1.0))
     assert sp.total > 0 and sp.counts[:k].sum() == 0  # nothing below the cut-off
     assert ctrl.thsl_for(100.0) == ctrl.THSL_MAX  # clamped to the DP5 range
+
+
+def _wait_event(sub, kind, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for ev in sub.drain():
+            if ev.kind == kind:
+                return ev
+        time.sleep(0.02)
+    raise AssertionError(f"no '{kind}' event")
+
+
+def test_controller_with_an_unopened_processor_connects_and_reconnects():
+    """The controller is built whether or not the DP5 is there; reconnect() opens it in place."""
+    cfg = DAQConfig.usb6363()
+    mgr = DAQManager(SimulatedBackend(cfg, SimParams(realtime=True))).open()
+    dpp = create_pulse_processor("mock", call_timeout=2.0, heartbeat_s=0.1)  # not opened
+    ctrl = EDSController(mgr, dpp, FieldCalibration(100.0, cfg.ao_limit_v), EnergyCalibration(0.0, 0.01))
+    sub = ctrl.events.subscribe()
+    try:
+        assert not ctrl.connected and ctrl.cube_channels() == 1024
+        with pytest.raises(RuntimeError, match="not connected"):
+            ctrl.acquire_spectrum(0.1, at_um=(0.0, 0.0))
+        ctrl.start_idle_monitor(0.2)
+        time.sleep(0.3)
+        assert ctrl.idle_state == "not connected"
+        dpp.mock_transport.unplug()
+        with pytest.raises(Exception, match="cannot open"):
+            ctrl.reconnect()
+        assert not ctrl.connected
+        dpp.mock_transport.plug()
+        assert ctrl.reconnect() and ctrl.connected
+        ev = _wait_event(sub, "connected")
+        assert ev.data["channels"] == dpp.channels and ev.data["info"]["mock"] is True
+        _wait_event(sub, "idle_spectrum")  # the live read-out starts by itself
+        # unplugged: noticed, reported, acquisitions refused
+        dpp.mock_transport.unplug()
+        ev = _wait_event(sub, "disconnected")
+        assert "lost" in ev.data["reason"] and not ctrl.connected
+        assert ctrl.idle_state == "not connected"
+        with pytest.raises(RuntimeError, match="not connected"):
+            ctrl.acquire_map(2, 2, 0.01)
+        dpp.mock_transport.plug()
+        ctrl.reconnect()
+        _wait_event(sub, "connected")
+        assert ctrl.acquire_spectrum(0.2, at_um=(0.0, 0.0)).result(30).total > 0
+        _wait_event(sub, "idle_spectrum")
+    finally:
+        ctrl.close()
+        dpp.close()
+        mgr.close()
+
+
+def test_reconnect_is_refused_during_an_acquisition(rig):
+    mgr, dpp, ctrl = rig
+    job = ctrl.acquire_spectrum(5.0, at_um=(0.0, 0.0))
+    try:
+        with pytest.raises(RuntimeError, match="busy"):
+            ctrl.reconnect()
+        assert ctrl.connected
+    finally:
+        job.cancel()
+        job.result(30)
+    assert ctrl.reconnect() and ctrl.connected

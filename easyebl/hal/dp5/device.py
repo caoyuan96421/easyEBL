@@ -29,6 +29,13 @@ Listeners registered with ``add_listener(callback)`` are called **on the worker 
     "stopped"    payload = reason ("user", "preset", "error")
     "config"     payload = dict of settings written
     "error"      payload = exception
+    "lost"       payload = exception: the device stopped answering (unplugged, powered off) -
+                 the worker ends, ``is_open`` becomes False; ``open()`` again to reconnect
+
+Loss detection: a USB "no such device" error, ``max_io_failures`` failed transactions in a row
+or ``max_call_timeouts`` public calls in a row that the worker did not answer in time mark
+the device lost.  With ``heartbeat_s`` the idle worker asks for the status every that many
+seconds, so an unplugged DP5 is noticed even when nobody uses it.
 
 GUI code should marshal these to its own thread (e.g. emit a Qt signal).
 
@@ -53,6 +60,7 @@ import queue
 import threading
 import time
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as _FutureTimeout
 from typing import Callable, Iterable
 
 import numpy as np
@@ -81,7 +89,11 @@ class DP5:
     call_timeout   default seconds a public call waits for the worker (default 10 s).
     """
 
-    def __init__(self, transport=None, poll_interval: float = 0.5, call_timeout: float = 10.0):
+    max_io_failures = 3       # failed transactions in a row -> lost
+    max_call_timeouts = 2     # unanswered public calls in a row -> lost (the worker hangs)
+
+    def __init__(self, transport=None, poll_interval: float = 0.5, call_timeout: float = 10.0,
+                 heartbeat_s: float | None = None):
         if transport is None:
             from .transport import USBTransport
             transport = USBTransport()
@@ -111,34 +123,62 @@ class DP5:
         self.speed_overrides: dict = {}          # on top of every apply_speed(): {"TPFA": 800} or {1: {"TPFA": 100}}
         self.auto_thresholds: dict[int, dict] = {}  # speed -> {"THFA"} from auto_threshold()
         self._speed: int | None = None
+        self.heartbeat_s = heartbeat_s
+        self._lost: Exception | None = None
+        self._io_failures = 0
+        self._call_timeouts = 0
+        self._last_io = 0.0
 
     # ===================================================================================
     # lifecycle
     # ===================================================================================
     def open(self) -> "DP5":
-        """Open the transport, start the worker thread and read the device status."""
-        if self._thread is not None:
+        """Open the transport, start the worker thread and read the device status.
+
+        Also after a failed open() or a lost device: the dead worker is cleaned up first."""
+        if self.is_open:
             return self
-        self._stop_evt.clear()
+        self._discard_worker()
+        with self._lock:
+            self._lost = None
+            self._io_failures = self._call_timeouts = 0
+            self._running = False
+            self._status = None
+        self._q = queue.Queue()
+        self._stop_evt = threading.Event()
         ready: Future = Future()
-        self._thread = threading.Thread(target=self._run, args=(ready,), name="DP5-worker", daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(ready, self._q, self._stop_evt),
+                                        name="DP5-worker", daemon=True)
         self._thread.start()
-        ready.result(timeout=self.call_timeout)        # re-raises open errors
+        try:
+            ready.result(timeout=self.call_timeout)    # re-raises open errors
+        except BaseException:
+            self._discard_worker()
+            raise
         return self
+
+    def _discard_worker(self, join_s: float = 2.0):
+        """Stop a worker that is no longer usable (failed open, lost device) and forget it."""
+        t = self._thread
+        if t is None:
+            return
+        self._stop_evt.set()
+        self._q.put(None)
+        if t is not threading.current_thread():
+            t.join(timeout=join_s)
+        self._thread = None
 
     def close(self):
         """Stop acquisition (disables the MCA), stop the worker and release the device."""
         if self._thread is None:
             return
-        try:
-            if self._running:
-                self.stop()
-        except Exception as ex:                        # device may already be gone
-            log.warning("stop on close failed: %s", ex)
-        self._stop_evt.set()
-        self._q.put(None)
-        self._thread.join(timeout=5)
-        self._thread = None
+        if self.is_open:
+            try:
+                if self._running:
+                    self.stop()
+            except Exception as ex:                    # device may already be gone
+                log.warning("stop on close failed: %s", ex)
+        self._discard_worker(join_s=5)
 
     def __enter__(self):
         return self.open()
@@ -148,8 +188,26 @@ class DP5:
 
     @property
     def is_open(self) -> bool:
-        """True while the worker thread is running (between open() and close())."""
-        return self._thread is not None and self._thread.is_alive()
+        """True while the worker thread is running and the device answers (between open() and
+        close(), until the device is lost)."""
+        t = self._thread
+        return t is not None and t.is_alive() and self._lost is None
+
+    @property
+    def lost(self) -> Exception | None:
+        """Why the device was declared lost (None while it answers, or before open())."""
+        return self._lost
+
+    def _mark_lost(self, ex: Exception):
+        with self._lock:
+            if self._lost is not None:
+                return
+            self._lost = ex
+            self._running = False
+        self._stop_evt.set()
+        self._q.put(None)
+        log.error("DP5 lost: %s", ex)
+        self._emit("lost", ex)
 
     # ===================================================================================
     # listeners
@@ -182,12 +240,29 @@ class DP5:
         if threading.current_thread() is self._thread:
             return fn(*args, **kw)                     # re-entrant call from a listener / job
         if not self.is_open:
-            raise P.DP5Error("DP5 not open")
+            raise P.DP5Error("DP5 not connected" if self._lost is not None else "DP5 not open")
         fut: Future = Future()
         self._q.put((fn, args, kw, fut))
-        return fut.result(timeout=timeout or self.call_timeout)
+        try:
+            res = fut.result(timeout=timeout or self.call_timeout)
+        except (TimeoutError, _FutureTimeout):
+            fut.cancel()
+            self._call_timeouts += 1
+            if self._call_timeouts >= self.max_call_timeouts:
+                self._mark_lost(P.DP5Error(f"no answer from the DP5 worker ({self._call_timeouts} calls timed out)"))
+            raise
+        self._call_timeouts = 0
+        return res
 
-    def _run(self, ready: Future):
+    @staticmethod
+    def _device_gone(ex: Exception) -> bool:
+        """A transport error that means the device is not there any more (USB 'no such device')."""
+        import errno
+        return (getattr(ex, "backend_error_code", None) == -4          # LIBUSB_ERROR_NO_DEVICE
+                or getattr(ex, "errno", None) == errno.ENODEV
+                or "transport not open" in str(ex))
+
+    def _run(self, ready: Future, q: "queue.Queue", stop_evt: threading.Event):
         try:
             self._t.open()
             st = self._w_status()
@@ -202,12 +277,13 @@ class DP5:
             ready.set_exception(ex)
             return
 
-        while not self._stop_evt.is_set():
+        self._last_io = time.monotonic()
+        while not stop_evt.is_set():
             with self._lock:
                 running, next_poll = self._running, self._next_poll
             wait = max(0.0, next_poll - time.monotonic()) if running else 0.25
             try:
-                item = self._q.get(timeout=wait)
+                item = q.get(timeout=wait)
             except queue.Empty:
                 item = None
             if item is not None:
@@ -217,19 +293,53 @@ class DP5:
                         fut.set_result(fn(*args, **kw))
                     except Exception as ex:
                         fut.set_exception(ex)
+            if stop_evt.is_set():
+                break
             with self._lock:
                 due = self._running and time.monotonic() >= self._next_poll
             if due:
                 self._w_poll()
+            elif (self.heartbeat_s and not running and q.empty()
+                  and time.monotonic() - self._last_io >= self.heartbeat_s):
+                try:
+                    self._w_status()                   # is the device still there?
+                except Exception as ex:                # counted (and maybe "lost") by _w_transact
+                    log.debug("heartbeat failed: %s", ex)
 
         try:
             self._t.close()
         except Exception:
             pass
+        # calls queued while the worker stopped: fail them now instead of letting them time out
+        err = P.DP5Error("DP5 not connected" if self._lost is not None else "DP5 closed")
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None and item[3].set_running_or_notify_cancel():
+                item[3].set_exception(err)
 
     # ---- worker-side primitives (only call on the worker thread) ----------------------
     def _w_req(self, req, data=b"", timeout_ms=None) -> P.Packet:
-        pkt = self._t.transact(req[0], req[1], data, timeout_ms)
+        return self._w_check_ack(self._w_transact(req[0], req[1], data, timeout_ms), req)
+
+    def _w_transact(self, pid1, pid2, data=b"", timeout_ms=None) -> P.Packet:
+        """One transaction; counts transport failures and declares the device lost."""
+        try:
+            pkt = self._t.transact(pid1, pid2, data, timeout_ms)
+        except Exception as ex:
+            self._last_io = time.monotonic()
+            if threading.current_thread() is self._thread:   # not a stale worker of an earlier open()
+                self._io_failures += 1
+                if self._device_gone(ex) or self._io_failures >= self.max_io_failures:
+                    self._mark_lost(ex)
+            raise
+        self._last_io = time.monotonic()
+        self._io_failures = 0
+        return pkt
+
+    def _w_check_ack(self, pkt: P.Packet, req) -> P.Packet:
         if pkt.is_ack and pkt.pid2 not in P.ACK_OK_CODES:
             raise P.DP5AckError(pkt.pid2, pkt.data, req)
         return pkt
@@ -355,7 +465,7 @@ class DP5:
 
     def request(self, pid1: int, pid2: int, data: bytes = b"", timeout_ms: int | None = None) -> P.Packet:
         """Send an arbitrary packet and return the response (escape hatch for unlisted commands)."""
-        return self._call(lambda: self._t.transact(pid1, pid2, data, timeout_ms))
+        return self._call(lambda: self._w_transact(pid1, pid2, data, timeout_ms))
 
     def diagnostic_data(self) -> bytes:
         """Raw diagnostic block (0x03 0x05 -> 0x82 0x05); takes up to 2.5 s."""

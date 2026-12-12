@@ -4,10 +4,13 @@ dp5.mock - a simulated DP5 speaking the real packet protocol, for testing withou
 ``MockTransport`` implements the same ``open/close/transact`` interface as ``USBTransport``.
 It accumulates a Fe-55 (Mn K) spectrum at ~``cps`` counts/s while the MCA is enabled, honours
 MCAC / GAIN / THSL / PRET, read-and-clear requests, configuration write/readback and ACKs.
+``unplug()`` / ``plug()`` simulate pulling and re-inserting the USB cable (tests of the
+connection handling): while unplugged, open() fails and transactions raise ENODEV like pyusb.
 """
 
 from __future__ import annotations
 
+import errno
 import threading
 import time
 
@@ -25,6 +28,7 @@ class MockTransport:
         self.cfg.update({"MCAC": "1024", "GAIN": "20", "AINP": "POS", "PRET": "OFF", "TPEA": "4.000"})
         self._lock = threading.Lock()
         self.is_open = False
+        self.present = True                     # False: "unplugged" (see unplug())
         self.reject: set[str] = set()
         self.misc = bytearray(b"mock DP5 misc data".ljust(512, b"\x00"))           # commands to answer with BAD_PARAMETER (tests)
         self._reset_counters()
@@ -38,7 +42,18 @@ class MockTransport:
         self._t_last = time.monotonic()
 
     def open(self):
+        if not self.present:
+            raise IOError("No DP5 found (mock unplugged)")
         self.is_open = True
+
+    def unplug(self):
+        """Simulate pulling the USB cable (the DP5 forgets its counting state)."""
+        with self._lock:
+            self.present = False
+            self._reset_counters()
+
+    def plug(self):
+        self.present = True
 
     def close(self):
         self.is_open = False
@@ -126,6 +141,8 @@ class MockTransport:
     # ---------------- protocol ----------------
     def transact(self, pid1, pid2, data=b"", timeout_ms=None) -> P.Packet:
         with self._lock:
+            if not self.present:
+                raise OSError(errno.ENODEV, "No such device (mock unplugged)")
             time.sleep(0.003)
             self._advance()
             ack = lambda code=0, d=b"": P.Packet(P.RSP_ACK, code, d)
