@@ -1730,8 +1730,8 @@ def test_sem_center_with_stage_in_the_program(ui, qtbot):
     x0, y0 = st.positions["X"], st.positions["Y"]
     c = sem.engine.config.center_um
     sem.center_with_stage(c[0] + 4.0, c[1] - 3.0)  # behind the modal stage dialog, which closes itself
-    assert st.positions["X"] == pytest.approx(x0 - 4.0, abs=0.5) and st.positions["Y"] == pytest.approx(y0 - 3.0,
-                                                                                                        abs=0.5)
+    assert st.positions["X"] == pytest.approx(x0 - 4.0, abs=1.0)  # (a move ends within 1 µm)
+    assert st.positions["Y"] == pytest.approx(y0 - 3.0, abs=1.0)
 
 
 def test_focus_prompt_in_the_program(ui, qtbot):
@@ -2136,35 +2136,35 @@ def test_show_stage_outlines_the_sample_stage(win, qtbot, monkeypatch):
 
 
 def test_the_run_error_dialog(qtbot):
-    """An error during a run: Retry ("Resync and retry" with the link uncertain) / Ignore / Abort; the
+    """An error during a run: Retry ("Reconnect and retry" with the link not connected) / Ignore / Abort; the
     run's Abort answers an open question with Abort."""
     from easyebl.litho.module.hardware import BackendHardware, GuiBridge
     from easyebl.litho.runner import RunError
 
     hw = BackendHardware(None, None, None, GuiBridge())
-    rep = RunError(3, "Exposure", "field F2 (2/4)", "StageError: stuck", link="uncertain (no response)",
+    rep = RunError(3, "Exposure", "field F2 (2/4)", "StageError: stuck", link="the SEM link not connected (no response)",
                    link_log="C:/logs/link_1.log", written=True)
     out = []
     threading.Thread(target=lambda: out.append(hw.ask_error(rep)), daemon=True).start()
     qtbot.waitUntil(lambda: getattr(hw, "error_box", None) is not None)
     box = hw.error_box
-    assert {b.text() for b in box.buttons()} == {"Resync and retry", "Ignore and continue", "Abort the run"}
+    assert {b.text() for b in box.buttons()} == {"Reconnect and retry", "Ignore and continue", "Abort the run"}
     assert "MAY BE ALREADY WRITTEN" in box.text() and "link_1.log" in box.text()
     assert box.defaultButton().text() == "Abort the run"  # part written: no Retry by default
     next(b for b in box.buttons() if b.text() == "Ignore and continue").click()
     qtbot.waitUntil(lambda: out == ["ignore"])
     # retry / abort only (the link check); the run's Abort answers it
-    rep = RunError(-1, "before the steps", "", "LinkProblem: the microscope link is uncertain",
-                   choices=("retry", "abort"), link="uncertain")
+    rep = RunError(-1, "before the steps", "", "LinkProblem: the SEM link is not connected",
+                   choices=("retry", "abort"), link="the SEM link not connected")
     threading.Thread(target=lambda: out.append(hw.ask_error(rep)), daemon=True).start()
     qtbot.waitUntil(lambda: getattr(hw, "error_box", None) is not None)
-    assert {b.text() for b in hw.error_box.buttons()} == {"Resync and retry", "Abort the run"}
+    assert {b.text() for b in hw.error_box.buttons()} == {"Reconnect and retry", "Abort the run"}
     hw.abort()
     qtbot.waitUntil(lambda: len(out) == 2)
     assert out[1] == "abort"
 
 
-def test_backend_link_problem_resync_and_held_reads():
+def test_backend_link_problem_reconnect_and_held_reads():
     import contextlib
 
     from easyebl.litho.module.hardware import BackendHardware, GuiBridge
@@ -2178,11 +2178,16 @@ def test_backend_link_problem_resync_and_held_reads():
             yield self
 
     class _Link:
-        state, error, saved_logs = "uncertain", "no response to '#00R3'", ["a.log", "b.log"]
+        state, error, saved_logs = "disconnected", "no response to '#00R3'", ["a.log", "b.log"]
         _poller = _Poller()
 
-        def resync(self):
+        def reconnect(self):
+            import concurrent.futures
+
             self.state, self.error = "connected", None
+            f = concurrent.futures.Future()
+            f.set_result(True)
+            return f
 
     class _Stage:
         positions = {"X": 1.0, "Y": 2.0, "Z": 15000.0}
@@ -2198,7 +2203,7 @@ def test_backend_link_problem_resync_and_held_reads():
         link, stage = _Link(), _Stage()
 
     hw = BackendHardware(None, None, _Bundle(), GuiBridge())
-    assert hw.link_problem() == "uncertain (no response to '#00R3')" and hw.link_log() == "b.log"
+    assert hw.link_problem() == "the SEM link not connected (no response to '#00R3')" and hw.link_log() == "b.log"
     assert hw.resync_link() == "stage reads X 1.0, Y 2.0, Z 15000.0 µm" and hw.link_problem() is None
     with hw._reads_held():
         assert _Link._poller.held_n == 1

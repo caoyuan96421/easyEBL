@@ -183,6 +183,7 @@ class SimulatedInstrument:
                 if self.faults.sem_silent_after_stage_drop:
                     self.faults.sem_silent_after_stage_drop -= 1
                     self._sem_silent = True
+                self._note_drop(text)
                 return
             if sem_reply and getattr(self, "_sem_silent", False):
                 self._sem_silent = False
@@ -190,6 +191,8 @@ class SimulatedInstrument:
             if sem_reply or text[:1].isdigit():
                 if self.faults.drop_next_reply:
                     self.faults.drop_next_reply -= 1
+                    if not sem_reply:
+                        self._note_drop(text)
                     return
             if sem_reply and self.faults.garble_next_echo:
                 self.faults.garble_next_echo -= 1
@@ -199,6 +202,11 @@ class SimulatedInstrument:
         if delay:
             time.sleep(delay)
         self._rx.put((text + self.options.terminator).encode("ascii"))
+
+    def _note_drop(self, text: str) -> None:
+        hook = getattr(self, "on_drop", None)
+        if hook is not None:
+            hook(text)
 
     def emit_event(self, text: str) -> None:
         """Inject an asynchronous line (e.g. ``"011"`` limit event, ``"SYS00-1234"``)."""
@@ -539,3 +547,74 @@ class SimulatedInstrument:
 
 def _signed24(n: int) -> int:
     return n - (1 << 24) if n & 0x800000 else n
+
+
+_RE_SIM_FRAME = re.compile(r"\*0D001A([A-Z])--(.+)$")
+#: lines the controller sends on its own count (motion events, limit / touch lines)
+_RE_SIM_OWN = re.compile(r"^[0-2][01][0-9ABCDKL]$")
+
+
+class FramedStagePort:
+    """The stage controller on its own port, as seen on COM7 (2026-12-10): a
+    :class:`~easyebl.microscope.s3000.transport.Transport` in front of a :class:`SimulatedInstrument`
+    (its stage part, always enabled).  It takes ``*0D001A<letter>--<command>`` lines (anything else
+    gets no answer, like the controller), answers ``*0C010A<that letter>--<reply>`` and sends events,
+    limit and touch lines as ``*0D010A<its own letter>--<line>``."""
+
+    def __init__(self, inner: SimulatedInstrument | None = None):
+        self.inner = inner or SimulatedInstrument(SimOptions(stage_enabled=True))
+        self.inner.sem["STAGE"] = "ON"
+        self._inbuf = bytearray()
+        self._outbuf = bytearray()
+        self._letters: list[str] = []  # commands not answered yet, oldest first
+        self.inner.on_drop = self._dropped  # an answer lost by a fault: its letter goes too
+        self._own = 0
+        self._lock = threading.Lock()
+        self.received: list[str] = []  # framed lines as received
+
+    def write(self, data: bytes) -> None:
+        with self._lock:
+            self._inbuf.extend(data)
+            lines = []
+            while (idx := self._inbuf.find(b"\r")) >= 0:
+                lines.append(bytes(self._inbuf[:idx]).decode("ascii", errors="replace"))
+                del self._inbuf[: idx + 1]
+            for line in lines:
+                self.received.append(line)
+                m = _RE_SIM_FRAME.match(line)
+                if m:
+                    self._letters.append(m[1])
+        for line in lines:
+            m = _RE_SIM_FRAME.match(line)
+            if m:
+                self.inner.write(("#" + m[2] + "\r").encode("ascii"))
+
+    def read(self, timeout: float) -> bytes:
+        data = self.inner.read(timeout)
+        if not data:
+            return b""
+        out = bytearray()
+        with self._lock:
+            self._outbuf.extend(data)
+            while (idx := self._outbuf.find(b"\r")) >= 0:
+                line = bytes(self._outbuf[:idx]).decode("ascii", errors="replace").strip("\n")
+                del self._outbuf[: idx + 1]
+                if not line:
+                    continue
+                if _RE_SIM_OWN.match(line):
+                    letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[self._own % 26]
+                    self._own += 1
+                    out.extend(f"*0D010A{letter}--{line}\r".encode("ascii"))
+                else:
+                    letter = self._letters.pop(0) if self._letters else "?"
+                    out.extend(f"*0C010A{letter}--{line}\r".encode("ascii"))
+        return bytes(out)
+
+    def _dropped(self, text: str) -> None:
+        if not _RE_SIM_OWN.match(text):
+            with self._lock:
+                if self._letters:
+                    self._letters.pop(0)
+
+    def close(self) -> None:
+        self.inner.close()

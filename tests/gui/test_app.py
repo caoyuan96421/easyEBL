@@ -42,7 +42,7 @@ def test_the_window_shows_the_hardware(ui):
     mw = ui.main
     assert mw.isVisible()
     assert {k: l.property("state") for k, l in mw.status_lights.items()} == {"daq": "sim", "eds": "sim",
-                                                                               "microscope": "sim",
+                                                                               "microscope": "sim", "stage": "sim",
                                                                                "picoammeter": "sim"}
     assert not QtWidgets.QApplication.instance().quitOnLastWindowClosed()  # the program ends with shutdown()
 
@@ -69,7 +69,8 @@ def test_reconfigure_reconnects(ui, tmp_path):
     _flush(app)
     assert ui.asked and ui.main.sem is not old  # asked first, the subsystems built again
     st = ui.backend.status()
-    assert st["microscope"].state == "off" and st["eds"].state == "off" and st["daq"].state == "sim"
+    assert st["microscope"].state == "off" and st["stage"].state == "off" and st["eds"].state == "off"
+    assert st["daq"].state == "sim"
     assert SystemConfig.load(new.path).microscope.port == "none"  # saved
     ok, why = ui.available("eds")
     assert not ok and "not used" in why

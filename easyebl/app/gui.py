@@ -163,7 +163,7 @@ class HardwareDialog(QtWidgets.QDialog):
         b = QtWidgets.QToolButton()
         b.setText("↻")
         b.setToolTip("list the serial ports again")
-        b.clicked.connect(lambda: self._fill_ports(self.port()))
+        b.clicked.connect(lambda: (self._fill_ports(self.port()), self._fill_ports(self.stage_port(), stage=True)))
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.mic_port, 1)
         row.addWidget(b)
@@ -172,8 +172,14 @@ class HardwareDialog(QtWidgets.QDialog):
             self.mic_baud.addItem(f"{r} baud", r)
         self.mic_baud.setCurrentIndex(max(0, self.mic_baud.findData(m.baudrate)))
         self.mic_baud.setToolTip("the S-3000 uses 9600 baud, 8N1")
-        f.addRow("Port", row)
+        self.mic_stage_port = QtWidgets.QComboBox()
+        self.mic_stage_port.setEditable(True)
+        self.mic_stage_port.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self.mic_stage_port.setToolTip("the stage controller's own port (4800 baud, 8N1, framed lines); with the "
+                                       "Simulator above, the stage is simulated too")
+        f.addRow("SEM port", row)
         f.addRow("Baud rate", self.mic_baud)
+        f.addRow("Stage port", self.mic_stage_port)
         self.mic_mx = QtWidgets.QCheckBox("Mirror X: moving the stage to +X moves the SEM image of the sample to +x")
         self.mic_my = QtWidgets.QCheckBox("Mirror Y: moving the stage to +Y moves the SEM image of the sample to +y")
         self.mic_mx.setChecked(m.stage_mirror_x)
@@ -201,6 +207,7 @@ class HardwareDialog(QtWidgets.QDialog):
         dlay.addWidget(g)
         dlay.addStretch(1)
         self._fill_ports(m.port)
+        self._fill_ports(m.stage_port, stage=True)
 
         # --- wiring (the one place the DAQ channels are edited)
         from .wiring_gui import WiringEditor
@@ -251,29 +258,38 @@ class HardwareDialog(QtWidgets.QDialog):
         if path:
             self.daq_file.setText(path)
 
-    def _fill_ports(self, current: str):
-        self.mic_port.clear()
-        self.mic_port.addItem("Simulator", "sim")
-        self.mic_port.addItem("Not used", "none")
+    def _fill_ports(self, current: str, stage: bool = False):
+        box = self.mic_stage_port if stage else self.mic_port
+        box.clear()
+        if not stage:
+            box.addItem("Simulator", "sim")
+        box.addItem("Not used", "none")
         try:
             from serial.tools import list_ports
 
             for p in sorted(list_ports.comports(), key=lambda p: p.device):
-                self.mic_port.addItem(f"{p.device} – {p.description}", p.device)
+                box.addItem(f"{p.device} – {p.description}", p.device)
         except Exception:  # noqa: BLE001 - pyserial missing: the port can still be typed
             pass
-        i = self.mic_port.findData(current)
+        i = box.findData(current)
         if i < 0:
-            self.mic_port.addItem(current, current)
-            i = self.mic_port.count() - 1
-        self.mic_port.setCurrentIndex(i)
+            box.addItem(current, current)
+            i = box.count() - 1
+        box.setCurrentIndex(i)
+
+    @staticmethod
+    def _port_of(box) -> str:
+        i = box.currentIndex()
+        text = box.currentText().strip()
+        if i >= 0 and box.itemText(i) == text:
+            return box.itemData(i)
+        return text.split(" ")[0] if text else "none"  # typed by hand
 
     def port(self) -> str:
-        i = self.mic_port.currentIndex()
-        text = self.mic_port.currentText().strip()
-        if i >= 0 and self.mic_port.itemText(i) == text:
-            return self.mic_port.itemData(i)
-        return text.split(" ")[0] if text else "none"  # typed by hand
+        return self._port_of(self.mic_port)
+
+    def stage_port(self) -> str:
+        return self._port_of(self.mic_stage_port)
 
     def _sync(self):
         hw = self.daq_backend.currentData() == "nidaqmx"
@@ -360,6 +376,7 @@ class HardwareDialog(QtWidgets.QDialog):
                       invert_y=self.daq_inv_y.isChecked(), swap_xy=self.daq_swap.isChecked())
         eds = replace(b.eds, mca=self.eds_mca.currentData(), external_control=self.eds_external.isChecked())
         mic = replace(b.microscope, port=self.port(), baudrate=int(self.mic_baud.currentData()),
+                      stage_port=self.stage_port(),
                       stage_mirror_x=self.mic_mx.isChecked(), stage_mirror_y=self.mic_my.isChecked())
         pico = replace(b.picoammeter, kind=self.pico_kind.currentData(),
                        resource=self.pico_resource.text().strip() or "GPIB0::22::INSTR")
@@ -374,6 +391,7 @@ class HardwareDialog(QtWidgets.QDialog):
         self.wiring._set_range(c.daq.ai_range_v)
         self.eds_mca.setCurrentIndex(max(0, self.eds_mca.findData(c.eds.mca)))
         self._fill_ports(c.microscope.port)
+        self._fill_ports(c.microscope.stage_port, stage=True)
         self.mic_mx.setChecked(c.microscope.stage_mirror_x)
         self.mic_my.setChecked(c.microscope.stage_mirror_y)
         self.pico_kind.setCurrentIndex(max(0, self.pico_kind.findData(c.picoammeter.kind)))
@@ -385,6 +403,8 @@ class EasyEBLApp(QtCore.QObject):
     """The backend and the main window of one session (every subsystem is a part of it)."""
 
     STATUS_MS = 1000
+    #: (device key, error text – "" when connected) – a reconnect finished (from its thread)
+    _reconnected = QtCore.Signal(str, str)
 
     def __init__(self, config: SystemConfig, persistent: bool = True, eds_settings_path: str | None = None,
                  microscope_settings=None, microscope_delay_s: float = 0.25,
@@ -408,6 +428,7 @@ class EasyEBLApp(QtCore.QObject):
         self.main = MainWindow(self, layout_path)  # every subsystem in one window
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh_status)
+        self._reconnected.connect(self._on_reconnected)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, progress=None) -> "EasyEBLApp":
@@ -493,14 +514,72 @@ class EasyEBLApp(QtCore.QObject):
             except OSError:
                 pass
 
-    def reconnect(self):
-        return self.restart_backend()
+    def reconnect(self, key: str | None = None) -> dict:
+        """Reconnect device *key* (``daq``, ``eds``, ``microscope`` – the SEM –, ``stage``,
+        ``picoammeter``) or every configured one, in place: nothing is closed or rebuilt.  Returns
+        {key: Future | error text}; the lights follow when they connect."""
+        keys = [key] if key else [k for k in self.backend.RECONNECTABLE if self.backend.status()[k].state != "off"]
+        out = {}
+        for k in keys:
+            try:
+                fut = self.backend.reconnect(k)
+            except Exception as e:  # noqa: BLE001 - shown, the others go on
+                out[k] = str(e)
+                self.main.notify(f"{COMPONENTS[k]}: not reconnected – {e}")
+                continue
+            out[k] = fut
+            self.main.notify(f"{COMPONENTS[k]}: reconnecting…")
+            fut.add_done_callback(lambda f, k=k: self._reconnected.emit(
+                k, "" if f.cancelled() or f.exception() is None and f.result() else
+                str(f.exception() or "still not connected")))
+        return out
+
+    def _on_reconnected(self, key: str, error: str) -> None:
+        self.main.notify(f"{COMPONENTS[key]}: " + (f"not connected – {error}" if error else "connected"))
+        self.refresh_status()
 
     def configure(self):
         d = HardwareDialog(self.config, self.main, persistent=self.persistent)
         if d.exec() == QtWidgets.QDialog.Accepted:
-            return self.restart_backend(d.config())
+            new = d.config()
+            if self.apply_in_place(new):
+                return True
+            return self.restart_backend(new)
         return False
+
+    def apply_in_place(self, new: SystemConfig) -> bool:
+        """A new configuration that only changes the SEM's / the stage's port (or the SEM's baud rate):
+        applied without closing anything – the link moves to the new port and reconnects there.  False:
+        anything else changed (the subsystems are built again)."""
+        from dataclasses import replace
+
+        old = self.config
+        om, nm = old.microscope, new.microscope
+        same_rest = replace(new, microscope=om)
+        same_rest.path = old.path
+        if same_rest != old or replace(nm, port=om.port, stage_port=om.stage_port, baudrate=om.baudrate) != om:
+            return False  # (the stage mirror flags are taken by the windows when they are built)
+        b = self.backend.microscope
+        link = b.link if b is not None else None
+        sims = "sim" in (om.port.lower(), nm.port.lower())
+        nones = "none" in (om.port.lower(), nm.port.lower(), (om.stage_port or "none").lower(),
+                           (nm.stage_port or "none").lower())
+        if link is None or sims or nones or (link.stage_link is None):
+            return om == nm
+        self.config = new
+        if self.persistent:
+            try:
+                new.save()
+            except OSError as e:
+                QtWidgets.QMessageBox.warning(self.main, "easyEBL", f"Configuration not saved: {e}")
+        for k, port, key in ((link, nm.port, "microscope"), (link.stage_link, nm.stage_port, "stage")):
+            if port != k.port or (key == "microscope" and nm.baudrate != om.baudrate):
+                self.main.notify(f"{COMPONENTS[key]}: moving to {port}…")
+                fut = k.set_port(port, nm.baudrate if key == "microscope" else None)
+                fut.add_done_callback(lambda f, key=key: self._reconnected.emit(
+                    key, "" if f.cancelled() or f.exception() is None else str(f.exception())))
+        self.refresh_status()
+        return True
 
     # ------------------------------------------------------------------ status
     def refresh_status(self):
@@ -509,10 +588,15 @@ class EasyEBLApp(QtCore.QObject):
         return st
 
     def available(self, key: str, status: dict | None = None) -> tuple[bool, str]:
-        """(can be built, why not) for a subsystem."""
+        """(can be built, why not) for a subsystem: always, unless its device is not used (Configure)
+        or could not even be set up – a device that is only not connected does not matter: the
+        subsystem is built, greys what needs it, and comes alive when it is reconnected."""
         sub = _BY_KEY[key]
         st = (status or self.backend.status())[sub.needs]
-        if not st.usable:
+        b = self.backend
+        handle = {"daq": b.engine, "eds": b.eds,
+                  "microscope": getattr(b.microscope, "link", None) if b.microscope is not None else None}
+        if st.state == "off" or handle.get(sub.needs) is None:
             return False, f"{COMPONENTS[sub.needs]}: {st.text}"
         return True, ""
 

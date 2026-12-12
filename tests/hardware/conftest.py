@@ -161,8 +161,9 @@ def microscope():
     yield link, sem, stage
     problems = []
     try:
-        if link.state == "uncertain":
-            link.resync()
+        for k in link.links():
+            if k.state == "disconnected":
+                k.reconnect().result(30)
         if stage.moving or stage.busy:
             stage.stop().result(10)
             t_end = time.monotonic() + 30

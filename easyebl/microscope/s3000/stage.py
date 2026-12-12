@@ -732,9 +732,16 @@ class StageClient:
             self._cond.wait(remaining)
         return True
 
+    def _drop_outstanding(self) -> None:
+        """A request given up: on a framed port its answer, if it still comes, is dropped as late."""
+        drop = getattr(self.channel, "drop_outstanding", None)
+        if drop is not None:
+            drop()
+
     def _fail(self, reason: str):
         self._uncertain = reason
         self._pending = None
+        self._drop_outstanding()
         self.channel.note("stage link uncertain: " + reason)
         return ConnectionUncertain(reason)
 
@@ -795,6 +802,7 @@ class StageClient:
                         break
                     if recoverable:
                         self._pending = None
+                        self._drop_outstanding()
                         reason = f"no response to {text!r} within {self.query_timeout:g} s"
                         self.channel.note(f"stage query {text!r}: no response (recoverable)")
                         raise StageNoResponse(reason)
@@ -802,6 +810,7 @@ class StageClient:
                         raise self._fail(f"no response to {text!r} within {self.query_timeout:g} s"
                                           + (f" ({attempts} tries)" if attempts > 1 else ""))
                     self._pending = None
+                    self._drop_outstanding()
                 self.channel.note(f"stage query {text!r}: no response, trying again ({k + 2}/{attempts})")
                 time.sleep(self.retry_quiet_s)
                 self.channel.discard_partial("partial line discarded before a retry")

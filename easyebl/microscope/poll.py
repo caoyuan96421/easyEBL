@@ -1,20 +1,22 @@
-"""One background poller for the microscope readbacks that change behind our back: a fixed loop.
+"""A background poller per link for the readbacks that change behind our back: a fixed loop.
 
-Only what the user changes on the SEM panel or what drifts is polled; everything else is read
-at start, after easyEBL sets it, and on demand (*Read All*, *Read*).  The loop (one read at a
-time, at the lowest link priority ``POLL``, the next as soon as the last is back)::
+Each port has its own (:attr:`MicroscopeLink.poller`), so the SEM's and the stage's run side by
+side and never wait for each other.  Only what the user changes on the SEM panel or what drifts is
+polled; everything else is read at start, after easyEBL sets it, and on demand (*Read All*,
+*Read*).  The loop (one read at a time, at the lowest link priority ``POLL``, the next as soon as
+the last is back) – on the SEM's port::
 
-    MAG → FOCUS C → FOCUS F → [HV every 2nd round] → stage X/Y → MAG → …
+    MAG → FOCUS C → FOCUS F → [HV every 2nd round] → MAG → …
 
-and every :data:`~easyebl.microscope.stage.ZT_PERIOD_S` (10 s) the stage Z/T read takes the place
-of one stage X/Y read.  A round takes ≈ 2 s on the S-3000 (a SEM item 0.2–0.5 s, a stage
-controller 1.0–1.3 s), so HV comes every ≈ 5 s.
+and on the stage controller's (also while the stage moves – its positions come live)::
+
+    stage X/Y → stage Z/T → stage R → stage X/Y → …
 
 Each read is a :class:`PollTask`: its place in the round (*order*), how often (*every* n rounds)
 or – for a task that *replaces* another – its period in seconds.  Settings and moves (higher
-link priorities) wait at most for the read in progress; while a stage move holds the port
-(``link.exclusive``) or the poller is :meth:`~Poller.held` nothing is started.  Read times and
-periods are measured (``cost``, ``period``; running averages) for the record.
+link priorities) wait at most for the read in progress; while the poller is :meth:`~Poller.held`
+nothing is started.  Read times and periods are measured (``cost``, ``period``; running
+averages) for the record.
 """
 from __future__ import annotations
 
@@ -74,7 +76,8 @@ class Poller:
         self._held = 0  # > 0: no reads are started (see held())
         self.reads = 0
         self.rounds = 0
-        self._thread = threading.Thread(target=self._loop, name="easyebl-microscope-poll", daemon=True)
+        self._thread = threading.Thread(target=self._loop, name=f"easyebl-{getattr(link, 'role', 'sem')}-poll",
+                                        daemon=True)
         self._thread.start()
 
     # ------------------------------------------------------------------ tasks
@@ -133,8 +136,7 @@ class Poller:
 
     # ------------------------------------------------------------------ loop
     def _ready(self) -> bool:
-        # nothing is queued behind an exclusive job (a stage move): its result could wait for minutes
-        return self.link.connected and not self.link.exclusive and not self._held
+        return self.link.connected and not self._held
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -174,8 +176,6 @@ class Poller:
                 fut.result(timeout=1.0)
                 break
             except concurrent.futures.TimeoutError:
-                if self.link.exclusive:  # waiting behind a stage move is not a failure
-                    deadline = time.monotonic() + 120
                 if time.monotonic() > deadline or self._stop.is_set():
                     ok = False
                     break

@@ -1,7 +1,7 @@
 """The opened microscope as one object: link, SEM and stage HAL modules, settings.
 
-The serial port can be opened by one program at a time, so the easyEBL
-backend opens it once (:func:`open_bundle`) and hands the same
+A serial port can be opened by one program at a time, so the easyEBL backend opens the SEM's and
+the stage controller's ports once (:func:`open_bundle`) and hands the same
 :class:`MicroscopeBundle` to every window that needs it: the SEM window
 (data bar, image metadata), the EDS window (beam voltage) and
 the microscope window.
@@ -66,20 +66,23 @@ class MicroscopeBundle:
 
 
 def open_bundle(port: str | None, baudrate: int = 9600, settings: MicroscopeSettings | None = None,
-                command_delay_s: float = 0.25) -> MicroscopeBundle:
-    """Open the microscope on *port* (``"COM4"``), the simulator (``"sim"``) or nothing (``"none"``)."""
+                command_delay_s: float = 0.25, stage_port: str | None = None) -> MicroscopeBundle:
+    """Open the microscope: the SEM on *port* (``"COM4"``) and the stage controller on *stage_port*
+    (``"COM7"``; ``"none"``: no stage), the simulator (``"sim"``: both) or nothing (``"none"``)."""
     from . import open_microscope
 
     settings = settings or MicroscopeSettings.load()
     if not port or str(port).lower() in ("none", "off"):
         return MicroscopeBundle(settings=settings)
-    kw = {} if str(port).lower() in ("sim", "simulator") else {"baudrate": int(baudrate)}
-    link, sem, stage = open_microscope(port, command_delay_s=command_delay_s, sem_polling=settings.sem_polling,
-                                       stage_polling=settings.stage_polling, **kw)
+    kw = {} if str(port).lower() in ("sim", "simulator") else {"baudrate": int(baudrate), "stage_port": stage_port}
+    link, sem, stage = open_microscope(port, command_delay_s=command_delay_s, sem_polling=True,  # (always on)
+                                       stage_polling=settings.stage_polling,
+                                       trackball_speed=int(settings.stage_trackball_speed), **kw)
     if not link.simulated:
         settings.port = port
-    stage.backlash_um = float(settings.stage_backlash_um)
-    stage.r_backlash_deg = float(settings.stage_r_backlash_deg)
-    stage.recover_checks = max(1, int(settings.stage_recover_checks))
-    stage.recover_wait_s = max(0.0, float(settings.stage_recover_wait_s))
+    if stage is not None:
+        stage.backlash_um = float(settings.stage_backlash_um)
+        stage.r_backlash_deg = float(settings.stage_r_backlash_deg)
+        stage.recover_checks = max(1, int(settings.stage_retry_tries))
+        stage.recover_wait_s = max(0.0, float(settings.stage_retry_wait_s))
     return MicroscopeBundle(link, sem, stage, settings)

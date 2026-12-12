@@ -194,6 +194,10 @@ class SEMControl(MicroscopeControl):
         settings never waits behind one (e.g. auto focus: ≈ 0.25 s saved per step)."""
         return self.link.poller.held()
 
+    def reconnected(self) -> None:
+        """The SEM link was reconnected: read every setting again (nothing is resent)."""
+        self.refresh()
+
     def close(self) -> None:
         self.link.poller.remove(self)
 

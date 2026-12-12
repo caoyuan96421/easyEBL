@@ -68,8 +68,11 @@ class EDSSection:
 class MicroscopeSection:
     """SEM remote control (Hitachi S-3000, RS-232)."""
 
-    port: str = "sim"  # "COM4" …, "sim" (simulator) or "none"
+    port: str = "sim"  # "COM4" …, "sim" (simulator: the stage too) or "none"
     baudrate: int = 9600  # the S-3000 uses 9600 8N1
+    #: the stage controller's own port (4800 8N1, framed – docs/s3000/stage_controller_link.md);
+    #: "none": no stage control
+    stage_port: str = "COM7"
     #: stage axes against the SEM image (the lithography's stage → beam map): moving the stage to +X
     #: moves the image of the sample to +x (S-3000: X yes, Y no)
     stage_mirror_x: bool = True

@@ -349,25 +349,36 @@ class BackendHardware(LithoHardware):
 
     # ---------------------------------------------------------------- errors during a run
     def link_problem(self):
-        link = self._link()
-        if link is None or link.state in ("connected", "closed"):
+        bad = [k for k in self._links() if k.state not in ("connected", "closed")]
+        if not bad:
             return None
-        return f"{link.state}" + (f" ({link.error})" if link.error else "")
+        return "; ".join(f"{'the stage link' if getattr(k, 'role', '') == 'stage' else 'the SEM link'} not connected"
+                         + (f" ({k.error})" if k.error else "") for k in bad)
+
+    def _links(self) -> list:
+        """The SEM's link and the stage controller's (those there are)."""
+        link = self._link()
+        return link.links() if link is not None and hasattr(link, "links") else ([link] if link else [])
 
     def link_log(self):
-        link = self._link()
-        logs = getattr(link, "saved_logs", None) if link is not None else None
-        return logs[-1] if logs else None
+        import os
+
+        logs = [p for k in self._links() for p in (getattr(k, "saved_logs", None) or [])]
+        if not logs:
+            return None
+        return max(enumerate(logs), key=lambda ip: (os.path.getmtime(ip[1]) if os.path.exists(ip[1]) else 0.0,
+                                                    ip[0]))[1]
 
     def resync_link(self):
-        """Resynchronise the link (nothing resent) and read the stage's X, Y and Z back."""
-        link = self._link()
-        if link is None:
+        """Reconnect the link(s) that are not connected (nothing resent) and read the stage's X, Y and Z back."""
+        links = [k for k in self._links() if k.state not in ("connected", "closed")] or self._links()
+        if not links:
             return ""
-        link.resync()
+        for k in links:
+            k.reconnect().result(30)
         st = self.stage
         if st is None:
-            return "resynchronised"
+            return "reconnected"
         st.refresh(("X", "Y", "Z")).result(30)
         p = st.positions
         return (f"stage reads X {p.get('X', float('nan')):.1f}, Y {p.get('Y', float('nan')):.1f}, "
@@ -383,7 +394,7 @@ class BackendHardware(LithoHardware):
                                         report.text(), parent=self.parent)
             buttons = {}
             if "retry" in report.choices:
-                buttons["retry"] = box.addButton("Resync and retry" if report.link else "Retry",
+                buttons["retry"] = box.addButton("Reconnect and retry" if report.link else "Retry",
                                                  QtWidgets.QMessageBox.AcceptRole)
             if "fallback" in report.choices:
                 buttons["fallback"] = box.addButton(report.fallback or "Fall back and continue",

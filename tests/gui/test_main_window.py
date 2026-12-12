@@ -41,8 +41,7 @@ def test_the_main_window_holds_every_subsystem(ui):
     assert mw.sem is not None and mw.eds is not None and mw.litho is not None and mw.mic is not None
     assert not mw.left.findChildren(QtWidgets.QTabWidget)  # no tab: the Column and Stage groups
     assert [mw.mic.column_box.title(), mw.mic.stage_box.title()] == ["Column", "Stage"]
-    assert mw.mic.sem_poll in mw.m_hardware.actions()  # Read SEM in background: in the Hardware menu
-    assert {"Read SEM", "Read stage"} <= {a.text() for a in mw.m_hardware.actions()}
+    assert not {"Read SEM", "Read stage", "Read SEM in background"} & {a.text() for a in mw.m_hardware.actions()}
     assert mw.monitor is not None
     # bottom: messages | EDS live spectrum
     assert mw.bottom_split.count() == 2 and mw.bottom_split.widget(0) is mw.messages_box
@@ -540,25 +539,51 @@ def test_corrected_view_follows_the_lithography(ui):
     del lw.beamcal
 
 
-def test_resync_from_the_hardware_menu(ui, monkeypatch):
-    """An uncertain microscope link: Hardware → Resync (and a click on the Microscope light) resyncs."""
+def test_reconnect_from_the_hardware_menu(ui, monkeypatch):
+    """Hardware → Reconnect ▸ one device or All, in place (nothing rebuilt); a light that is not connected
+    reads "– Reconnect" and a click on it reconnects that device."""
     from easyebl.app.backend import ComponentStatus
 
     mw = ui.main
-    st = dict(ui.backend.status())
-    st["microscope"] = ComponentStatus("warn", "COM1: no reply – check the SEM, then Resync (Hardware menu)")
-    mw.update_status(st, ui.config)
-    assert mw.a_resync.isEnabled() and "Resync" in mw.status_labels["microscope"].text()
+    sem_window, link = mw.sem, ui.backend.microscope.link
+    assert set(mw.reconnect_actions) == {"daq", "eds", "microscope", "stage", "picoammeter"}
     calls = []
-    monkeypatch.setattr(mw.mic, "resync", lambda: calls.append(1))
-    mw.a_resync.trigger()
-    assert calls == [1] and not mw.a_resync.isEnabled()  # resynced: the status read again
+    monkeypatch.setattr(ui.backend, "reconnect", lambda k: calls.append(k) or _done())
+    mw.reconnect_actions["stage"].trigger()
+    assert calls == ["stage"]
+    mw.a_reconnect_all.trigger()
+    assert calls[1:] == ["daq", "eds", "microscope", "stage", "picoammeter"]
+    st = dict(ui.backend.status())
+    st["stage"] = ComponentStatus("error", "stage (COM7): not connected – Reconnect (Hardware menu)")
     mw.update_status(st, ui.config)
-    mw.status_box_microscope.mousePressEvent(None)
-    assert len(calls) == 2
-    mw.update_status(ui.backend.status(), ui.config)  # connected again
-    assert not mw.a_resync.isEnabled() and mw.status_labels["microscope"].text() == "Microscope"
+    assert mw.status_labels["stage"].text() == "Stage – Reconnect" and mw.status_labels["microscope"].text() == "SEM"
+    mw.status_box_stage.mousePressEvent(None)
+    assert calls[-1] == "stage"
+    mw.status_box_microscope.mousePressEvent(None)  # connected: a click does nothing
+    assert calls[-1] == "stage"
+    mw.update_status(ui.backend.status(), ui.config)
+    assert mw.status_labels["stage"].text() == "Stage"
+    assert mw.sem is sem_window and ui.backend.microscope.link is link  # nothing rebuilt
 
+
+def test_a_real_reconnect_keeps_every_window(ui, qtbot):
+    mw = ui.main
+    sem_window, mic = mw.sem, mw.mic
+    futs = ui.reconnect()
+    for k, f in futs.items():
+        assert not isinstance(f, str), (k, f)
+        assert f.result(30) is True, k
+    qtbot.waitUntil(lambda: all(s.state in ("sim", "ok") for k, s in ui.backend.status().items()
+                                if k != "eds" or s.state != "off"), timeout=10000)
+    assert mw.sem is sem_window and mw.mic is mic
+
+
+def _done():
+    import concurrent.futures
+
+    f = concurrent.futures.Future()
+    f.set_result(True)
+    return f
 
 
 def test_align_rotation_in_the_stage_tab_runs_in_the_sem_tab(ui):

@@ -14,7 +14,7 @@ from easyebl.imaging.engine import EngineOptions, ImagingEngine  # noqa: E402
 from easyebl.microscope import MicroscopeLink, SEMControl, StageControl  # noqa: E402
 from easyebl.microscope.bundle import MicroscopeBundle  # noqa: E402
 from easyebl.microscope.settings import MicroscopeSettings  # noqa: E402
-from PySide6 import QtCore, QtWidgets  # noqa: E402
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from easyebl.microscope.gui import MoveDialog  # noqa: E402
 
 
@@ -72,22 +72,23 @@ def test_microscope_window(qtbot, bundle):
     qtbot.waitUntil(lambda: w.focus_c.value() == 9262 and abs(w.wd.value() - 22.0) < 0.01, timeout=2000)
     time.sleep(0.3)
     assert len(bundle.link.session.simulator.received) == n_sent + 1  # only the R FOCUS C read
-    # stage: the SEM PC has it (#STAGE OFF) between moves; no enable button any more
+    # stage: on its own port; no enable button
     sim = bundle.link.session.simulator
-    assert sim.sem["STAGE"] == "OFF" and not bundle.stage.busy and w.positions.b_add.isEnabled()
+    assert not [ln for ln in sim.received if ln.startswith("#STAGE")]
+    assert not bundle.stage.busy and w.positions.b_add.isEnabled()
     assert not hasattr(w, "b_enable") and not hasattr(w, "g_jog") and not hasattr(w, "jog")
     x0 = bundle.stage.positions["X"]
     assert w.dro["X"].text() == f"{x0:,.1f}"
     w.move({"X": 100.0}, relative=True, confirm=False)
-    qtbot.waitUntil(lambda: abs(bundle.stage.positions["X"] - (x0 + 100.0)) <= 0.5, timeout=10000)
-    qtbot.waitUntil(lambda: not bundle.stage.busy and w.motion_enabled, timeout=5000)  # S2, #STAGE OFF
+    qtbot.waitUntil(lambda: abs(bundle.stage.positions["X"] - (x0 + 100.0)) <= 1.0, timeout=10000)
+    qtbot.waitUntil(lambda: not bundle.stage.busy and w.motion_enabled, timeout=5000)  # S2
     # double-click on the Y readout: move to a position
     qtbot.mouseDClick(w.dro["Y"], QtCore.Qt.LeftButton)
     d = w.findChild(MoveDialog)
     assert d is not None and not d.relative() and d.value() == pytest.approx(bundle.stage.positions["Y"], abs=0.1)
     d.val.setValue(30000.0)
     d.accept()
-    qtbot.waitUntil(lambda: abs(bundle.stage.positions["Y"] - 30000.0) <= 0.5, timeout=15000)
+    qtbot.waitUntil(lambda: abs(bundle.stage.positions["Y"] - 30000.0) <= 1.0, timeout=15000)
     qtbot.waitUntil(lambda: w.dro["Y"].text() == f"{bundle.stage.positions['Y']:,.1f}", timeout=2000)
     qtbot.waitUntil(lambda: not bundle.stage.busy and w.move_dialog is None, timeout=5000)
     # STOP ALL during a long (relative) move
@@ -118,12 +119,9 @@ def test_microscope_window(qtbot, bundle):
     w.cb_poll.setChecked(False)
     assert not bundle.stage.polling and bundle.settings.stage_polling is False
     assert "off" in w._poll_text()
-    # the continuous SEM read can be switched off and on
-    assert not w.sem_poll.isChecked()  # the fixture's SEM module does not poll
-    w.sem_poll.setChecked(True)
-    assert bundle.sem.polling and bundle.settings.sem_polling is True
-    w.sem_poll.setChecked(False)
-    assert not bundle.sem.polling and bundle.settings.sem_polling is False
+    # no Read buttons or SEM-polling switch: polling does it
+    assert not hasattr(w, "sem_poll")
+    assert not {"Read SEM", "Read stage"} & {a.text() for a in w.findChildren(QtGui.QAction)}
     assert not hasattr(w, "raw")  # the port traffic goes to a file when the link fails
     w.close()
 
@@ -245,8 +243,8 @@ def test_stage_move_wait_dialog(qtbot, bundle):
     stage = bundle.stage
     x0 = stage.positions["X"]
     pos = run_blocking_move(stage, {"X": 200.0}, relative=True)
-    assert pos["X"] == pytest.approx(x0 + 200.0, abs=0.5) and not stage.busy
-    assert stage.settling is None  # the move ended after the simulated X correction (settle_tol 0.5 µm)
+    assert pos["X"] == pytest.approx(x0 + 200.0, abs=1.0) and not stage.busy
+    assert stage.settling is None  # the move ended after the simulated X correction (settle_tol 1 µm)
     # STOP from the dialog of a move started elsewhere (e.g. a worker thread)
     fut = stage.move({"X": 20000.0}, relative=True)
     d = StageMoveDialog(stage, fut, "X by +20000 µm")

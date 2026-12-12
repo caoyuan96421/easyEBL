@@ -45,8 +45,8 @@ them: the column is set the same way, and a beam calibration of the field size m
 **Errors** never end a run by themselves: the run pauses and asks (``hardware.ask_error``) –
 *Retry* (the step again; in an Exposure only the field that failed, so the fields written are not
 written twice – the question says when the field's writing had begun), *Ignore* (the step / field
-marked failed, the run goes on) or *Abort*.  A microscope link that is uncertain (a reply timed out)
-is caught before every step and field the same way; *Retry* then resynchronises it first (nothing
+marked failed, the run goes on) or *Abort*.  A microscope link that is not connected (a reply was lost, or a port error)
+is caught before every step and field the same way; *Retry* then reconnects it first (nothing
 resent: check the instrument before) and reads the stage back.  Only the user's own Abort / Cancel
 ends a run at once.
 
@@ -120,7 +120,7 @@ class RunAborted(RuntimeError):
 
 
 class LinkProblem(RuntimeError):
-    """The microscope link is not connected (uncertain: a reply timed out; or disconnected)."""
+    """The microscope link is not connected (a reply was lost, or a port error)."""
 
 
 class _Decided(Exception):
@@ -139,7 +139,7 @@ class RunError:
     """An error during a run, for the user to decide on (:meth:`LithoHardware.ask_error`).
 
     *index*: the step (−1: before / after the steps); *where*: e.g. ``"field F3 (3/5)"``; *link*:
-    the microscope link's problem when it is not connected (Retry resynchronises it first);
+    the microscope link's problem when it is not connected (Retry reconnects it first);
     *link_log*: the link failure log written; *written*: the error came while the field was being
     written – part of it may be (Retry writes all of it again; an error the hardware marks
     ``nothing_written`` does not count); *choices*: of :data:`ERROR_CHOICES` or ``"fallback"`` – go on
@@ -161,7 +161,7 @@ class RunError:
         out = f"{head}:\n\n{self.error}"
         if self.link:
             out += (f"\n\nThe microscope link is {self.link}.  Check the stage and the SEM (e.g. on their "
-                    "panels) before Retry: Retry resynchronises the link (nothing is sent again) and reads "
+                    "panels) before Retry: Retry reconnects the link (nothing is sent again) and reads "
                     "the stage back.")
             if self.link_log:
                 out += f"\nLink log: {self.link_log}"
@@ -335,7 +335,7 @@ class LithoHardware:
         return "abort"
 
     def link_problem(self) -> str | None:
-        """The microscope link's state when it is not connected (e.g. ``"uncertain: no response to
+        """The microscope link's state when it is not connected (e.g. ``"disconnected: no response to
         '#00R3'…"``); None: connected (or no link)."""
         return None
 
@@ -344,7 +344,7 @@ class LithoHardware:
         return None
 
     def resync_link(self) -> str:
-        """Resynchronise an uncertain link (nothing resent) and read the stage back; what it found
+        """Reconnect a link that is not connected (nothing resent) and read the stage back; what it found
         (raises when the instrument still does not answer)."""
         return ""
 
@@ -957,7 +957,7 @@ class ScheduleRunner:
     def _ask_error(self, i: int, err: BaseException, where: str, choices: tuple, written: bool = False,
                    fallback: str = "") -> str:
         """Pause and ask the user (Retry / Ignore / Abort / the *fallback*, of *choices*); Retry with the
-        link not connected resynchronises it first."""
+        link not connected reconnects it first."""
         link = None
         try:
             link = self.hw.link_problem()
@@ -988,9 +988,9 @@ class ScheduleRunner:
         if ans == "retry" and link:
             try:
                 found = self.hw.resync_link()
-                self.log("microscope link resynchronised" + (f": {found}" if found else ""))
+                self.log("microscope link reconnected" + (f": {found}" if found else ""))
             except Exception as e:  # noqa: BLE001 - the retry fails again and asks again
-                self.log(f"WARNING the microscope link could not be resynchronised: {type(e).__name__}: {e}")
+                self.log(f"WARNING the microscope link could not be reconnected: {type(e).__name__}: {e}")
         if ans != "abort":
             self._step(i, "running", "")
         return ans
@@ -1045,7 +1045,7 @@ class ScheduleRunner:
             raise LinkProblem(f"the microscope link is {p}")
 
     def _link_ok(self, i: int, where: str = "") -> None:
-        """Before a step / field: an uncertain link pauses the run (Retry: resync, Abort)."""
+        """Before a step / field: a link not connected pauses the run (Retry: reconnect, Abort)."""
         self._guard(i, where, self._need_link, ("retry", "abort"))
 
     # ---------------------------------------------------------------- run

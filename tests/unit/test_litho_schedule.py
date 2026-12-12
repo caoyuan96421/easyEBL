@@ -1213,8 +1213,8 @@ def test_an_uncertain_link_pauses_the_run_and_retry_resyncs(frac_gds):
     assert [c for c in hw.calls if c[0] == "resync"] == [("resync",), ("resync",)]
     e = hw.errors[0]
     assert e.index == -1 and e.choices == ("retry", "abort") and e.link.startswith("uncertain")
-    assert "Retry resynchronises the link" in e.text()
-    assert any("could not be resynchronised" in m for m in logs) and any("resynchronised: stage at" in m for m in logs)
+    assert "Retry reconnects the link" in e.text()
+    assert any("could not be reconnected" in m for m in logs) and any("reconnected: stage at" in m for m in logs)
 
     class _Stalls(SimulatedHardware):  # the link goes uncertain at the 2nd field's move
         moves = 0

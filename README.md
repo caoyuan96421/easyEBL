@@ -77,15 +77,15 @@ window of the program, which runs in the foreground:
   two columns, R, Auto-read and the approaches, and the **stage positions**: Calibration Position,
   Faraday Cup and Stage Center always shown, your own under them – one line each, two lines kept for them, a
   scroll bar once there are more – then Add Custom Location and Align Rotation using Faraday Cup), and the
-  **Beam monitor** in the height left (the scan monitor described below).  *Read SEM*, *Read stage*
-  and *Read SEM in background* are in the Hardware menu.
+  **Beam monitor** in the height left (the scan monitor described below).  The SEM and the stage
+  are read by polling all the time (no Read menu items).
 * **Right – the active tab's settings**: SEM scan / capture / image / field of view; EDS acquire /
   map / composition with the **Data Manager** under them; lithography chips and exposure schedule.
 * **Bottom – side by side**: **Messages** of every subsystem in one list (the source in its
   colour, warnings orange, errors red) and the **EDS live spectrum**.  A marker pick asked by the
   lithography brings the SEM tab forward (the pick is there).
 * **Menus**: *File* (the active tab's file actions, e.g. the EDS's Open / Save; **Shut down easyEBL**,
-  Ctrl+Q) · *Hardware* (Configure…, Reconnect all, Hardware Debug…) · the active tab's own menus (e.g. the
+  Ctrl+Q) · *Hardware* (Configure…, Reconnect ▸, Hardware Debug…) · the active tab's own menus (e.g. the
   Lithography's Schedule, Step, Calibration, View, Stage) · *Panels* (show / hide the side bars, reset
   the layout) · *Help* (About easyEBL).  A tab's keyboard shortcuts (F5, Ctrl+S, …) work only while it
   is shown.
@@ -94,16 +94,27 @@ window of the program, which runs in the foreground:
 * The side bars can be moved, floated and resized; the layout is saved in
   `%APPDATA%\easyEBL\mainwindow.ini`.  **Closing the window shuts easyEBL down** (it asks first;
   the hardware is disconnected).
-* The status bar has a light for the scan DAQ, the EDS pulse processor and the microscope:
-  connected (green), simulated (blue), waiting or needing attention (orange) or failed (red; the
-  tooltip says why).
+* The status bar has a light for each device – the scan DAQ, the EDS pulse processor, the **SEM**,
+  the **Stage** and the picoammeter: connected (green), simulated (blue), needing attention (orange)
+  or **not connected** (red, the label reads *… – Reconnect*; the tooltip says why).  A device is only
+  ever connected or not connected; clicking a red light reconnects that device.
+* **Every subsystem is always built**, whatever is connected: what needs a device that is not
+  connected is greyed out (e.g. the Column / Stage groups, the EDS Acquire buttons) and comes back by
+  itself when the device is connected again.
 
 * **Hardware → Configure…** chooses each device and its address: NI-DAQmx device name or the
   simulator, wiring preset or a DAQConfig JSON, scan orientation (invert / swap X/Y), sample clock,
   buffer latency, video input mode; DP5 (USB), its mock device or none; the microscope's serial port (listed), the
   simulator or none, and the baud rate.  *Apply & reconnect* saves it to
-  `%APPDATA%\easyEBL\system.json` and reconnects; *All simulators* fills in the simulators.
-  **Reconnect all** reopens everything with the same settings.
+  `%APPDATA%\easyEBL\system.json` and reconnects; *All simulators* fills in the simulators.  A
+  change of only the SEM's or the stage's port (or the SEM's baud rate) is applied in place – the
+  link moves to the new port; any other change builds the subsystems again.
+* **Hardware → Reconnect ▸** DAQ / EDS / SEM / Stage / Picoammeter / All – any time, connected or
+  not: the device is closed and opened again **inside the same handle**, nothing else is closed and
+  no window is rebuilt; afterwards the subsystem catches up (the SEM re-reads its settings, the stage
+  sends its start-up settings and re-reads its positions, the DP5 re-reads its model and channels).
+  Refused while it would break something: the DAQ during a stream (a scan, a lithography exposure),
+  the EDS during an acquisition, the stage during a move.
 * **Hardware → Hardware Debug…** – a live readout (twice a second) of the scan DAQ and the DP5,
   on the hardware and on the simulators alike:
   * every AO channel of the USB-6363 (ao0–ao3: X / Y deflection, aux), with the value set and the
@@ -160,7 +171,7 @@ window of the program, which runs in the foreground:
   buffer pre-fill, block-wise refills).  Resolution (default 256²) and persistence time (∞ = until
   *Clear*) are saved in `system.json`.  The stream hands samples off through a lock-free ring buffer
   (decimated or skipped when full, never waited for); binning and drawing run in their own thread.
-* All subsystems share the one backend (one DAQ manager, one DP5, one serial port), so SEM and
+* All subsystems share the one backend (one DAQ manager, one DP5, one SEM port, one stage port), so SEM and
   EDS share the DAQ through the HAL lease.
 * Only one easyEBL runs per user: starting it again brings the running window to the front (and
   shows what `--open` names).
@@ -438,29 +449,32 @@ live time is clamped to the real time meanwhile.
 
 ## Microscope (Hitachi S-3000, RS-232)
 
-Open → *Microscope*; the port and baud rate are set in *Hardware → Configure…*.
+Open → *Microscope*; the SEM's port and baud rate and the **Stage port** are set in *Hardware →
+Configure…*.
 
-The SEM text protocol and the stage protocol share **one serial port** (9600 8N1; the SEM relays
-the stage lines only after `#STAGE ON`).  The driver
-(`easyebl/microscope/s3000`) is vendored from *hitachi_s3000_control_lib*, which was verified on the
-S-3000. On top of it:
+The SEM text protocol and the stage controller each have **their own serial port**: the SEM 9600
+8N1 (e.g. COM4), the stage controller 4800 8N1 (e.g. COM7) with framed lines – every command
+`*0D001A<letter>--<command>`, answered `*0C010A<the same letter>--<reply>`, the controller's own
+lines (motion events, limit / touch lines) `*0D010A<its letter>--<line>`; no `#STAGE ON/OFF`
+(see `docs/s3000/stage_controller_link.md`).  The driver (`easyebl/microscope/s3000`) is vendored
+from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it:
 
-* **`MicroscopeLink`** owns the port and runs one request at a time in priority order: SEM settings,
-  then stage moves, then reads, then background polling.  A SEM setting waits at most for the
-  transaction already on the wire (replies take 0.25–1 s).  A **SEM read** (`R …`) with no reply,
-  or a garbled one, is sent again after 0.3 s (a late reply is set aside, a broken line dropped), up
-  to three tries; only then is the link *uncertain*.  A **stage position read** is sent once: with
-  no reply in 2 s the relay is switched off (`#STAGE OFF`) and the read checked again at once
-  (`#STAGE ON`, the read, `#STAGE OFF`); a failed check waits 15 s for the next, up to three checks,
-  before the link is *uncertain*.  When the SEM does not answer that `#STAGE OFF` either (seen on the
-  S-3000: it is still relaying the unanswered read, the stage's replies ~10 s late), that is one failed
-  check too – the SEM's side is resynchronised by itself and the next check, with a fresh `#STAGE ON`,
-  follows after the 15 s – not *uncertain* at once.  Meanwhile the SEM reads go on, the status bar shows *stage not
-  responding – retrying (n/3)* and a move is refused (`stage_recover_checks` / `stage_recover_wait_s`
-  in `microscope.json`).  Reads inside a move keep the three tries.  A setting or a move is never
-  resent: after its reply times out the link stops at once.  Uncertain: check the SEM and the stage,
-  then **Hardware → Resync the microscope link…** (or click the *Microscope* light in the status bar,
-  which then reads *Microscope – Resync…*).
+* **`MicroscopeLink`** – one per port, each with its own worker, queue, background poller,
+  connection state, Reconnect and failure log; they share one event bus and never wait for each other
+  (a stage move does not hold up the SEM).  Each runs one request at a time in priority order:
+  settings, then stage moves, then reads, then background polling.  A SEM setting waits at most for
+  the transaction already on the wire (replies take 0.25–1 s).  A **SEM read** (`R …`) with no
+  reply, or a garbled one, is sent again after 0.3 s (a late reply is set aside, a broken line
+  dropped), up to three tries; only then is the SEM link *not connected*.  A **stage read** with no
+  answer (someone may be using the stage) is tried again after **10 s**, up to three tries, then the
+  stage link is *not connected*; meanwhile the stage's reads pause, the status bar shows *stage not
+  answering – trying again (n/3)* and a move is refused (`stage_retry_tries` / `stage_retry_wait_s`
+  in `microscope.json`).  A stage answer is matched to its command by the letter; one that comes
+  after its command was given up is dropped.  A setting or a move is never resent: after its reply
+  times out the link is not connected at once.  A link that is not connected refuses every request
+  until **Hardware → Reconnect ▸ SEM / Stage** (or a click on its red light) – any time: the port is
+  closed and opened again and everything is read again (a lost reply may or may not have been
+  executed: the reads show what the instrument did).
 * **`SEMControl`** (column HAL): HV setpoint / on / off, magnification (the 65-step list), working
   distance (never read from the SEM: computed from the coarse and fine focus through the S-3000's
   focus table, µm resolution; setting a WD, any value in 4–60 mm, sends the table's `FOCUS C` and
@@ -475,26 +489,25 @@ S-3000. On top of it:
   the GUIs), refreshed after each setting and by the background reads so changes
   on the SEM panel are seen.  Repeated settings coalesce: ten wheel steps during one transaction
   become one `MAG` with the final value.
-* **`StageControl`** (stage HAL): X, Y, Z in µm and R, T in degrees.  Positions are polled at the
-  lowest priority, **at most every 20 s** (one `R3` per controller), never while moving.  Moves are
-  absolute or relative and wait for the motors' completion events. **STOP** never waits in the queue:
-  S0 is sent at once, also while a long SEM command holds the port, and a move that is being sent
-  at that moment is halted too.  Negative coordinates stay disabled until their encoding is checked
-  on the instrument.
-* **Who drives the stage.** The **SEM PC** has it between requests (`#STAGE OFF`: its trackball
-  works).  Each position read sends `#STAGE ON`, the query and `#STAGE OFF`.  A **move** is one
-  exclusive job on the port, the same for every move in easyEBL: `#STAGE ON`, **one read** of
-  the commanded axes (an axis already within 1 µm – R / T 0.01° – is not moved; none left: no
-  move), the legs (backlash clearing included), each waiting for the controllers to report
-  **stopped** – no position reads meanwhile – then the positions: X / Y are read until they are
-  **within 1 µm** of the target (one reading inside is enough; they keep correcting on their
-  encoders for seconds after reporting stopped – up to 30 s, then the move fails); Z / R / T do not
-  correct: their one reading after stopped must be within 1 µm / 0.01°.  The move ends with that
-  last reading – nothing reads the stage again afterwards.  Then `S2` (motors free – the worm gears hold the stage)
-  and `#STAGE OFF` – also when it fails or is stopped.  Meanwhile SEM settings wait in line and go
-  out after the move, the background reads pause, and a second move is refused (`StageBusy`);
-  only STOP gets through.  Subsystems that move the stage on their own show the modal wait dialog
-  of `easyebl.microscope.movewait` (`run_blocking_move`, `StageMoveDialog`, with STOP).
+* **`StageControl`** (stage HAL, on the stage's port): X, Y, Z in µm and R, T in degrees.
+  **Start-up settings** when it connects (the SEM PC sent them at its own start-up): R endless mode
+  (`10O2 1`), R's soft limits ±720°, and the trackball (X / Y gain and speed factor of the
+  *Trackball* slider's step).  **Polling**: X/Y, Z/T and R are read back to back (a read 0.13–0.19 s:
+  ≈ 0.5 s per round, measured on the S-3000) – **also while the stage moves**, so the readouts follow
+  the motion.  Moves are absolute or relative and wait for the motors' completion events.  **STOP**
+  never waits in the queue: S0 is sent at once (after at most the read on the wire), and a move that
+  is being sent at that moment is halted too.  Negative coordinates stay disabled until their
+  encoding is checked on the instrument.
+* **A move**, the same for every move in easyEBL, runs on a thread of its own and sends its requests
+  between the polls: **one read** of the commanded axes (an axis already within 1 µm – R / T 0.01°
+  – is not moved; none left: no move), the legs (backlash clearing included; `M0` per axis, `C0`
+  per controller), each waiting for the controllers to report **stopped**, then the positions:
+  X / Y / Z / T are read until they are **within 1 µm** (T 0.01°) of the target (one reading inside
+  is enough; they may still be closing in after reporting stopped – up to 30 s, then the move
+  fails); R does not correct: its one reading after stopped must be within 0.01°.  Then `S2`
+  (motors free – the worm gears hold the stage) – also when it fails or is stopped.  A second move
+  meanwhile is refused (`StageBusy`).  Subsystems that move the stage on their own show the modal
+  wait dialog of `easyebl.microscope.movewait` (`run_blocking_move`, `StageMoveDialog`, with STOP).
 * **Wiring.** Imaging and EDS use the column through `MicroscopeControl`.  `FieldScale`
   (`microscope/coupling.py`) keeps the DAQ field at `K / magnification` (the global field calibration,
   see the SEM window); zooming keeps the scan's share of the field.  EDS takes the
@@ -507,15 +520,17 @@ S-3000. On top of it:
   **Scan rotation** – the SEM's raster rotation, whole degrees −180 … 180 (0: off; the SEM takes
   0 … 359: −5° is sent as 355° and 355° read back shows as −5°), read by Read All and not in the
   background like the rest; it turns the external X / Y scan too.
-  Release Beam Blanker at its bottom.  *Read SEM in background* is in the Hardware menu.  While a
+  Release Beam Blanker at its bottom.  The SEM and the stage are read by polling (no Read buttons).  While a
   schedule runs, the locked column says so at the right of the Column title.  The **Stage** group,
   under it:
   - **STOP ALL** (also *Esc*);
   - large readouts for X, Y, Z and T in two columns, X above Y and Z above T (double-click a value to move that axis to /
     by a value; a value turns orange while its axis moves, red on a limit or fault), then **R** – an
-    angle box with Read and Set (not read in the background; it turns endlessly, the short way:
-    359° → 1° is +2°, −5° is 355°) – with Auto-read and the X/Y and R approach on the line under them
-    (*Read stage* in the Hardware menu reads now);
+    angle box with Read and Set (it follows the background reads while it has no focus; R turns
+    endlessly, the short way: 359° → 1° is +2°, −5° is 355°) – with Auto-read and the X/Y and R
+    approach on the line under them, then the
+    **Trackball** slider: Slow, Medium (the SEM PC's) or Fast (twice the SEM PC's fast: gain 8
+    instead of 4), sent to the stage controller at once and at every start;
   - the **stage positions**, one per line: *Calibration Position*, *Faraday Cup* and *Stage
     Center* with *(x, y)*, **Set** (the stage's X, Y now; asks first) and **Goto** (X, Y; Z and the
     focus stay), then your own from **Add Custom Location** (Custom1, Custom2, … at the stage's X, Y)
@@ -527,8 +542,9 @@ S-3000. On top of it:
   - **Align Rotation using Faraday Cup** (beside Add Custom Location): brings the SEM tab forward and runs
     Align Rotation there (SEM imaging, below).
 
-  When the microscope link fails, the raw TX/RX port traffic and the last jobs are written to
-  `%APPDATA%\easyEBL\linklogs\link_<time>.log` (a line in the messages names the file).
+  When a link fails, the raw TX/RX port traffic and the last jobs are written to
+  `%APPDATA%\easyEBL\linklogs\link_<time>.log` (the stage's: `link_stage_<time>.log`; a line in
+  the messages names the file).
 
   On the real instrument, HV switching, the automatic routines and moves ask for confirmation.  The
   SEM's own routine left in the window is **Auto Gun Alignment** (`AGA ON`, beside Beam Preset…;
@@ -544,7 +560,7 @@ S-3000. On top of it:
   are stored in `microscope.json`.  Only beam 1 is used: the protocol has no command to select
   between the SEM's two beam-current memories.
 
-The serial port is opened once by the easyEBL backend and shared by the SEM, EDS and microscope
+The serial ports are opened once by the easyEBL backend and shared by the SEM, EDS and microscope
 windows.  Only the simulator has been used so far; see
 *hitachi_s3000_control_lib/docs/commissioning.md* for what is verified on the instrument.
 
@@ -979,9 +995,9 @@ step.  When nothing could be fitted at all (no grid found) there is nothing to u
   step / field marked failed, the run goes on; the run ends *done (N errors ignored)*, each listed in
   the log) or *Abort the run*.  The checks at the start offer Retry / Abort, the park at the Faraday
   cup Retry / Ignore; the run's Abort answers an open question with Abort.  A **microscope link
-  that went uncertain** (a reply timed out – e.g. while idle reads ran) is caught before the run,
-  every step and every field: *Resync and retry* resynchronises it (nothing is sent again: check the
-  stage and the SEM first) and reads the stage back; the question names the link failure log.  While
+  that is not connected** (a reply was lost – e.g. while idle reads ran – or a port error) is caught
+  before the run, every step and every field: *Reconnect and retry* reconnects it (nothing is sent
+  again: check the stage and the SEM first) and reads the stage back; the question names the link failure log.  While
   an image is taken (beam calibration, Faraday cup) and while a field is written, the background SEM /
   stage reads are held (nothing moves then).  **While a schedule runs the
   column is locked** in the Microscope panel and the SEM tab: HV, magnification, WD /
@@ -1054,7 +1070,7 @@ easyebl/
     cli.py    text commands (ImagingShell); export.py  TIFF/PNG/JSON writers
   hal/dp5/    vendored Amptek DP5 USB driver (+ mock device); hal/mca.py pulse-processor HAL
   hal/devlock.py  process lock on the NI device
-  microscope/ Hitachi S-3000 RS-232: link (shared port, priorities), sem (column HAL), stage (stage HAL),
+  microscope/ Hitachi S-3000 RS-232: link (one per port, priorities), sem (column HAL), stage (stage HAL),
               coupling (field ↔ magnification), sim_optics (simulated focus / stigmator blur),
               gui; s3000/ vendored driver + simulator
   xray/       X-ray lines/edges/attenuation (xraydb tables) and the generation model

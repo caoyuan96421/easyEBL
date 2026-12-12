@@ -29,7 +29,7 @@ def test_backend_on_simulators(tmp_path):
     b = SystemBackend(SystemConfig(), eds_settings_path=str(tmp_path / "eds.json"), microscope_delay_s=0.01).start()
     try:
         st = b.status()
-        assert {k: s.state for k, s in st.items()} == {"daq": "sim", "eds": "sim", "microscope": "sim",
+        assert {k: s.state for k, s in st.items()} == {"daq": "sim", "eds": "sim", "microscope": "sim", "stage": "sim",
                                                        "picoammeter": "sim"}
         assert b.engine.handle.manager is b.manager and b.eds.handle.manager is b.manager  # one DAQ for every subsystem
         assert b.microscope.field_scale is not None and b.busy == []
@@ -43,13 +43,14 @@ def test_backend_on_simulators(tmp_path):
 def test_a_failing_device_does_not_stop_the_others(tmp_path):
     c = SystemConfig()
     c.microscope.port = "COM_DOES_NOT_EXIST"
+    c.microscope.stage_port = "none"  # (never the real stage controller from a test)
     c.eds.mca = "none"
     b = SystemBackend(c, eds_settings_path=str(tmp_path / "eds.json")).start()
     try:
         st = b.status()
         assert st["daq"].state == "sim" and st["eds"].state == "off"
         assert st["microscope"].state == "error" and "COM_DOES_NOT_EXIST" in st["microscope"].text
-        assert not b.microscope.connected and b.engine is not None
+        assert b.microscope.link is not None and not b.microscope.link.connected and b.engine is not None
     finally:
         b.close()
 
@@ -59,6 +60,7 @@ def test_start_reports_each_step(tmp_path):
     is reported after its step."""
     c = SystemConfig()
     c.microscope.port = "COM_DOES_NOT_EXIST"
+    c.microscope.stage_port = "none"  # (never the real stage controller from a test)
     c.picoammeter.kind = "none"
     seen = []
     b = SystemBackend(c, eds_settings_path=str(tmp_path / "eds.json")).start(progress=seen.append)

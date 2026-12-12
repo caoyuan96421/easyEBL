@@ -1,10 +1,12 @@
-"""A stage read with no response: the relay is switched off and the read checked again (at once,
-then every recover_wait_s), up to recover_checks checks before the link is uncertain."""
+"""The stage controller on its own port: framed lines, a read with no answer tried again after a wait
+(the stage may be in use), the start-up settings, the trackball speed, polling during a move."""
+import concurrent.futures
 import time
 
 import pytest
 
-from easyebl.microscope import POLL, MicroscopeLink, SEMControl, StageControl
+from easyebl.microscope import MAGNIFICATIONS, MicroscopeLink, SEMControl, StageBusy, StageControl
+from easyebl.microscope.s3000 import FramedLineChannel, FramedStagePort, MotionError, SimOptions, SimulatedInstrument
 from easyebl.microscope.stage import StageRecovering
 
 
@@ -21,10 +23,6 @@ def mic():
     link.close()
 
 
-def _sent(link, start):
-    return [t for t in link.session.simulator.received[start:]]
-
-
 def _wait(cond, timeout=10.0):
     t = time.monotonic() + timeout
     while not cond():
@@ -32,125 +30,285 @@ def _wait(cond, timeout=10.0):
         time.sleep(0.02)
 
 
-def test_a_lost_read_is_checked_again_at_once_after_the_relay_was_off(mic):
+# ---------------------------------------------------------------- framing
+class _Loop:
+    """A transport that records what is written and lets the test feed what comes back."""
+
+    def __init__(self):
+        self.out, self._in = [], []
+
+    def write(self, data):
+        self.out.append(data)
+
+    def read(self, timeout):
+        time.sleep(min(timeout, 0.01))
+        return self._in.pop(0) if self._in else b""
+
+    def feed(self, data):
+        self._in.append(data)
+
+    def close(self):
+        pass
+
+
+def test_the_frame_letters_and_late_answers():
+    t = _Loop()
+    ch = FramedLineChannel(t)
+    got = []
+    ch.add_handler(lambda text, raw: got.append(text) or True)
+    try:
+        ch.send_line("#00R3")
+        assert t.out[-1] == b"*0D001AA--00R3\r"
+        ch.send_line("20R3")  # with or without the '#'
+        assert t.out[-1] == b"*0D001AB--20R3\r"
+        t.feed(b"\x01\x1a*0C010AB--2Q0932100000881\r")  # junk before the frame: ignored
+        t.feed(b"*0D010AK--200\r")  # the controller's own line: passed on
+        t.feed(b"*0C010AB--2Q0932100000881\r")  # B answered already: late
+        t.feed(b"00R3\r")  # no frame: dropped
+        _wait(lambda: ch.late_replies == 1 and len(ch.unclaimed) == 1)
+        assert got == ["2Q0932100000881", "200"]
+        for _ in range(24):
+            ch.send_line("00R1")
+        assert t.out[-1] == b"*0D001AZ--00R1\r"
+        ch.send_line("00R1")  # after Z: A again
+        assert t.out[-1] == b"*0D001AA--00R1\r"
+        ch.send_line("10R1")
+        ch.drop_outstanding()  # given up: its answer is late
+        t.feed(b"*0C010AB--1P0001BC\r")
+        _wait(lambda: ch.late_replies == 2)
+        assert got[-1] == "200"
+    finally:
+        ch.close()
+
+
+def test_a_halt_during_a_read_keeps_both_answers():
+    """S0 may go out while a read waits: both letters are outstanding, each answer is passed on."""
+    t = _Loop()
+    ch = FramedLineChannel(t)
+    got = []
+    ch.add_handler(lambda text, raw: got.append(text) or True)
+    try:
+        ch.send_line("00R3")  # A
+        ch.send_line("00S0")  # B
+        t.feed(b"*0C010AA--0Q17077D0E8EB71\r*0C010AB--0E0\r")
+        _wait(lambda: len(got) == 2)
+        assert ch.late_replies == 0
+    finally:
+        ch.close()
+
+
+def test_the_simulated_port_is_framed_like_the_controller():
+    port = FramedStagePort(SimulatedInstrument(SimOptions(stage_enabled=True)))
+    port.write(b"00R3\r")  # no frame: no answer
+    assert port.read(0.2) == b""
+    port.write(b"*0D001AQ--00R0\r")
+    out = b""
+    t0 = time.monotonic()
+    while out.count(b"\r") < 2 and time.monotonic() - t0 < 2:
+        out += port.read(0.1)
+    assert out == b"*0D010AA--00A\r*0C010AQ--0E0\r"
+    port.close()
+
+
+def test_the_sem_port_carries_no_stage_lines(mic):
+    """The stage lines go to the stage's port, framed; the SEM's sees no #STAGE and no stage line."""
+    link, sem, stage = mic
+    stage.move({"X": 300.0}, relative=True).result(30)
+    stage.refresh().result(10)
+    assert not [ln for ln in link.session.simulator.received if ln.startswith("#")]
+    lines = [e.data.decode() for e in link.session.stage_channel.log_entries() if e.direction == "TX"]
+    assert lines and all(ln.startswith("*0D001A") and ln[8:10] == "--" for ln in lines)
+    c0 = max(i for i, ln in enumerate(lines) if ln.endswith("--00C0\r"))
+    assert any(ln.endswith("--00S2\r") for ln in lines[c0:])  # S2 after the move
+
+
+# ---------------------------------------------------------------- start-up settings, trackball
+def test_start_up_settings_are_sent_when_the_stage_starts():
+    link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=0.0)
+    try:
+        stage = StageControl(link, polling=False, trackball_speed=2)
+        assert stage.started.result(10) is True
+        from easyebl.microscope.s3000 import to_pulses
+
+        lim = to_pulses("R", 720.0)
+        sent = [ln.lstrip("#") for ln in link.session.stage_simulator.received]  # (the port unframes them)
+        assert sent[:6] == ["10O2 1", f"10I2 {lim:06X}", f"10I3 {(1 << 24) - lim:06X}", "00I0 FF0008",
+                            "01I0 FF0008", "00O1 2"]  # fast: gain 8 (the SEM PC's 4, doubled)
+        assert link.session.stage_simulator.trackball_speed[0] == 2
+        stage.set_trackball_speed(0).result(10)
+        assert link.session.stage_simulator.received[-3:] == ["#00I0 FF0004", "#01I0 FF0004", "#00O1 0"]
+        assert stage.trackball_speed == 0
+        with pytest.raises(ValueError):
+            stage.set_trackball_speed(3)
+    finally:
+        link.close()
+
+
+def test_r_soft_limits_are_opened_at_start():
+    """The SEM PC left R's lower soft limit at about 32°: a turn down below it is refused (E1); the
+    start-up settings open R's limits to ±720°."""
+    from easyebl.microscope.s3000 import to_pulses
+
+    link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=0.0)
+    try:
+        sim = link.session.stage_simulator
+        sim.r_limits[1] = to_pulses("R", 32.0)
+        stage = StageControl(link, polling=False)
+        assert stage.started.result(10) is True
+        assert sim.r_limits == [to_pulses("R", 720.0), to_pulses("R", -720.0)]
+        stage.move({"R": 40.0}).result(60)
+        assert stage.move({"R": 10.0}).result(60)["R"] == pytest.approx(10.0, abs=0.02)
+        sim.r_limits[1] = to_pulses("R", 32.0)  # (someone set it back): refused again
+        with pytest.raises(Exception, match="E1"):
+            stage.move({"R": 40.0}).result(60) and stage.move({"R": 10.0}).result(60)
+    finally:
+        link.close()
+
+
+# ---------------------------------------------------------------- no answer: try again later
+def test_a_read_with_no_answer_is_tried_again_after_the_wait(mic):
     link, sem, stage = mic
     sub = link.events.subscribe()
-    n = len(link.session.simulator.received)
-    link.session.simulator.faults.drop_stage_replies = 1
-    pos = stage.refresh(("X",)).result(10)
-    assert pos[0]["X"] is not None and link.state == "connected" and stage.recovering is None
-    # one try, relay off, then the check – never two reads back to back
-    assert _sent(link, n) == ["#STAGE ON", "#00R3", "#STAGE OFF", "#STAGE ON", "#00R3", "#STAGE OFF"]
-    msgs = [e.message for e in sub.drain() if e.kind == "stage" and e.message]
-    assert any("relay switched off" in m for m in msgs) and any("recovered" in m for m in msgs)
+    sim = link.session.stage_simulator
+    sim.faults.drop_stage_replies = 1
+    with pytest.raises(StageRecovering, match="(?i)trying again in 0.6 s"):
+        stage.refresh(("X",)).result(10)
+    assert stage.recovering is not None and link.stage_link.state == "connected"
+    with pytest.raises(StageRecovering):  # moves and reads refused meanwhile
+        stage.move({"X": 10.0}, relative=True)
+    assert sem.set_contrast(345).result(10) == 345  # the SEM is not touched
+    _wait(lambda: stage.recovering is None)  # the next try (by itself) was answered
+    assert any("answering again" in e.message for e in sub.drain())
+    assert link.stage_link.state == "connected"
 
 
-def test_a_failed_check_waits_with_the_sem_still_working_then_recovers(mic):
+def test_the_stage_link_is_not_connected_after_the_last_try(mic):
     link, sem, stage = mic
-    link.session.simulator.faults.drop_stage_replies = 2  # the read and the first check
+    link.session.stage_simulator.faults.drop_stage_replies = 3
     with pytest.raises(StageRecovering):
-        stage.refresh(("X",)).result(10)
-    assert link.state == "connected"
-    failed, left = stage.recovering
-    assert failed == 1 and 0 < left <= 0.6
-    assert "retrying (2/3)" in stage.recovery_text()
-    with pytest.raises(StageRecovering):  # a move is refused meanwhile
-        stage.move({"X": 100.0})
-    with pytest.raises(StageRecovering):  # so is a read before the check is due
-        stage.refresh(("X",)).result(10)
-    assert link.submit(lambda s: s.sem.read("MAG"), POLL, "read").result(10)  # the SEM still answers
-    t0 = stage.t_read["X"]
-    _wait(lambda: stage.recovering is None)  # the check runs by itself after the wait
-    _wait(lambda: stage.t_read["X"] != t0)
-    assert link.state == "connected"
-    stage.move({"X": stage.positions["X"] + 10.0}, approach=False).result(20)
+        stage.refresh(("Z",)).result(10)
+    _wait(lambda: link.stage_link.state == "disconnected")
+    assert "3 tries" in link.stage_link.error and stage.recovering is None
+    assert link.state == "connected"  # the SEM's link is not affected
+    link.stage_link.reconnect().result(10)
+    assert link.stage_link.state == "connected"
+    stage.refresh().result(10)
 
 
-def test_the_link_is_uncertain_after_the_last_check_fails(mic):
-    link, sem, stage = mic
-    link.session.simulator.faults.drop_stage_replies = 4  # the read and all three checks
-    with pytest.raises(StageRecovering):
-        stage.refresh(("X",)).result(10)
-    _wait(lambda: link.state == "uncertain", timeout=15)
-    assert stage.recovering is None and "3 checks" in link.session.stage.uncertain
-    assert link.session.stage.retries == 0  # nothing was resent back to back
-    link.resync()
-    assert link.state == "connected"
-    assert stage.refresh(("X",)).result(10)[0]["X"] is not None
-
-
-def test_resync_forgets_a_recovery_in_progress(mic):
+def test_reconnect_forgets_a_retry_in_progress(mic):
     link, sem, stage = mic
     stage.recover_wait_s = 30.0
-    link.session.simulator.faults.drop_stage_replies = 2
+    link.session.stage_simulator.faults.drop_stage_replies = 1
     with pytest.raises(StageRecovering):
         stage.refresh(("X",)).result(10)
-    assert stage.recovering is not None
-    link.resync()
+    link.stage_link.reconnect().result(10)
     assert stage.recovering is None
-    assert stage.refresh(("X",)).result(10)[0]["X"] is not None
+    stage.refresh(("X",)).result(10)
 
 
 def test_the_poller_skips_the_stage_while_waiting(mic):
     link, sem, stage = mic
     stage.recover_wait_s = 30.0
-    link.session.simulator.faults.drop_stage_replies = 2
+    link.session.stage_simulator.faults.drop_stage_replies = 1
     with pytest.raises(StageRecovering):
         stage.refresh(("X",)).result(10)
-    task = link.poller.task("stage X/Y")
-    assert not task.is_enabled()
-    stage.clear_recovery()
     stage.set_polling(True)
-    assert task.is_enabled()
+    n = len(link.session.stage_simulator.received)
+    time.sleep(0.5)
+    assert len(link.session.stage_simulator.received) == n
 
 
-def test_the_sem_not_answering_stage_off_is_a_failed_check_too(mic):
-    """Seen on the S-3000: a stage read gets no reply, and the SEM – still relaying it – does not answer
-    the #STAGE OFF after it either.  That is one failed check (the SEM's side resynchronised quietly,
-    the next check after the wait), not the link uncertain at once; the check then recovers."""
+# ---------------------------------------------------------------- polling during a move
+def test_the_sem_and_the_stage_keep_polling_during_a_move(mic):
+    """During a move: the stage's positions come live, the SEM's reads and settings go on, a second
+    move is refused; STOP halts it, then S2."""
     link, sem, stage = mic
-    link.session.sem.timeouts.by_command["#STAGE"] = 0.3
-    sub = link.events.subscribe()
-    faults = link.session.simulator.faults
-    faults.drop_stage_replies, faults.sem_silent_after_stage_drop = 1, 1
-    n = len(link.session.simulator.received)
-    with pytest.raises(StageRecovering):
-        stage.refresh(("X",)).result(10)
-    assert link.state == "connected" and link.session.sem.uncertain is None
-    assert stage.recovering[0] == 1  # one failed check, the next one after the wait
-    assert _sent(link, n) == ["#STAGE ON", "#00R3", "#STAGE OFF"]  # no check back to back
-    assert link.submit(lambda s: s.sem.read("MAG"), POLL, "read").result(10)  # the SEM answers again
-    msgs = [e.message for e in sub.drain() if e.kind == "stage" and e.message]
-    assert any("SEM did not answer either" in m for m in msgs)
-    _wait(lambda: stage.recovering is None)  # the check: #STAGE ON (afresh), the read, #STAGE OFF
-    assert link.state == "connected" and _sent(link, n)[3:7] == ["R MAG", "#STAGE ON", "#00R3", "#STAGE OFF"]
+    stage.set_polling(True)
+    sem.set_polling(True)
+    x0 = stage.positions["X"]
+    m = stage.move({"X": 4000.0}, relative=True)
+    _wait(lambda: stage.moving)
+    with pytest.raises(StageBusy):
+        stage.move({"Y": 10.0}, relative=True)
+    seen = set()
+    n_sem = link.poller.reads
+    f = sem.set_magnification(MAGNIFICATIONS[5])
+    while not m.done():
+        if stage.moving:
+            seen.add(round(stage.positions["X"]))
+        time.sleep(0.02)
+    pos = m.result(1)
+    assert f.done() and f.exception() is None
+    assert len(seen) >= 3 and any(x0 + 100 < x < x0 + 3900 for x in seen)  # read while it moved
+    assert link.poller.reads > n_sem  # the SEM's reads went on
+    assert pos["X"] == pytest.approx(x0 + 4000.0, abs=1.0) and not stage.busy
+    # STOP during a move: halted, then S2
+    sim = link.session.stage_simulator
+    m = stage.move({"X": 20000.0}, relative=True)
+    _wait(lambda: stage.moving)
+    n0 = len(sim.received)
+    assert stage.stop().result(10) is True
+    with pytest.raises((MotionError, concurrent.futures.CancelledError)):
+        m.result(30)
+    lines = sim.received[n0:]
+    assert any("S0" in ln for ln in lines) and any("S2" in ln for ln in lines) and not stage.busy
 
 
-def test_the_sem_silent_on_every_check_ends_uncertain(mic):
-    """The stage and the SEM silent on the read and on every check: uncertain after the last check."""
+def test_stop_goes_out_while_the_sem_is_busy(mic):
     link, sem, stage = mic
-    link.session.sem.timeouts.by_command["#STAGE"] = 0.3
-    faults = link.session.simulator.faults
-    faults.drop_stage_replies, faults.sem_silent_after_stage_drop = 3, 3
-    with pytest.raises(StageRecovering):
-        stage.refresh(("X",)).result(10)
-    _wait(lambda: link.state == "uncertain", timeout=15)
-    assert stage.recovering is None and "3 checks" in link.session.stage.uncertain
+    m = stage.move({"X": 20000.0}, relative=True)
+    _wait(lambda: stage.moving)
+    slow = link.submit(lambda s: time.sleep(2.0), 0, "a slow SEM job")
+    t = time.monotonic()
+    stage.stop().result(5)
+    assert time.monotonic() - t < 1.0 and not slow.done()
+    with pytest.raises((MotionError, concurrent.futures.CancelledError)):
+        m.result(15)
+    slow.result(10)
 
 
-def test_the_sem_not_answering_an_answered_read_is_uncertain_at_once(mic):
-    """The read answered but #STAGE OFF not: a real SEM problem – the usual handling (uncertain at once)."""
+# ---------------------------------------------------------------- not connected / reconnect
+def test_a_port_that_cannot_be_opened_starts_not_connected_and_reconnects():
+    """A port missing at start: the link exists, not connected (requests refused); Reconnect opens it
+    in the same channel (here the second try of the opener succeeds)."""
+    from easyebl.microscope.link import NotConnected
+    from easyebl.microscope.s3000 import Session, TransportError
+
+    tries = []
+
+    def opener():
+        tries.append(1)
+        if len(tries) == 1:
+            raise TransportError("could not open port 'COM99'")
+        return FramedStagePort(SimulatedInstrument(SimOptions(stage_enabled=True)))
+
+    sem_sim = SimulatedInstrument(SimOptions())
+    s = Session.from_transports(sem_sim, None, stage_opener=opener)
+    try:
+        s.stage_channel.open()
+    except TransportError:
+        pass
+    link = MicroscopeLink(s, "sim")
+    link.stage_link = MicroscopeLink(s, "COM99", role="stage", events=link.events)
+    try:
+        assert link.state == "connected" and link.stage_link.state == "disconnected"
+        assert "COM99" in link.stage_link.error
+        stage = StageControl(link, polling=False)
+        with pytest.raises(NotConnected):
+            stage.started.result(10)
+        assert link.stage_link.reconnect().result(10) is True and link.stage_link.state == "connected"
+        _wait(lambda: stage.positions["X"] is not None)  # reconnected(): start-up settings, then the reads
+        assert stage.started.result(10) is True
+    finally:
+        link.close()
+
+
+def test_reconnect_any_time_reads_everything_again(mic):
     link, sem, stage = mic
-    link.session.sem.timeouts.by_command["#STAGE"] = 0.3
-    link.session.simulator.faults.drop_next_reply = 0
-    orig = link.session.sem.stage_control
-
-    def off_silent(on):
-        if not on:
-            link.session.simulator.faults.drop_next_reply = 1
-        return orig(on)
-
-    link.session.sem.stage_control = off_silent
-    with pytest.raises(Exception):
-        stage.refresh(("X",)).result(10)
-    assert link.state == "uncertain" and stage.recovering is None
+    sim = link.session.simulator
+    sim.sem["CONT"] = "1234"  # changed while easyEBL was not looking
+    assert link.reconnect().result(10) is True
+    _wait(lambda: sem.state.get("contrast") == 1234)
+    n = len(link.session.stage_simulator.received)
+    assert link.stage_link.reconnect().result(10) is True
+    _wait(lambda: any("O2 1" in ln for ln in link.session.stage_simulator.received[n:]))

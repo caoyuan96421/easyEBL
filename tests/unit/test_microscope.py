@@ -1,4 +1,4 @@
-"""Microscope HAL (Hitachi S-3000 over RS-232) on the simulator: shared link, SEM and stage modules."""
+"""Microscope HAL (Hitachi S-3000 over RS-232) on the simulator: the SEM's and the stage's links, SEM and stage modules."""
 import concurrent.futures
 import threading
 import time
@@ -7,7 +7,7 @@ import pytest
 
 from easyebl.core import FieldCalibration
 from easyebl.microscope import (MAGNIFICATIONS, POLL, SEM_SET, MicroscopeLink, NotAvailable, SEMControl,
-                                StageBusy, StageControl, StubMicroscope)
+                                StageControl, StubMicroscope)
 from easyebl.microscope.coupling import FieldScale
 from easyebl.microscope.s3000 import MotionError
 
@@ -182,30 +182,32 @@ def test_poller_reads_a_fixed_round_with_every_nth_and_replacing_tasks():
     assert not any(r.count("xy") + r.count("zt") > 1 for r in rounds)
 
 
-def test_poller_schedule_on_the_simulator(monkeypatch):
-    """Only MAG, the focus, HV and the stage X/Y (Z/T in its place every ZT_PERIOD_S) are read in the background."""
-    import easyebl.microscope.stage as stage_mod
-
-    monkeypatch.setattr(stage_mod, "ZT_PERIOD_S", 0.5)
+def test_poller_schedule_on_the_simulator():
+    """The SEM's port: MAG, the focus and HV in the background; the stage's own port: X/Y, Z/T and R
+    back to back.  The two pollers run side by side."""
     link = MicroscopeLink.simulated(command_delay_s=0.01)
     try:
         sem = SEMControl(link, refresh_on_start=False)
         stage = StageControl(link)
-        poller = link.poller
-        assert {t.name for t in poller.tasks()} == {"SEM MAG", "SEM FOCUS C", "SEM FOCUS F", "SEM HV",
-                                                    "stage X/Y", "stage Z/T"}  # R and the rest: on demand
-        assert poller.task("SEM HV").every == 2 and poller.task("stage Z/T").replaces == "stage X/Y"
+        poller, sp = link.poller, link.stage_link.poller
+        assert poller is not sp
+        assert {t.name for t in poller.tasks()} == {"SEM MAG", "SEM FOCUS C", "SEM FOCUS F", "SEM HV"}
+        assert [t.name for t in sp.round_tasks(0)] == ["stage X/Y", "stage Z/T", "stage R"]
+        assert poller.task("SEM HV").every == 2
+        tasks = poller.tasks() + sp.tasks()
         t0 = time.monotonic()
-        while (any(t.reads < 2 for t in poller.tasks()) and time.monotonic() - t0 < 60):
+        while (any(t.reads < 2 for t in tasks) and time.monotonic() - t0 < 60):
             time.sleep(0.1)
-        assert all(t.reads >= 2 for t in poller.tasks())
-        assert all(t.cost > 0 and t.period for t in poller.tasks())  # measured, not the guesses
+        assert all(t.reads >= 2 for t in tasks)
+        assert all(t.cost > 0 and t.period for t in tasks)  # measured, not the guesses
         assert poller.task("SEM MAG").reads > poller.task("SEM HV").reads
-        reads = [(p, w) for p, w in link.executed if w.startswith(("SEM read", "stage read"))]
+        reads = [(p, w) for p, w in link.executed if w.startswith("SEM read")]
         assert reads and all(p == POLL for p, _ in reads)
-        assert not any("controller 1" in w for _, w in reads)  # R is never polled
+        assert not any(w.startswith("stage") for _, w in link.executed)  # nothing of the stage on the SEM's port
+        sreads = [(p, w) for p, w in link.stage_link.executed if w.startswith("stage read")]
+        assert sreads and all(p == POLL for p, _ in sreads)
         assert sem.magnification() is not None and stage.positions["X"] == pytest.approx(0x17077D / 25.6)
-        assert stage.positions["R"] is None and stage.poll_period_s() is not None
+        assert stage.positions["R"] is not None and stage.poll_period_s() is not None
         # Read All: everything but the focus (polled anyway)
         from easyebl.microscope.sem import ON_DEMAND_ITEMS
 
@@ -219,15 +221,15 @@ def test_poller_schedule_on_the_simulator(monkeypatch):
         # switched off: no more reads of that module
         sem.set_polling(False)
         stage.set_polling(False)
-        time.sleep(1.5)  # the read in progress finishes
-        n = poller.reads
+        time.sleep(1.0)  # the read in progress finishes
+        n, ns = poller.reads, sp.reads
         time.sleep(1.0)
-        assert poller.reads == n
+        assert poller.reads == n and sp.reads == ns
         stage.set_polling(True)
         t0 = time.monotonic()
-        while poller.reads < n + 2 and time.monotonic() - t0 < 10:
+        while sp.reads < ns + 3 and time.monotonic() - t0 < 10:
             time.sleep(0.05)
-        assert poller.reads >= n + 2 and all(w.startswith("stage read") for _, w in link.executed[-2:])
+        assert sp.reads >= ns + 3 and poller.reads == n
     finally:
         link.close()
 
@@ -400,7 +402,7 @@ def test_r_off_the_setpoint_fails_at_once():
     """R does not correct: a lasting error (lost steps) fails without waiting out the timeout."""
     link, stage = _settling_mic(error_um=0.0, settle_timeout_s=30.0)
     try:
-        sim = link.session.simulator
+        sim = link.session.stage_simulator
         stage.move({"R": 1.0}, relative=True).result(30)  # on target: fine
         sim.options.final_error_pulses[(1, 0)] = 1000  # R: well over 0.01°
         t0 = time.monotonic()
@@ -424,85 +426,6 @@ def test_z_and_t_wait_to_settle():
         link.close()
 
 
-def _stage_lines(sim, n0=0):
-    """The #STAGE / S2 / move lines the simulator received since index *n0*."""
-    return [ln for ln in sim.received[n0:] if ln.startswith("#STAGE") or "S2" in ln or "C0" in ln or "M0" in ln]
-
-
-def test_every_move_is_wrapped_in_stage_on_and_off(mic):
-    """#STAGE ON right before a move, S2 (motors free) and #STAGE OFF right after – also for reads."""
-    link, sem, stage = mic
-    sim = link.session.simulator
-    assert sim.sem["STAGE"] == "OFF"  # reads left the relay off
-    n0 = len(sim.received)
-    stage.move({"X": 300.0}, relative=True).result(30)
-    lines = _stage_lines(sim, n0)
-    assert lines[0] == "#STAGE ON" and lines[-1] == "#STAGE OFF" and lines.count("#STAGE ON") == 1
-    assert any("S2" in ln for ln in lines) and "S2" in lines[-2]
-    assert sim.sem["STAGE"] == "OFF" and not stage.busy
-    # a read: ON, read, OFF
-    n0 = len(sim.received)
-    stage.refresh(["X"]).result(10)
-    assert [ln for ln in sim.received[n0:] if ln.startswith("#STAGE")] == ["#STAGE ON", "#STAGE OFF"]
-    # a failed move ends with #STAGE OFF too
-    n0 = len(sim.received)
-    with pytest.raises(ValueError, match="below the stage zero"):
-        stage.move({"X": -1e9}, relative=True).result(30)
-    assert _stage_lines(sim, n0)[-1] == "#STAGE OFF" and not stage.busy
-
-
-def test_stage_off_already_off_is_not_an_error():
-    """#STAGE OFF while the relay is already off: the S-3000 answers E6, which is ignored."""
-    link = MicroscopeLink.simulated(command_delay_s=0.01)
-    try:
-        stage = StageControl(link, polling=False)
-        link.call(lambda s: stage._stage_off(s))
-        assert link.session.simulator.sem["STAGE"] == "OFF"
-    finally:
-        link.close()
-
-
-def test_a_move_holds_the_port_and_refuses_a_second_move(mic):
-    """During a move: a second move is refused, SEM settings wait in line and go out after it,
-    the background reads pause; STOP still gets through."""
-    link, sem, stage = mic
-    sim = link.session.simulator
-    stage.set_polling(True)
-    sem.set_polling(True)
-    time.sleep(0.5)
-    m = stage.move({"X": 4000.0}, relative=True)
-    t0 = time.monotonic()
-    while not stage.moving and time.monotonic() - t0 < 5:
-        time.sleep(0.01)
-    assert stage.busy and link.exclusive
-    with pytest.raises(StageBusy):
-        stage.move({"Y": 10.0}, relative=True)
-    n0 = len(sim.received)
-    f = sem.set_magnification(MAGNIFICATIONS[5])
-    time.sleep(0.6)
-    assert not f.done() and stage.moving  # queued behind the move
-    during = sim.received[n0:]
-    assert not any(ln.startswith("R ") or ln.startswith("MAG") for ln in during)  # no SEM traffic, no polls
-    pos = m.result(60)
-    f.result(10)
-    after = sim.received[n0:]
-    i_off = after.index("#STAGE OFF")
-    assert any(ln.startswith("MAG") for ln in after[i_off:])  # the setting went out after the move
-    assert pos["X"] is not None and not stage.busy and link.exclusive is None
-    # STOP during a move: halted, then S2 and #STAGE OFF
-    m = stage.move({"X": 20000.0}, relative=True)
-    t0 = time.monotonic()
-    while not stage.moving and time.monotonic() - t0 < 5:
-        time.sleep(0.01)
-    n0 = len(sim.received)
-    assert stage.stop().result(10) is True
-    with pytest.raises((MotionError, concurrent.futures.CancelledError)):
-        m.result(30)
-    lines = sim.received[n0:]
-    assert any("S0" in ln for ln in lines) and _stage_lines(sim, n0)[-1] == "#STAGE OFF"
-    assert sim.sem["STAGE"] == "OFF" and not stage.busy
-
-
 @pytest.mark.parametrize("delay", [0.0, 0.03, 0.4])
 def test_stop_halts_at_any_moment(mic, delay):
     link, sem, stage = mic
@@ -517,33 +440,18 @@ def test_stop_halts_at_any_moment(mic, delay):
     assert not stage.moving
 
 
-def test_stop_is_not_queued_behind_sem_work(mic):
-    link, sem, stage = mic
-    m = stage.move({"X": 20000.0}, relative=True)
-    t0 = time.monotonic()
-    while not stage.moving and time.monotonic() - t0 < 5:
-        time.sleep(0.01)
-    queued = sem.set_contrast(321)  # waits behind the move (the move job holds the port)
-    time.sleep(0.2)
-    assert link.busy_with.startswith("stage move") and not queued.done()
-    t = time.monotonic()
-    stage.stop().result(5)
-    assert time.monotonic() - t < 1.5  # S0 went out while the move job held the port
-    with pytest.raises(MotionError):
-        m.result(15)
-    queued.result(10)  # and the queued setting went out after it
-
-
-def test_timeout_makes_the_link_uncertain_until_resync(mic):
+def test_a_lost_reply_leaves_the_link_not_connected_until_reconnect(mic):
     link, sem, stage = mic
     link.session.sem.timeouts.default = 0.3
     link.session.simulator.faults.drop_next_reply = 1
     with pytest.raises(Exception):
         sem.set_contrast(500).result(10)
-    assert link.state == "uncertain"
-    with pytest.raises(Exception):  # refused until checked
+    assert link.state == "disconnected"
+    from easyebl.microscope.link import NotConnected
+
+    with pytest.raises(NotConnected):  # refused until reconnected
         sem.set_contrast(600).result(10)
-    link.resync()
+    assert link.reconnect().result(10) is True
     assert link.state == "connected"
     sem.set_contrast(700).result(10)
     assert sem.state["contrast"] == 700
@@ -551,7 +459,7 @@ def test_timeout_makes_the_link_uncertain_until_resync(mic):
 
 def test_a_link_failure_saves_the_raw_log_and_the_jobs(mic, tmp_path):
     """Uncertain: the raw port log and the recent jobs go to a file (after the wait for late replies);
-    an info event names it.  Only on the change to uncertain, not for each refused request."""
+    an info event names it.  Only on the change to not connected, not for each refused request."""
     link, sem, stage = mic
     link.log_dir, link.log_delay_s = str(tmp_path), 0.0
     sub = link.events.subscribe()
@@ -559,7 +467,7 @@ def test_a_link_failure_saves_the_raw_log_and_the_jobs(mic, tmp_path):
     link.session.simulator.faults.drop_next_reply = 1
     with pytest.raises(Exception):
         sem.set_contrast(500).result(10)
-    with pytest.raises(Exception):  # refused while uncertain: no second file
+    with pytest.raises(Exception):  # refused while not connected: no second file
         sem.set_contrast(600).result(10)
     deadline = time.monotonic() + 5
     while not link.saved_logs and time.monotonic() < deadline:
@@ -568,7 +476,7 @@ def test_a_link_failure_saves_the_raw_log_and_the_jobs(mic, tmp_path):
     files = list(tmp_path.glob("link_*.log"))
     assert len(files) == 1 and link.saved_logs == [str(files[0])]
     text = files[0].read_text(encoding="utf-8")
-    assert "microscope link uncertain" in text and "ConnectionUncertain" in text
+    assert "microscope link disconnected" in text and "ConnectionUncertain" in text
     assert "# jobs" in text and "-> ok" in text  # the earlier refreshes
     assert "TX   CONT 500<CR>" in text and "no complete reply" in text  # the raw line that got no reply
     infos = [e for e in sub.drain() if e.kind == "info" and "link log saved" in e.message]
@@ -585,7 +493,7 @@ def test_a_simulated_link_writes_no_failure_log():
 
 def test_a_failed_read_is_tried_again_up_to_three_times(mic):
     """A read with no reply (or a garbled one) is sent again – the link stays connected; three failed
-    tries in a row make it uncertain."""
+    tries in a row make it not connected."""
     link, sem, stage = mic
     s = link.session
     s.sem.timeouts.default = 0.3
@@ -597,22 +505,14 @@ def test_a_failed_read_is_tried_again_up_to_three_times(mic):
     assert link.submit(lambda ss: ss.sem.read("MAG"), POLL, "read").result(10)
     assert link.state == "connected" and s.sem.retries == 2
     s.stage.query_timeout = 0.3
-
-    def read_x(ss):  # a stage query too (the reply to #STAGE ON is not dropped)
-        ss.sem.command("#STAGE ON")
-        ss.simulator.faults.drop_next_reply = 1
-        try:
-            return ss.stage.read_position("X")
-        finally:
-            ss.sem.command("#STAGE OFF")
-
-    assert link.submit(read_x, POLL, "read X").result(10) is not None
-    assert link.state == "connected" and s.stage.retries == 1
-    s.simulator.faults.drop_next_reply = 3  # three in a row: uncertain
+    s.stage_simulator.faults.drop_next_reply = 1  # a stage query (not a recoverable one) too
+    assert link.stage_link.submit(lambda ss: ss.stage.read_position("X"), POLL, "read X").result(10) is not None
+    assert link.stage_link.state == "connected" and s.stage.retries == 1
+    s.simulator.faults.drop_next_reply = 3  # three in a row: not connected
     with pytest.raises(Exception):
         link.submit(lambda ss: ss.sem.read("MAG"), POLL, "read").result(10)
-    assert link.state == "uncertain" and "3 tries" in s.sem.uncertain
-    link.resync()
+    assert link.state == "disconnected" and "3 tries" in link.error
+    link.reconnect().result(10)
     assert link.state == "connected"
 
 
@@ -829,24 +729,3 @@ def test_r_is_endless(mic):
     assert not c2  # never renamed
     with pytest.raises(ValueError, match="soft limits"):
         stage.move({"R": 800.0}, relative=True).result(60)
-
-
-def test_r_soft_limits_are_opened_at_start():
-    """The SEM leaves R's lower soft limit at about 32°: a turn down below it is refused (E1); StageControl
-    opens R's limits to ±720° once, when it starts."""
-    from easyebl.microscope.s3000 import to_pulses
-
-    link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=0.0)
-    try:
-        sim = link.session.simulator
-        assert sim.r_limits[1] == to_pulses("R", 32.0)  # as the SEM leaves it
-        stage = StageControl(link, polling=False)
-        assert stage.r_limits_set.result(10) is True
-        assert sim.r_limits == [to_pulses("R", 720.0), to_pulses("R", -720.0)]
-        stage.move({"R": 40.0}).result(60)
-        assert stage.move({"R": 10.0}).result(60)["R"] == pytest.approx(10.0, abs=0.02)
-        sim.r_limits[1] = to_pulses("R", 32.0)  # (the SEM restarted): refused again
-        with pytest.raises(Exception, match="E1"):
-            stage.move({"R": 40.0}).result(60) and stage.move({"R": 10.0}).result(60)
-    finally:
-        link.close()

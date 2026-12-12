@@ -4,13 +4,14 @@ Left: the SEM column, one setting per line (acceleration voltage, magnification,
 focus / WD, stigmation, beam presets, gun alignment), the rest (coarse / fine focus,
 contrast / brightness, scan, detector, condenser, freeze, scan rotation) under Advanced.  Right: the stage (STOP ALL, one readout per axis – double-click to move it – and the
 named stage positions).
-Every control queues a request on the shared link and returns at once; the
-window shows readbacks as they arrive (it never waits for the port).
+Every control queues a request on its port's link (the SEM's, or the stage
+controller's own) and returns at once; the window shows readbacks as they arrive
+(it never waits for a port).
 
 Hosted by the easyEBL main window: its two panels are the side bar's Column and
 Stage tabs, its toolbar sits above them, its messages go to the message list.  The
-serial port is opened once and shared with SEM imaging (data bar, metadata) and
-EDS (beam voltage).
+SEM's serial port is opened once and shared with SEM imaging (data bar, metadata)
+and EDS (beam voltage).
 """
 from __future__ import annotations
 
@@ -24,17 +25,17 @@ from .link import MicroscopeLink
 from .s3000 import commands as C
 from .sem import MAGNIFICATIONS, ON_DEMAND_ITEMS, PRESET_KEYS, SCAN_MODES, SEMControl
 from .settings import MicroscopeSettings
-from .stage import AXES, StageControl
+from .stage import AXES, TRACKBALL_SPEEDS, StageControl
 
 _DRO_STYLE = "background:#111;color:%s;border:1px solid #333;padding:0px 4px"
-#: a stage axis's motion state -> its DRO's colour (normal: green)
-#: the readouts (R: a box with Read / Set – it is not polled)
+#: the readouts (R: a box with Read / Set)
 DRO_AXES = ("X", "Y", "Z", "T")
 _STATE_COLOR = {"moving": "#fb4", "halted": "#f90", "limit": "#f55", "fault": "#f55", "uncertain": "#f55"}
 
 __all__ = ["MicroscopeWindow", "BeamPresetDialog", "StagePositionsPanel"]
 
-STATE_COLORS = {"connected": "#4c4", "uncertain": "#fb4", "disconnected": "#f55", "closed": "#888"}
+STATE_COLORS = {"connected": "#4c4", "disconnected": "#f55", "closed": "#888"}
+STATE_TEXT = {"connected": "CONNECTED", "disconnected": "NOT CONNECTED", "closed": "CLOSED"}
 _NOTE = "color:#9aa"
 
 
@@ -94,7 +95,7 @@ class _TitleCorner(QtCore.QObject):
 class MicroscopeWindow(QtWidgets.QMainWindow):
     TICK_MS = 200
 
-    def __init__(self, link: MicroscopeLink, sem: SEMControl, stage: StageControl,
+    def __init__(self, link: MicroscopeLink, sem: SEMControl, stage: StageControl | None,
                  settings: MicroscopeSettings | None = None, owns_link: bool = True, confirm: bool | None = None):
         super().__init__()
         self.link, self.sem, self.stage = link, sem, stage
@@ -120,8 +121,10 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(self.TICK_MS)
-        self.notify(f"{sem.name}: SEM settings go first; read in the background: MAG, focus (WD) and stage X/Y "
-                    "all the time, HV every second round, Z/T every 10 s; the rest on demand (Read All)")
+        self.notify(f"{sem.name}: SEM settings go first; read in the background: MAG and focus (WD) all the "
+                    "time, HV every second round, the rest on demand (Read All)"
+                    + ("; the stage (its own port): X/Y, Z/T and R all the time, also while it moves"
+                       if stage is not None else "; no stage port configured"))
         self._sync_all()
 
     @staticmethod
@@ -140,11 +143,9 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.l_link = QtWidgets.QLabel()
         tb.addWidget(self.l_link)
         tb.addSeparator()
-        self.a_resync = tb.addAction("Resync…", self.resync)
-        self.a_resync.setToolTip("after a timeout the link refuses commands until you have checked the SEM")
-        tb.addAction("Read SEM", self.refresh_sem).setToolTip("Read All: every SEM setting")
-        tb.addAction(self.sem_poll)
-        tb.addAction("Read stage", self.refresh_stage)
+        self.a_reconnect = tb.addAction("Reconnect", self.reconnect)
+        self.a_reconnect.setToolTip("close the SEM's and the stage's ports and open them again (any time); "
+                                    "then everything is read again")
         tb.addSeparator()
         tb.addAction("Beam presets…", self.open_presets)
 
@@ -275,8 +276,10 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
+        stage_inner = self._stage_panel() if self.stage is not None else QtWidgets.QLabel(
+            "No stage port configured (Settings: Microscope, Stage port).")
         for attr, title, inner in (("column_box", "Column", self._sem_panel()),
-                                   ("stage_box", "Stage", self._stage_panel())):
+                                   ("stage_box", "Stage", stage_inner)):
             box = QtWidgets.QGroupBox(title)
             bl = QtWidgets.QVBoxLayout(box)
             bl.setContentsMargins(*self.BOX_MARGINS)
@@ -456,14 +459,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.rotation.valueChanged.connect(lambda v: self._user(sem.set_rotation, v))
         g.addWidget(QtWidgets.QLabel("Scan rotation"), 5, 2)
         g.addWidget(self.rotation, 5, 3)
-
-        #: the background read of the SEM settings (in the toolbar; the main window: its Hardware menu)
-        self.sem_poll = QtGui.QAction("Read SEM in background", self)
-        self.sem_poll.setCheckable(True)
-        self.sem_poll.setChecked(sem.polling)
-        self.sem_poll.setToolTip("Reads MAG and the focus (WD) all the time and HV every few seconds, so "
-                                 "changes on the SEM panel reach imaging and EDS; the rest: Read All")
-        self.sem_poll.toggled.connect(self._sem_poll_changed)
         return w
 
     def open_advanced(self) -> None:
@@ -484,7 +479,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.b_stop.setMinimumHeight(32)
         self.b_stop.setStyleSheet("QPushButton{background:#c62828;color:white;font-weight:bold}"
                                   "QPushButton:pressed{background:#8e0000}")
-        self.b_stop.setToolTip("S0 to every axis at once – also while a SEM command holds the port (Esc)")
+        self.b_stop.setToolTip("S0 to every axis at once (Esc)")
         self.b_stop.clicked.connect(self.stop_all)
         QtGui.QShortcut(QtGui.QKeySequence("Esc"), self, activated=self.stop_all)
         lay.addWidget(self.b_stop)
@@ -524,15 +519,15 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(4, 1)
         lay.addLayout(grid)
-        # R: not polled – read and set by hand
+        # R: read with the others; set by hand
         r = QtWidgets.QHBoxLayout()
         lab = QtWidgets.QLabel("R")
         lab.setStyleSheet("font-weight:bold;color:#9cf")
         lab.setMinimumWidth(18)
         r.addWidget(lab)
         self.r_set = _dspin(-360.0, 360.0, 3, 0.0, 1.0, " °")
-        self.r_set.setToolTip("rotation (not read in the background: Read); Set turns R to this angle the "
-                              "short way (359° → 1° is +2°), ending turning + (R approach)")
+        self.r_set.setToolTip("rotation (follows the background reads while the box has no focus); Set turns R "
+                              "to this angle the short way (359° → 1° is +2°), ending turning + (R approach)")
         r.addWidget(self.r_set, 1)
         self.b_r_read = QtWidgets.QPushButton("Read")
         self.b_r_read.setToolTip("read R now")
@@ -544,14 +539,12 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.b_r_set)
         lay.addLayout(r)
         self._r_shown = None  # the time of the R read shown in the box
-        # Auto-read and the approaches on one line, the full width (Read stage: the toolbar's / the main
-        # window's Hardware menu)
+        # Auto-read and the approaches on one line, the full width
         r = QtWidgets.QHBoxLayout()
         self.cb_poll = QtWidgets.QCheckBox("Auto-read")
         self.cb_poll.setChecked(st.polling)
-        self.cb_poll.setToolTip("Read the stage positions in the background, with the SEM readbacks "
-                                "(X/Y and Z/T after MAG / HV and the column settings, R least often); "
-                                "Read stage (toolbar / Hardware menu): now")
+        self.cb_poll.setToolTip("Read the stage positions in the background on the stage's own port: X/Y, Z/T "
+                                "and R back to back, also while the stage moves")
         self.cb_poll.toggled.connect(self._stage_poll_changed)
         r.addWidget(self.cb_poll)
         r.addSpacing(6)
@@ -569,6 +562,23 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.r_backlash)
         for box in (self.backlash, self.r_backlash):
             box.setSizePolicy(QtWidgets.QSizePolicy.Expanding, box.sizePolicy().verticalPolicy())
+        lay.addLayout(r)
+        # the trackball's speed (sent to the stage controller at start-up and when changed)
+        r = QtWidgets.QHBoxLayout()
+        r.addWidget(QtWidgets.QLabel("Trackball"))
+        self.trackball = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.trackball.setRange(0, len(TRACKBALL_SPEEDS) - 1)
+        self.trackball.setPageStep(1)
+        self.trackball.setTickPosition(QtWidgets.QSlider.TicksBelow)
+        self.trackball.setTickInterval(1)
+        self.trackball.setValue(max(0, min(2, int(st.trackball_speed))))
+        self.trackball.setToolTip("the stage trackball's speed: slow, medium (the SEM PC's), fast (twice the "
+                                  "SEM PC's fast) – sent to the stage controller at once and at every start")
+        r.addWidget(self.trackball, 1)
+        self.l_trackball = QtWidgets.QLabel(TRACKBALL_SPEEDS[self.trackball.value()])
+        self.l_trackball.setMinimumWidth(48)
+        r.addWidget(self.l_trackball)
+        self.trackball.valueChanged.connect(self._trackball_changed)
         lay.addLayout(r)
 
         # --- the stage positions (shared with the Lithography window: litho.json)
@@ -668,13 +678,19 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         except OSError:
             pass
 
+    def _trackball_changed(self, v):
+        v = int(v)
+        self.l_trackball.setText(TRACKBALL_SPEEDS[v])
+        self.settings.stage_trackball_speed = v
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+        self._call(self.stage.set_trackball_speed, v, what="trackball speed")
+
     def _stage_poll_changed(self, v):
         self.stage.set_polling(v)
         self.settings.stage_polling = bool(v)
-
-    def _sem_poll_changed(self, v):
-        self.sem.set_polling(v)
-        self.settings.sem_polling = bool(v)
 
     def refresh_sem(self):
         """Read All: every SEM setting but the focus (read all the time)."""
@@ -693,28 +709,36 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         return d
 
     def refresh_stage(self):
-        self._call(self.stage.refresh, what="stage read")
+        if self.stage is not None:
+            self._call(self.stage.refresh, what="stage read")
 
-    def resync(self):
-        if QtWidgets.QMessageBox.question(
-                self, "Resync", "A reply timed out – the last command may or may not have been executed.\n"
-                "Check the SEM and the stage, then resume communication?") != QtWidgets.QMessageBox.Yes:
-            return
-        try:
-            late = self.link.resync()
-            self.notify("link resynchronised" + (f"; late replies: {late}" if late else ""))
-        except Exception as e:  # noqa: BLE001
-            self.notify(f"resync failed: {e}")
+    def links(self) -> list:
+        """The SEM's link and the stage controller's (if any)."""
+        return self.link.links()
+
+    def reconnect(self, which: str | None = None):
+        """Reconnect the SEM's link, the stage's (*which*: "sem" / "stage") or both – any time."""
+        for k in self.links():
+            if which is not None and k.role != which:
+                continue
+            self.notify(f"{k.name}: reconnecting {k.port}…")
+            fut = k.reconnect()
+            fut.add_done_callback(lambda f, k=k: None if f.cancelled() or f.exception() is None else
+                                  QtCore.QMetaObject.invokeMethod(
+                                      self, "_report_error", QtCore.Qt.QueuedConnection,
+                                      QtCore.Q_ARG(str, f"{k.name}: not connected – {f.exception()}")))
 
     # ================================================================ stage actions
     def stop_all(self):
+        if self.stage is None:
+            return
         self.stage.stop()
         self.notify("STOP sent to all axes")
 
     @property
     def motion_enabled(self) -> bool:
         """False while a move is in progress (a second one would be refused)."""
-        return not self.stage.busy
+        return self.stage is not None and not self.stage.busy
 
     def _show_move_state(self):
         free = not self.stage.busy
@@ -816,6 +840,11 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                 self.det_combo.setCurrentIndex(self.det_combo.findText(det))
         finally:
             self._syncing = False
+        self._sync_links()
+        if self.stage is not None:
+            self._sync_stage()
+
+    def _sync_stage(self):
         st = self.stage
         tr = st.t_read.get("R")
         if tr != self._r_shown and st.positions.get("R") is not None and not self.r_set.hasFocus():
@@ -830,28 +859,45 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                 self.dro[a].setStyleSheet(_DRO_STYLE % _STATE_COLOR.get(state, "#7f7"))
                 self.dro[a].setToolTip(f"{a}: {state} – double-click: move {a}")
         self._show_move_state()
-        state = self.link.state
-        self.l_link.setText(f"<b style='color:{STATE_COLORS.get(state, '#ccc')}'>{state.upper()}</b> "
-                            f"{self.link.port}" + (f" – {self.link.error}" if self.link.error else ""))
-        self.a_resync.setEnabled(state == "uncertain")
-        busy = self.link.busy_with
-        self.l_bus.setText(f"port: {busy}" + (f" (+{self.link.pending} queued)" if self.link.pending else "")
-                           if busy else "port idle")
         self.l_poll.setText(self._poll_text())
+
+    def _sync_links(self):
+        parts = []
+        for k in self.links():
+            c = STATE_COLORS.get(k.state, "#ccc")
+            parts.append(f"<b style='color:{c}'>{STATE_TEXT.get(k.state, k.state.upper())}</b> "
+                         f"{'Stage ' if k.role == 'stage' else 'SEM '}{k.port}")
+        text = " &nbsp;|&nbsp; ".join(parts)
+        if self.l_link.text() != text:
+            self.l_link.setText(text)
+            self.l_link.setToolTip("\n".join(f"{k.name} ({k.port}): {k.state}" + (f" – {k.error}" if k.error else "")
+                                             for k in self.links()))
+        # greyed while its port is not connected (Reconnect: the toolbar / the Hardware menu)
+        sem_ok = self.link.connected
+        if self.column_box.isEnabled() != sem_ok:
+            self.column_box.setEnabled(sem_ok)
+            self.column_box.setToolTip("" if sem_ok else "SEM not connected – Reconnect (Hardware menu)")
+        st_ok = self.stage is not None and self.stage.link.connected
+        if self.stage is not None and self.stage_box.isEnabled() != st_ok:
+            self.stage_box.setEnabled(st_ok)
+            self.stage_box.setToolTip("" if st_ok else "stage not connected – Reconnect (Hardware menu)")
+        busy = self.link.busy_with
+        self.l_bus.setText(f"SEM port: {busy}" + (f" (+{self.link.pending} queued)" if self.link.pending else "")
+                           if busy else "SEM port idle")
 
     def _poll_text(self) -> str:
         st = self.stage
+        if st is None:
+            return "no stage"
         if st.recovering is not None:
             return st.recovery_text()
-        if st.busy or st.moving:
-            return "stage moving – background reads paused"
         p = st.poll_period_s() if st.polling else None
-        tasks = self.link.poller.tasks()
+        tasks = [t for k in self.links() for t in k.poller.tasks()]
         self.l_poll.setToolTip("background reads – measured read time / period:\n" + "\n".join(
-            f"{t.name}: {t.cost:.2f} s / " + (f"{t.period:.1f} s" if t.period else "–")
-            for t in sorted(tasks, key=lambda t: (t.replaces is not None, t.order))))
+            f"{t.name}: {t.cost:.2f} s / " + (f"{t.period:.1f} s" if t.period else "–") for t in tasks))
         return ("stage auto-read off" if not st.polling else
-                f"stage X/Y read every {p:.1f} s" if p else "stage auto-read on")
+                f"stage read every {p:.1f} s" + (" (moving)" if st.busy or st.moving else "") if p
+                else "stage auto-read on")
 
     # ================================================================ lifecycle
     def closeEvent(self, ev):  # noqa: N802

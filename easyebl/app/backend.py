@@ -48,7 +48,7 @@ def couple_sim_stage(sim_backend, stage, stage_to_beam=SIM_STAGE_TO_BEAM, period
 
 
 #: component key -> display name
-COMPONENTS = {"daq": "Scan DAQ", "eds": "EDS pulse processor", "microscope": "Microscope",
+COMPONENTS = {"daq": "Scan DAQ", "eds": "EDS pulse processor", "microscope": "SEM", "stage": "Stage",
               "picoammeter": "Picoammeter"}
 
 
@@ -104,7 +104,9 @@ class SystemBackend:
         daq = "simulated" if c.daq.simulated else c.daq.device
         mca = {"dp5": "DP5", "mock": "simulated"}.get(c.eds.mca)
         port = c.microscope.port
-        mic = None if port == "none" else ("simulated" if port == "sim" else port)
+        sp = c.microscope.stage_port
+        mic = None if port == "none" else ("simulated" if port == "sim" else
+                                           port + (f", stage {sp}" if sp and sp.lower() != "none" and sp != port else ""))
         pico = {"keithley486": f"Keithley 486, {c.picoammeter.resource}", "sim": "simulated"}.get(c.picoammeter.kind)
         return [("daq", "DAQ", f"Opening the DAQ ({daq})…", self._open_daq),
                 ("eds", "EDS", f"Opening the EDS ({mca})…" if mca else "", self._open_eds),
@@ -155,21 +157,21 @@ class SystemBackend:
 
         try:
             self.eds_settings = EDSSettings.load(self._eds_settings_path)
-            self.mca = create_pulse_processor(kind).open()
+            self.mca = create_pulse_processor(kind)  # opened below (and by Reconnect), always the same object
             s = self.eds_settings
             self.eds = EDSController(self.manager, self.mca, self.engine.calibration, s.energy_calibration,
                                      s.beam_kv, s.takeoff_deg,
                                      options=EDSOptions(external_control=self.config.eds.external_control,
                                                         video_channel=self._eds_video()),
                                      owner="eds")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - the handle could not even be made (settings / config)
             self._fail("eds", e)
-            if self.mca is not None:
-                try:
-                    self.mca.close()
-                except Exception:  # noqa: BLE001
-                    pass
             self.mca = self.eds = None
+            return
+        try:
+            self.eds.reconnect()
+        except Exception as e:  # noqa: BLE001 - not connected: Reconnect (Hardware menu) any time
+            self._fail("eds", e)
 
     def _eds_video(self) -> str | None:
         """The SE input of EDS (Wiring tab), if the open DAQ has it."""
@@ -181,11 +183,16 @@ class SystemBackend:
 
         m = self.config.microscope
         try:
-            self.microscope = open_bundle(m.port, m.baudrate, self._mic_settings, command_delay_s=self._mic_delay)
+            self.microscope = open_bundle(m.port, m.baudrate, self._mic_settings, command_delay_s=self._mic_delay,
+                                          stage_port=m.stage_port)
         except Exception as e:  # noqa: BLE001
             self._fail("microscope", e)
             self.microscope = MicroscopeBundle(settings=self._mic_settings)
             return
+        down = [k for k in (self.microscope.link.links() if self.microscope.link is not None else [])
+                if not k.connected]
+        if down:  # (the splash screen says so; the links stay, not connected: Reconnect any time)
+            self.errors["microscope"] = "; ".join(f"{k.port}: not connected – {k.error}" for k in down)
         targets = [t for t in (self.engine, self.eds) if t is not None]
         sim_be = self.manager.backend if self.manager is not None and self.config.daq.simulated else None
         if targets:  # also without a microscope: then the manual magnification is used
@@ -248,6 +255,64 @@ class SystemBackend:
             self.manager = self.engine = self.mca = self.eds = None
             self.started = False
 
+    # ------------------------------------------------------------------ reconnect (in place)
+    #: the devices Reconnect knows, in the Hardware menu's order
+    RECONNECTABLE = ("daq", "eds", "microscope", "stage", "picoammeter")
+
+    def reconnect(self, key: str):
+        """Close device *key* and open it again inside the same handle (the windows keep theirs) – any
+        time.  Returns a Future (resolving True when connected again) or raises ``RuntimeError`` with
+        the reason when it can't (not configured, or busy: a stream / lease on the DAQ, an acquisition
+        on the EDS, a stage move)."""
+        import concurrent.futures
+
+        def in_thread(fn, name):
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+
+            def run():
+                try:
+                    ok = bool(fn())
+                except BaseException as e:  # noqa: BLE001
+                    fut.set_exception(e)
+                    return
+                if ok:
+                    self.errors.pop(name, None)  # (the reason it was not connected at start)
+                fut.set_result(ok)
+
+            threading.Thread(target=run, name=f"easyebl-reconnect-{name}", daemon=True).start()
+            return fut
+
+        if key == "daq":
+            if self.manager is None:
+                raise RuntimeError(f"the DAQ could not be set up: {self.errors.get('daq', 'not configured')} "
+                                   "(Hardware → Configure…)")
+            if getattr(self.manager, "busy", False):
+                raise RuntimeError(f"the DAQ is busy ({self.manager.busy_reason}): stop it first")
+            return in_thread(lambda: self.manager.reopen(timeout=5.0), "daq")
+        if key == "eds":
+            if self.eds is None:
+                raise RuntimeError(f"EDS: {self.errors.get('eds', 'not configured')}")
+            if getattr(self.eds, "busy", False):
+                raise RuntimeError("an EDS acquisition is running: stop it first")
+            return in_thread(lambda: self.eds.reconnect(), "eds")
+        if key in ("microscope", "stage"):
+            b = self.microscope
+            link = None if b is None or b.link is None else (b.link if key == "microscope" else b.link.stage_link)
+            if link is None:
+                raise RuntimeError(("the SEM" if key == "microscope" else "the stage") + " is not configured "
+                                   "(Hardware → Configure…)")
+            if key == "stage" and b.stage is not None and b.stage.busy:
+                raise RuntimeError("the stage is moving: wait for it (or STOP) first")
+            return link.reconnect()
+        if key == "picoammeter":
+            if self.beam_current is None:
+                raise RuntimeError(f"picoammeter: {self.errors.get('picoammeter', 'not configured')}")
+            self.beam_current.reconnect()
+            fut = concurrent.futures.Future()
+            fut.set_result(True)  # (it connects in its own thread; the light follows)
+            return fut
+        raise KeyError(key)
+
     # ------------------------------------------------------------------ status
     @property
     def busy(self) -> list[str]:
@@ -264,6 +329,7 @@ class SystemBackend:
 
     def status(self) -> dict[str, ComponentStatus]:
         return {"daq": self._daq_status(), "eds": self._eds_status(), "microscope": self._mic_status(),
+                "stage": self._stage_status(),
                 "picoammeter": self._pico_status()}
 
     def _pico_status(self) -> ComponentStatus:
@@ -274,7 +340,8 @@ class SystemBackend:
         if m is None:
             return ComponentStatus("error", self.errors.get("picoammeter", "not started"))
         if not m.connected:
-            return ComponentStatus("waiting", f"{m.description}: {m.error or 'not connected'} – connects when it appears")
+            return ComponentStatus("error", f"{m.description}: not connected – {m.error or 'not found'} "
+                                            "(tries again by itself; Reconnect: Hardware menu)")
         if kind == "sim":
             return ComponentStatus("sim", "simulated beam current")
         return ComponentStatus("ok", f"{m.description} connected")
@@ -289,7 +356,8 @@ class SystemBackend:
         if self.manager.connected:
             return ComponentStatus("ok", f"{name} connected")
         why = self.manager.lost_reason or "device not found"
-        return ComponentStatus("waiting", f"{name}: {why} – connects when it appears")
+        return ComponentStatus("error", f"{name}: not connected – {why} (tries again by itself; Reconnect: "
+                                        "Hardware menu)")
 
     def _eds_status(self) -> ComponentStatus:
         kind = self.config.eds.mca
@@ -297,8 +365,12 @@ class SystemBackend:
             return ComponentStatus("off", "not used")
         if self.eds is None:
             return ComponentStatus("error", self.errors.get("eds", "not started"))
+        if not self.eds.connected:
+            why = getattr(self.mca, "last_error", "") or self.errors.get("eds", "")
+            return ComponentStatus("error", "DP5: not connected" + (f" – {why}" if why else "")
+                                   + " – Reconnect (Hardware menu)")
         idle = self.eds.idle_state
-        if idle.startswith("error") or idle == "not connected":
+        if idle.startswith("error"):
             return ComponentStatus("warn", f"DP5: {idle}")
         if kind == "mock":
             return ComponentStatus("sim", "DP5 mock device")
@@ -310,16 +382,31 @@ class SystemBackend:
         return ComponentStatus("ok", "DP5 connected" + (f" (S/N {sn})" if sn else ""))
 
     def _mic_status(self) -> ComponentStatus:
+        """The SEM's port (the light *SEM*)."""
         port = self.config.microscope.port
         if port.lower() == "none":
             return ComponentStatus("off", "not used")
         b = self.microscope
         if b is None or not b.connected:
             return ComponentStatus("error", self.errors.get("microscope", "not started"))
-        state = b.link.state
-        if state == "connected":
-            return ComponentStatus("sim", "S-3000 simulator") if b.link.simulated else \
-                ComponentStatus("ok", f"S-3000 on {port}")
-        if state == "uncertain":
-            return ComponentStatus("warn", f"{port}: no reply – check the SEM, then Resync (Hardware menu)")
-        return ComponentStatus("error", f"{port}: {state}" + (f" – {b.link.error}" if b.link.error else ""))
+        return self._link_status(b.link, "SEM", "S-3000 simulator", f"S-3000 on {port}")
+
+    def _stage_status(self) -> ComponentStatus:
+        """The stage controller's own port (the light *Stage*)."""
+        c = self.config.microscope
+        if c.port.lower() == "none" or (c.port.lower() != "sim" and (c.stage_port or "none").lower() == "none"):
+            return ComponentStatus("off", "not used")
+        b = self.microscope
+        if b is None or not b.connected:
+            return ComponentStatus("error", self.errors.get("microscope", "not started"))
+        if b.link.stage_link is None:
+            return ComponentStatus("error", "not connected")
+        k = b.link.stage_link
+        return self._link_status(k, "stage", "stage simulator", f"stage controller on {k.port}")
+
+    @staticmethod
+    def _link_status(k, what: str, sim_text: str, ok_text: str) -> ComponentStatus:
+        if k.state == "connected":
+            return ComponentStatus("sim", sim_text) if k.simulated else ComponentStatus("ok", ok_text)
+        return ComponentStatus("error", f"{what} ({k.port}): not connected" + (f" – {k.error}" if k.error else "")
+                               + " – Reconnect (Hardware menu)")

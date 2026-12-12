@@ -9,7 +9,7 @@ modules); use this package directly only for commissioning.
 See the library's docs/commissioning.md for what is verified and what is not.
 """
 from . import commands
-from .channel import LineChannel, LogEntry
+from .channel import FramedLineChannel, LineChannel, LogEntry
 from .errors import (
     CommandFailed,
     ConfigurationError,
@@ -26,7 +26,7 @@ from .errors import (
 )
 from .sem import RESULT_CODES, SemClient, SemReply, Timeouts
 from .session import Session
-from .simulator import SimOptions, SimulatedInstrument
+from .simulator import FramedStagePort, SimOptions, SimulatedInstrument
 from .stage import PULSE_SCALES, Axis, CoordinateCodec, MotionState, StageClient, axis_unit, from_pulses, to_pulses
 from .transport import SerialTransport, list_serial_ports
 
@@ -42,6 +42,8 @@ __all__ = [
     "ConfigurationError",
     "ConnectionUncertain",
     "CoordinateCodec",
+    "FramedLineChannel",
+    "FramedStagePort",
     "LineChannel",
     "LogEntry",
     "MotionError",

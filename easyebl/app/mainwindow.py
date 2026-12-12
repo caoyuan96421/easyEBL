@@ -392,12 +392,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.a_shutdown = a
         m = mb.addMenu("&Hardware")
         m.addAction("Configure…", self.app.configure)
-        m.addAction("Reconnect all", self.app.reconnect)
-        self.a_resync = m.addAction("Resync the microscope link…", self.resync_microscope)
-        self.a_resync.setToolTip("after three reads in a row without a reply the link refuses commands until you "
-                                 "have checked the SEM and the stage")
-        self.a_resync.setEnabled(False)
-        self._hw_mic_end = m.addSeparator()  # the microscope's Read SEM in background goes above
+        rm = m.addMenu("Reconnect")
+        rm.setToolTip("close a device and open it again – any time; nothing else is closed")
+        self.reconnect_actions = {}
+        for key in ("daq", "eds", "microscope", "stage", "picoammeter"):
+            self.reconnect_actions[key] = rm.addAction(COMPONENTS[key], lambda k=key: self.app.reconnect(k))
+        rm.addSeparator()
+        self.a_reconnect_all = rm.addAction("All", lambda: self.app.reconnect())
+        self._hw_mic_end = m.addSeparator()
         self.a_hw_debug = m.addAction("Hardware Debug…", self.hardware_debug)
         self.m_hardware = m
         self.m_panels = mb.addMenu("&Panels")
@@ -514,6 +516,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sb = self.statusBar()
         self.status_labels: dict = {}
         self.status_lights: dict = {}
+        self._down: dict = {}  # key: the device is not connected (its light: "– Reconnect")
         for key, name in COMPONENTS.items():
             box = QtWidgets.QWidget()
             h = QtWidgets.QHBoxLayout(box)
@@ -525,9 +528,9 @@ class MainWindow(QtWidgets.QMainWindow):
             lab = QtWidgets.QLabel(name)
             h.addWidget(light)
             h.addWidget(lab)
-            if key == "microscope":  # uncertain: a click resyncs
-                box.mousePressEvent = lambda ev: self.resync_microscope() if self.a_resync.isEnabled() else None
-                self.status_box_microscope = box
+            # not connected: a click reconnects it
+            box.mousePressEvent = (lambda ev, k=key: self.app.reconnect(k) if self._down.get(k) else None)
+            setattr(self, f"status_box_{key}", box)
             sb.addPermanentWidget(box)
             self.status_labels[key] = lab
             self.status_lights[key] = light
@@ -542,24 +545,17 @@ class MainWindow(QtWidgets.QMainWindow):
             light.setProperty("state", s.state)
             for w in (lab, light):
                 w.setToolTip(f"{COMPONENTS[key]}: {s.text}")
-            if key == "microscope":
-                unsure = s.state == "warn" and "Resync" in s.text
-                if unsure and not self.a_resync.isEnabled():
-                    self.notify("microscope link uncertain (no reply after three tries): check the SEM and the "
-                                "stage, then Hardware → Resync the microscope link (or click the Microscope light)")
-                self.a_resync.setEnabled(unsure)
-                lab.setText(f"{COMPONENTS[key]} – Resync…" if unsure else COMPONENTS[key])
-                lab.setCursor(QtCore.Qt.PointingHandCursor if unsure else QtCore.Qt.ArrowCursor)
-
-    def resync_microscope(self) -> None:
-        """Hardware → Resync the microscope link: asks, then clears the uncertain state."""
-        if self.mic is not None:
-            self.mic.resync()
-        else:
-            b = getattr(self.app.backend, "microscope", None)
-            if b is not None and getattr(b, "link", None) is not None:
-                b.link.resync()
-        self.update_status(self.app.backend.status(), self.app.config)
+            down = s.state == "error"
+            if down and not self._down.get(key) and key in self._down:  # it was connected: say so once
+                self.notify(f"{COMPONENTS[key]} not connected: {s.text}")
+            elif not down and self._down.get(key):  # back (reconnected by hand or by itself)
+                self.notify(f"{COMPONENTS[key]} connected again")
+            self._down[key] = down
+            lab.setText(f"{COMPONENTS[key]} – Reconnect" if down else COMPONENTS[key])
+            lab.setCursor(QtCore.Qt.PointingHandCursor if down else QtCore.Qt.ArrowCursor)
+            a = getattr(self, "reconnect_actions", {}).get(key)
+            if a is not None:
+                a.setEnabled(s.state != "off")
 
     @staticmethod
     def _light_style(state: str) -> str:
@@ -735,20 +731,9 @@ class MainWindow(QtWidgets.QMainWindow):
         panel.setParent(None)
         self.left_panel.layout().addWidget(panel)
         mic.column_box.layout().addWidget(self.b_release)  # Release Beam Blanker: the Column group's bottom
-        # its toolbar is not taken (it stays in the hidden window; the link state: the status bar; Resync:
-        # the Hardware menu; Beam presets: the Column group): Read SEM / Read stage / Read SEM in background
-        # into the Hardware menu (the actions the microscope window's: gone with it)
+        # its toolbar is not taken (it stays in the hidden window; the link state: the status bar; Reconnect:
+        # the Hardware menu; Beam presets: the Column group); the SEM and the stage are read by polling
         self._mic_actions = []
-        for text, tip, fn in (("Read SEM", "Read All: every SEM setting", mic.refresh_sem),
-                              ("Read stage", "the stage's position now", mic.refresh_stage)):
-            a = QtGui.QAction(text, mic)
-            a.setToolTip(tip)
-            a.triggered.connect(lambda _=False, f=fn: f())
-            self._mic_actions.append(a)
-        if getattr(mic, "sem_poll", None) is not None:
-            self._mic_actions.append(mic.sem_poll)
-        for a in self._mic_actions:
-            self.m_hardware.insertAction(self._hw_mic_end, a)
         mic_log = getattr(mic, "log", None)  # its messages (not the port log)
         if isinstance(mic_log, QtWidgets.QPlainTextEdit):
             self.log.follow("Microscope", mic_log)

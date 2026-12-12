@@ -37,9 +37,12 @@ class MicroscopeSettings:
     stage_backlash_um: float = 50.0
     #: R one-way approach (backlash clearing), degrees; 0: off
     stage_r_backlash_deg: float = 1.0
-    #: a stage read with no response: checks before the link is uncertain, and the wait between them (s)
-    stage_recover_checks: int = 3
-    stage_recover_wait_s: float = 15.0
+    #: a stage read with no answer (the stage may be in use): tries in all before the stage link is
+    #: not connected, and the wait between them (s)
+    stage_retry_tries: int = 3
+    stage_retry_wait_s: float = 10.0
+    #: the trackball speed sent to the stage controller (0 slow, 1 medium, 2 fast)
+    stage_trackball_speed: int = 1
     #: the Column panel's Advanced rollout is open
     column_advanced: bool = False
     #: named beam presets: [{"name": ..., "beam_coarse": ..., "beam_fine": ..., "stig_x": ...,
