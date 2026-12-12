@@ -100,7 +100,7 @@ Press **Run**. The stage goes to the calibration grid, the magnification changes
 
 | Picture | What you see | What to do |
 |---|---|---|
-| 27.00 mm | Grey, with a vague blob | Far out of focus. Turn FOCUS clockwise |
+| 27.00 mm | Grey, with a vague blob | Far out of focus. Turn FOCUS so that the WD goes up |
 | 27.25 mm | The blob (dust) gets smaller | Right direction. Keep going, more slowly |
 | 27.38 mm | Lines in **one** direction only | Just *below* focus, with astigmatism |
 | 27.47 mm | Lines in the **other** direction | Just *above* focus, with astigmatism |
