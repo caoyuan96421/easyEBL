@@ -184,8 +184,13 @@ class NIDAQBackend(DAQBackend):
             return False
 
     def recover(self) -> None:
-        """After the device came back: reset it (clears stale driver state), then open."""
+        """After the device came back: reset it (clears stale driver state), then open.
+
+        The process lock is taken first: a device another program holds is never reset
+        (:class:`DeviceBusyError` instead)."""
         self._open = False
+        if self._devlock is not None:
+            self._devlock.acquire()
         try:
             import nidaqmx.system
 

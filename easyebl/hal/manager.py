@@ -45,12 +45,31 @@ Rules enforced here (not in the backends):
   request and static lines of handles that still hold them.  Listeners get
   ``device_lost`` / ``device_restored`` events; :meth:`wait_connected` blocks
   until the device is back.
+* **Connected / not connected.**  The manager is a long-lived object: with
+  ``open(allow_missing=True)`` it is created opened even when the device is
+  absent *or* refuses to open (e.g. :class:`DeviceBusyError` – another program
+  holds the device lock); it then starts not connected, keeps the reason in
+  :attr:`DAQManager.lost_reason` and the watchdog retries (a device that
+  refused is retried every ``busy_retry_interval_s`` without being probed).
+  :meth:`DAQManager.reopen` (``reconnect(force=True)``) closes and reopens the
+  device inside the same manager at any time, unless a stream or a lease is
+  active (:attr:`DAQManager.busy`).  :attr:`DAQManager.connected` is the state.
 * **Blanker release.**  :meth:`DAQManager.release_blanker` (the main window's
   *Release Beam Blanker* button) hands the scan to the SEM and drives the
   blanker to the beam-on level, so the SEM's own computer can image.  Any
   later beam use – a stream, a static write, a scan-source switch, a line
   change, a reconnect – engages the blanker again; listeners get
   ``blanker`` events (``{"released": bool}``) on every change.
+
+Connection events (``add_listener(fn)``, ``fn(event, data)``):
+
+* ``"opened"`` ``{"connected": bool}`` – :meth:`DAQManager.open` finished.
+* ``"device_lost"`` ``{"reason": str}`` – now not connected (unplugged, refused,
+  or ``{"reason": "reopening", "reopen": True}`` when :meth:`DAQManager.reopen`
+  takes a connected device down; a failed reopen follows with the real reason).
+* ``"device_restored"`` ``{"external_control": bool | None}`` – connected again
+  (watchdog reconnect or a successful reopen).
+* ``"closed"`` ``{}`` – :meth:`DAQManager.close`.
 
 Callbacks (``on_ai``, ``progress``, listeners) run in the streaming thread
 while the device lock is held: keep them short and never block on another
@@ -122,9 +141,14 @@ def _unknown_beam() -> BeamState:
 class DAQManager:
     """Owner of a backend; hands out :class:`DAQHandle` objects."""
 
-    def __init__(self, backend: DAQBackend, auto_reconnect: bool = True, reconnect_interval_s: float = 0.5):
+    def __init__(self, backend: DAQBackend, auto_reconnect: bool = True, reconnect_interval_s: float = 0.5,
+                 busy_retry_interval_s: float = 5.0):
         self.backend = backend
         self.auto_reconnect = auto_reconnect
+        #: retry interval while the device refuses to open (e.g. held by another program)
+        self.busy_retry_interval_s = float(busy_retry_interval_s)
+        self._slow_retry = False  # the last failure was a refusal (busy …), not a missing device
+        self._retry_at = 0.0  # monotonic time of the next attempt in slow-retry mode
         self._op_lock = threading.Lock()
         self._state = threading.RLock()
         self._claims: dict[str, "DAQHandle"] = {}
@@ -161,8 +185,12 @@ class DAQManager:
     def open(self, allow_missing: bool = False) -> "DAQManager":
         """Open the device (safe state, SEM internal scan).
 
-        With *allow_missing* a device that is not there (yet) is not an error:
-        the manager starts disconnected and connects as soon as it appears.
+        With *allow_missing* a device that cannot be opened is not an error:
+        the manager starts opened but not connected (reason in :attr:`lost_reason`)
+        and connects as soon as it can.  A device that is absent is probed every
+        ``reconnect_interval_s``; one that refused to open (e.g.
+        :class:`DeviceBusyError`: another program holds it) is retried every
+        ``busy_retry_interval_s`` without being probed.
         """
         if self._opened:
             return self
@@ -177,11 +205,12 @@ class DAQManager:
                     self.backend.close()
                 except Exception:  # noqa: BLE001
                     pass
+            if not allow_missing:
                 raise lost if lost is not None and lost is not e else e
             self._opened = True
             self._register_atexit()
             self._emit("opened", {"connected": False})
-            self._mark_lost(lost)
+            self._mark_lost(lost if lost is not None else e, slow=lost is None)
             return self
         self._opened = True
         self._connected.set()
@@ -290,6 +319,7 @@ class DAQManager:
 
     @property
     def connected(self) -> bool:
+        """True while the device is open and answering; False = not connected (see :attr:`lost_reason`)."""
         return self._connected.is_set()
 
     @property
@@ -327,7 +357,8 @@ class DAQManager:
             return err
         return None
 
-    def _mark_lost(self, err: BaseException) -> None:
+    def _mark_lost(self, err: BaseException, slow: bool = False) -> None:
+        """Not connected because of *err*; *slow*: it refused to open (retry slowly, no probing)."""
         with self._state:
             was = self._connected.is_set()
             self._connected.clear()
@@ -335,6 +366,9 @@ class DAQManager:
             if self.has_external_control:
                 self._external = None
             self._lost_reason = str(err)
+            self._slow_retry = bool(slow)
+            if slow:
+                self._retry_at = time.monotonic() + self.busy_retry_interval_s
             if self._active_abort is not None:
                 self._active_abort.set()
         if was:
@@ -348,35 +382,131 @@ class DAQManager:
         """One reconnect attempt (watchdog thread).  True when the device is back."""
         if not self._opened or self._connected.is_set():
             return True
-        if not self.backend.probe():
+        with self._state:
+            slow, retry_at = self._slow_retry, self._retry_at
+        if slow:
+            # the device refused to open (another program holds it …): do not probe or reset a
+            # device someone else drives; just try to open it again now and then
+            if time.monotonic() < retry_at:
+                return False
+        elif not self.backend.probe():
             return False
         if not self._op_lock.acquire(timeout=1.0):
             return False
         try:
+            if not self._opened or self._connected.is_set():  # e.g. reopen() got there first
+                return True
             self.backend.recover()
             self._bring_up()
         except Exception as e:  # noqa: BLE001
+            refused = self._is_refusal(e)
             with self._state:
                 self._beam = _unknown_beam()
-                self._lost_reason = f"reconnect failed: {e}"
+                self._lost_reason = str(e) if refused else f"reconnect failed: {e}"
+                self._slow_retry = refused
+                if refused:
+                    self._retry_at = time.monotonic() + self.busy_retry_interval_s
             return False
         finally:
             self._op_lock.release()
+        self._set_connected()
+        return True
+
+    @staticmethod
+    def _is_refusal(e: BaseException) -> bool:
+        """The device answered but refused (busy elsewhere, bad request): retry slowly."""
+        return isinstance(e, _LOGICAL_ERRORS) and not isinstance(e, DeviceLostError)
+
+    def _set_connected(self) -> None:
         with self._state:
             self._lost_reason = None
+            self._slow_retry = False
         self.reconnects += 1
         self._connected.set()
         self._emit("device_restored", {"external_control": self._external})
-        return True
 
-    def reconnect(self, timeout: float = 5.0) -> bool:
-        """Try to reconnect now (also starts the watchdog); True if connected within *timeout*."""
-        if self._connected.is_set():
-            return True
+    def reconnect(self, timeout: float = 5.0, force: bool = False) -> bool:
+        """Try to reconnect now (also starts the watchdog); True if connected within *timeout*.
+
+        Already connected: returns True at once, unless *force* – then the device is closed
+        and opened again (:meth:`reopen`)."""
         if not self._opened:
             raise HALError("manager is not open")
+        if force:
+            return self.reopen(timeout)
+        if self._connected.is_set():
+            return True
+        with self._state:
+            self._retry_at = 0.0  # a refused device: try again right away
         self._watchdog.start()
         return self._connected.wait(timeout)
+
+    @property
+    def busy_reason(self) -> str | None:
+        """Why :meth:`reopen` would be refused now (a stream runs / a lease is held), else None."""
+        with self._state:
+            if self._active is not None:
+                return f"'{self._active.owner}' is using the DAQ (stream running)"
+            if self._lease is not None:
+                return f"the DAQ is reserved by '{self._lease.owner}' ({self._lease.reason})"
+        return None
+
+    @property
+    def busy(self) -> bool:
+        """True while a hardware-timed stream runs or an exclusive lease is held."""
+        return self.busy_reason is not None
+
+    def reopen(self, timeout: float = 5.0) -> bool:
+        """Close the device and open it again inside this manager (the user's *Reconnect*).
+
+        Works connected or not.  Refused with :class:`DeviceBusyError` while a stream runs or
+        a lease is held (:attr:`busy`), or if a short operation does not end within *timeout*.
+        The beam is blanked, the backend reopened (:meth:`DAQBackend.recover`) and the state
+        re-applied as after a reconnect (safe state, internal scan, then the external scan and
+        lines handles still hold).  Returns :attr:`connected`; a device that cannot be opened
+        leaves the manager not connected (reason in :attr:`lost_reason`, watchdog retrying).
+        Events: ``device_lost`` ``{"reason": "reopening", "reopen": True}`` if it was
+        connected, then ``device_restored`` – or ``device_lost`` with the failure reason."""
+        if not self._opened:
+            raise HALError("manager is not open")
+        why = self.busy_reason
+        if why:
+            raise DeviceBusyError(f"cannot reconnect the DAQ now: {why}")
+        if not self._op_lock.acquire(timeout=max(0.0, float(timeout))):
+            raise DeviceBusyError(f"cannot reconnect the DAQ now: '{self.active_owner or 'an operation'}' "
+                                  f"did not finish within {timeout:g} s")
+        err: BaseException | None = None
+        try:
+            why = self.busy_reason  # a stream or lease may have started meanwhile
+            if why:
+                raise DeviceBusyError(f"cannot reconnect the DAQ now: {why}")
+            was = self._connected.is_set()
+            self._connected.clear()  # every other operation fails fast meanwhile
+            if was:
+                try:  # leave the beam blanked before the session goes away
+                    self._engage_blanker()
+                    self.backend.safe_state()
+                except Exception:  # noqa: BLE001 - the old session may be dead
+                    pass
+            with self._state:
+                self._beam = _unknown_beam()
+                if self.has_external_control:
+                    self._external = None
+                self._lost_reason = "reopening"
+            if was:
+                self._emit("device_lost", {"reason": "reopening", "reopen": True})
+            try:
+                self.backend.recover()
+                self._bring_up()
+            except Exception as e:  # noqa: BLE001
+                err = e
+        finally:
+            self._op_lock.release()
+        if err is None:
+            self._set_connected()
+            return True
+        self._mark_lost(err, slow=self._is_refusal(err))
+        return False
 
     #: default sample rate of a static AI read (1000 samples = 10 ms)
     DEFAULT_STATIC_AI_RATE = 100e3

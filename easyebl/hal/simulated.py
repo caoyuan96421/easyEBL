@@ -26,7 +26,7 @@ from scipy import ndimage, signal
 
 from ..core.transforms import AffineTransform
 from ..core.waveform import OutputChunk
-from .backend import AIConsumer, BackendCapabilities, DAQBackend, StreamMonitor, StreamResult
+from .backend import AIConsumer, BackendCapabilities, DAQBackend, DeviceBusyError, StreamMonitor, StreamResult
 from .config import DAQConfig
 
 __all__ = [
@@ -261,6 +261,9 @@ class SimulatedBackend(DAQBackend):
         self.fail_delay_s = 0.0
         self._unplug_at: int | None = None
         self.unplug_count = 0
+        #: fault injection: open() refuses with DeviceBusyError naming this holder (None = free)
+        self.held_by: str | None = None
+        self.open_count = 0
         self.reset_state()
 
     # ----------------------------------------------------------- fault injection
@@ -295,8 +298,11 @@ class SimulatedBackend(DAQBackend):
 
     # ------------------------------------------------------------- lifecycle
     def open(self) -> None:
+        if self.held_by is not None:  # like another program holding the device lock
+            raise DeviceBusyError(f"simulated: device is in use by {self.held_by}")
         self._require_present("open")
         self._open = True
+        self.open_count += 1
 
     def close(self, release_blanker: bool = False) -> None:
         if release_blanker and self._open:

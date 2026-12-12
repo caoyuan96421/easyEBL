@@ -305,3 +305,140 @@ class TestExternalControl:
         assert not m.has_external_control and m.external_control is None
         with pytest.raises(HALError):
             m.get_handle("a").set_external_control(True)
+
+
+# ------------------------------------------------------------ connect / reopen (long-lived manager)
+class TestConnectionLifecycle:
+    @staticmethod
+    def _mgr(**kw):
+        from easyebl.hal import DAQManager, SimulatedBackend
+
+        be = SimulatedBackend(DAQConfig())
+        return DAQManager(be, reconnect_interval_s=0.01, **kw), be
+
+    @staticmethod
+    def _events(m):
+        ev = []
+        m.add_listener(lambda e, d: ev.append((e, dict(d))))
+        return ev
+
+    def test_busy_device_with_allow_missing_opens_not_connected(self):
+        m, be = self._mgr(busy_retry_interval_s=0.3)
+        be.held_by = "PID 4242"
+        try:
+            m.open(allow_missing=True)
+            assert m.is_open and not m.connected and "PID 4242" in m.lost_reason
+            time.sleep(0.15)
+            assert be.open_count == 0  # not hammered: the slow retry interval has not passed
+            be.held_by = None
+            assert m.wait_connected(3) and m.lost_reason is None
+        finally:
+            m.close()
+
+    def test_busy_device_without_allow_missing_still_raises(self):
+        m, be = self._mgr()
+        be.held_by = "someone"
+        with pytest.raises(DeviceBusyError):
+            m.open()
+        assert not m.is_open
+
+    def test_reconnect_skips_the_slow_retry_wait(self):
+        m, be = self._mgr(busy_retry_interval_s=60.0)
+        be.held_by = "someone"
+        try:
+            m.open(allow_missing=True)
+            be.held_by = None
+            assert m.reconnect(timeout=3) and m.connected
+        finally:
+            m.close()
+
+    def test_reopen_connected_same_object_and_events(self):
+        m, be = self._mgr()
+        m.open()
+        try:
+            ev = self._events(m)
+            h = m.get_handle("img")
+            n = be.open_count
+            assert m.reopen() is True and m.connected and be.open_count == n + 1
+            names = [e for e, _ in ev]
+            assert names == ["handle_created", "device_lost", "device_restored"]
+            assert ev[1][1] == {"reason": "reopening", "reopen": True}
+            assert m.beam_state.blank and m.external_control is False
+            h.park(0.1, 0.2, True)  # the same handle keeps working
+            assert m.reconnect(force=True) is True
+        finally:
+            m.close()
+
+    def test_reopen_reapplies_external_control(self):
+        m, be = self._mgr()
+        m.open()
+        try:
+            h = m.get_handle("ext")
+            h.set_external_control(True)
+            assert m.reopen() and m.external_control is True and be.external_control is True
+        finally:
+            m.close()
+
+    def test_reopen_absent_device_ends_not_connected_then_recovers(self):
+        m, be = self._mgr()
+        m.open()
+        try:
+            ev = self._events(m)
+            be.unplug()
+            assert m.reopen() is False
+            assert not m.connected and m.lost_reason and m.reconnecting
+            assert [e for e, _ in ev] == ["device_lost", "device_lost"]
+            be.replug()
+            assert m.wait_connected(3)
+        finally:
+            m.close()
+
+    def test_reopen_when_not_connected_connects(self):
+        m, be = self._mgr()
+        be.unplug()
+        m.open(allow_missing=True)
+        try:
+            m.auto_reconnect = False
+            be.replug()
+            assert m.reopen() is True and m.connected
+        finally:
+            m.close()
+
+    def test_reopen_busy_device_is_slow_retried(self):
+        m, be = self._mgr(busy_retry_interval_s=60.0)
+        m.open()
+        try:
+            be.held_by = "other program"
+            assert m.reopen() is False and "other program" in m.lost_reason
+            be.held_by = None
+            assert m.reopen() is True
+        finally:
+            m.close()
+
+    def test_reopen_refused_while_streaming_or_leased(self):
+        m, be = self._mgr()
+        m.open()
+        try:
+            h = m.get_handle("expo")
+            started, release = threading.Event(), threading.Event()
+            t, out = run_in_thread(lambda: h.run_stream(100e3, slow_chunks(started, release)))
+            assert started.wait(2)
+            time.sleep(0.05)
+            assert m.busy and "expo" in m.busy_reason
+            with pytest.raises(DeviceBusyError):
+                m.reopen()
+            release.set()
+            t.join(5)
+            assert "error" not in out and not m.busy
+            with h.exclusive("EDS map"):
+                assert m.busy and "EDS map" in m.busy_reason
+                with pytest.raises(HALError):
+                    m.reopen()
+            assert m.reopen() and m.connected
+        finally:
+            m.close()
+
+    def test_reopen_requires_open(self):
+        m, _be = self._mgr()
+        with pytest.raises(HALError):
+            m.reopen()
