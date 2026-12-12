@@ -120,6 +120,9 @@ def main(argv=None) -> int:
         print("easyEBL is already running – its window was brought to the front.")
         return 0
 
+    from ..gui.maingc import install as collect_on_main_thread
+
+    collect_on_main_thread(app)  # (never on a worker: a QObject deleted there can freeze the program)
     from ..imaging.sem.window import apply_dark_theme
     from .gui import EasyEBLApp
 

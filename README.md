@@ -1082,7 +1082,7 @@ tests/        unit/, system/ (simulator pipelines), gui/ (offscreen Qt); data/ r
   alignment/  templates + NCC matching, transform fitting, MarkerAligner
   litho/      dose maths, geometry, fills, VectorScanCompiler, LithoWriter, GDS import;
               coords (SCS/WCS/BCS), schedule, fracture (importer), runner, settings, demo; module/ (window)
-  gui/        the DAQ output (scan) monitor widget
+  gui/        the DAQ output (scan) monitor widget; maingc: garbage collection on the main thread only
   app/        the easyEBL program: SystemConfig, SystemBackend (all hardware), main window, hardware dialog
 ```
 
