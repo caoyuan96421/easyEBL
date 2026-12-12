@@ -58,7 +58,7 @@ class SimOptions:
     #: R3 separator between fields ("" observed, or " ").
     r3_separator: str = ""
     #: X / Y (controller 0) and Z / T (controller 2) report completion this many pulses short of
-    #: the target, then close in over settle_time_s (observed on the S-3000: seconds after "stopped").
+    #: the target (at most the distance moved), then close in over settle_time_s (observed on the S-3000: seconds after "stopped").
     settle_error_pulses: int = 0
     settle_time_s: float = 0.0
     #: {(controller, motor): pulses} – a lasting error at the end of every move (lost steps), for tests
@@ -537,7 +537,8 @@ class SimulatedInstrument:
             travel = ax.target - ax.start_pos
             ax.position = ax.target + self.options.final_error_pulses.get(key, 0)
             ax.moving = False
-            err = self.options.settle_error_pulses
+            # (never farther from the target than where the move began)
+            err = min(self.options.settle_error_pulses, abs(travel))
             if key[0] in (0, 2) and err and travel and self.options.settle_time_s > 0:
                 ax.settle_from = ax.position - (err if travel > 0 else -err)
                 ax.settle_start = time.monotonic()

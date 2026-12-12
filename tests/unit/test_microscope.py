@@ -729,3 +729,21 @@ def test_r_is_endless(mic):
     assert not c2  # never renamed
     with pytest.raises(ValueError, match="soft limits"):
         stage.move({"R": 800.0}, relative=True).result(60)
+
+
+def test_the_simulated_stage_never_jumps_away_from_a_near_target():
+    """A tiny move (an axis held where it reads while the other moves) starts no 1 µm error."""
+    link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=1.0, settle_time_s=60.0)
+    try:
+        sim, key = link.session.stage_simulator, (0, 0)
+        ax = sim.axes[key]
+        for travel, short in ((3, 3), (-3, -3), (0, 0), (2560, 26), (-2560, -26)):  # (1 µm: 26 pulses)
+            with sim._lock:
+                ax.settle_end = 0.0
+                ax.position = ax.start_pos = 10000
+                ax.target, ax.moving = 10000 + travel, True
+                sim._finish_move(key)
+                assert ax.position == 10000 + travel  # where it ends
+                assert abs(sim._pos_now(key) - (10000 + travel - short)) <= 1  # where it reports stopped
+    finally:
+        link.close()
