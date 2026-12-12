@@ -16,16 +16,17 @@ import time
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..coords import stage_rotation
+from ..coords import SCAN_ROTATION_SIGN, stage_rotation
 from ..height import Z_MATCH_UM
 from ..fieldcal import Condition
 from ..runner import LithoHardware, ScheduleRunner
-from ..height import ChipHeight
 from ..schedule import (FIXED_STEPS, ColumnSetting, Exposure, PatternLibrary, Schedule, ScheduleError,
                         assign_markers, beam_current_for, calibration_problem, exposure_fields, field_size_of,
                         find_beamcal, format_duration, plan)
 from ..settings import LithoSettings
+from ..beamdelay import beam_delay_us, image_lag_us
 from .beamcal_window import BeamCalWindow
+from .beamdelay_window import BeamDelayWindow
 from .dialogs import FieldCalSetupDialog, FieldSizesDialog, MoveFieldsDialog, MoveStageDialog, StageAxesDialog
 from .fieldcal_window import FieldCalWindow
 from .hardware import GuiBridge
@@ -51,6 +52,8 @@ BACKGROUND_GDS_BYTES = 20_000_000
 #: a run's calculation (reading the GDS, preparing / compiling a field) shows the progress dialog when it
 #: lasts longer than this (ms)
 BUSY_DELAY_MS = 500
+#: the stage this close to the calibration sample's position is on it: its WD is noted (µm)
+GRID_RADIUS_UM = 3000.0
 
 
 def _set_text(label, text: str) -> None:
@@ -95,6 +98,8 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.chips: dict = {}  # chip name -> measured ChipTransform (this window session only)
         self.fieldcal_window: FieldCalWindow | None = None
         self.beamcal_window: BeamCalWindow | None = None
+        self.beamdelay_window: BeamDelayWindow | None = None
+        self._delay_abort = None  # (threading.Event) while the beam delay is measured
         self._cal_future = None  # a result waiting for Accept / Discard
         self._beam_future = None
         self._cal_in_schedule = False
@@ -127,6 +132,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.tab_schedule = ScheduleTab()
         self.tab_schedule.output_rate = lambda: self.hw.output_rate()
         self.tab_schedule.measured_map = lambda: self.measured_map
+        self.tab_schedule.delay_cal = lambda: self.settings.beam_delay_measured
         self.tab_schedule.clearCurrentRequested.connect(self.clear_measured_current)
         self.view.output_rate = self._output_rate
         self.tab_schedule.new_exposure = self._new_exposure
@@ -203,6 +209,8 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._replan_timer.setSingleShot(True)
         self._replan_timer.setInterval(120)
         self._replan_timer.timeout.connect(self._replan_live)
+        self._grid_unsaved = False  # settings.grid_focus changed since it was written
+        self._grid_left_wd = None  # the WD a run left (nan: to be read), not a focus on the sample
         self._timer = QtCore.QTimer(self)
         self._live_key = None  # what the plot shows of the stage, the FoV and the scan (_tick)
         self._timer.timeout.connect(self._tick)
@@ -265,6 +273,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                                 "calibration, beam current)", self.run_calibration_steps, "Ctrl+K")
         self.a_fieldcal = act(m, "Field calibration…", lambda: self.field_calibration_dialog())
         self.a_sizes = act(m, "Field sizes…", lambda: self.field_sizes_dialog())
+        self.a_beamdelay = act(m, "Beam delay…", self.beam_delay_dialog)
         m.addSeparator()
         self.a_forget_beam = act(m, "Forget the beam calibration of this field size", self.forget_beamcal)
         self.a_forget_cal = act(m, "Forget the field calibration of this field size", self.forget_calibration)
@@ -565,6 +574,7 @@ class LithoWindow(QtWidgets.QMainWindow):
             pos = self.hw.stage_position()
         except Exception:  # noqa: BLE001
             pos = None
+        self._note_grid_focus(pos)
         self._stage_text = "stage ?" if pos is None else f"stage ({pos[0]:.1f}, {pos[1]:.1f}) µm"
         b, exact = self.fov_stage_to_beam()
         binv = np.linalg.inv(b)
@@ -582,6 +592,38 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.view.set_fov(pos, field, binv, inferred=not exact)
             self.view.set_scan(pos, area, field, binv, inferred=not exact)
         self._update_status()
+
+    def _note_grid_focus(self, pos) -> None:
+        """While the stage is within :data:`GRID_RADIUS_UM` of the calibration sample: the WD (and Z) there, as
+        polled – the focus a beam calibration starts at.  A run notes its own focuses by hand instead (it also
+        leaves a chip's WD set there: not taken until the WD changes)."""
+        if self._running():
+            self._grid_left_wd = math.nan  # whatever the run leaves
+            return
+        p = self.settings.calibration
+        if pos is None or p is None or math.hypot(pos[0] - p.x, pos[1] - p.y) > GRID_RADIUS_UM:
+            self._grid_left_wd = None
+            self._save_grid_focus()
+            return
+        z, wd = self.hw.stage_z(), self._wd()
+        if self.hw.stage_busy() or z is None or wd is None:
+            return
+        if self._grid_left_wd is not None:
+            if math.isnan(self._grid_left_wd):
+                self._grid_left_wd = wd
+            if abs(wd - self._grid_left_wd) < 1e-4:
+                return
+            self._grid_left_wd = None
+        g = {"wd_mm": float(wd), "z_um": float(z)}
+        if g != self.settings.grid_focus:
+            self.settings.grid_focus = g
+            self._grid_unsaved = True
+
+    def _save_grid_focus(self) -> None:
+        """Written when the stage leaves the sample (and on closing), not at every change."""
+        if self._grid_unsaved:
+            self._grid_unsaved = False
+            self._save_settings_quietly()
 
     def condition(self) -> Condition:
         """The column condition now (magnification, the beam preset this program recalled last, WD,
@@ -699,12 +741,10 @@ class LithoWindow(QtWidgets.QMainWindow):
         return Exposure()  # (the schedule tab puts it on the selected chip)
 
     def _new_chip(self, fset, origin=None):
-        """A new chip in Field setting *fset*: its origin at the stage position (0, 0 when not known), in
-        focus at its field size's nominal WD, at Z_cal."""
+        """A new chip in Field setting *fset*: its origin at the stage position (0, 0 when not known), its
+        focus not set (WD 0): a run is refused until it is."""
         pos = origin if origin is not None else (self.hw.stage_position() or (0.0, 0.0))
-        fs = field_size_of(fset.field_size, self.settings.field_sizes)
-        h = ChipHeight("constant", fs.wd_mm, z_um=1000.0 * fs.wd_mm) if fs is not None else ChipHeight()
-        c = self.schedule.add_chip(origin=(float(pos[0]), float(pos[1])), fs=fset, height=h)
+        c = self.schedule.add_chip(origin=(float(pos[0]), float(pos[1])), fs=fset)
         self.log(f"added {c.name} at ({c.origin[0]:.2f}, {c.origin[1]:.2f}) µm")
         return c
 
@@ -1524,6 +1564,64 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._thread.start()
         return True
 
+    # ================================================================ beam delay
+    def beam_delay_dialog(self) -> BeamDelayWindow:
+        """Calibration → Beam delay…: the stored calibration, and its measurement on the pattern under the beam."""
+        w = self.beamdelay_window
+        if w is None:
+            w = self.beamdelay_window = BeamDelayWindow(self)
+            w.measureRequested.connect(self.measure_beam_delay)
+            w.abortRequested.connect(self.abort)
+            w.saveRequested.connect(self._save_beam_delay)
+            w.measured.connect(self._beam_delay_done)
+        if not w.isVisible():
+            w.set_stored(self.settings.beam_delay_measured)
+        w.show()
+        w.raise_()
+        return w
+
+    def measure_beam_delay(self, config=None) -> bool:
+        """Measure it (on its own thread), the SEM at Slow scan 2: the stage and the magnification stay."""
+        if self._running():
+            self.log("beam delay: wait until the run has finished")
+            return False
+        w = self.beam_delay_dialog()
+        self.bridge.cancelled.clear()
+        stop = self._delay_abort = threading.Event()
+
+        def job():
+            try:
+                res = self.hw.measure_beam_delay(config, w.progress.emit, stop)
+            except Exception as e:  # noqa: BLE001 - shown in the window
+                res = e
+            w.measured.emit(res)
+
+        self._set_running_ui(True)
+        w.set_measuring(True)
+        self._set_run_text("measuring the beam delay")
+        self._thread = threading.Thread(target=job, name="litho-beamdelay", daemon=True)
+        self._thread.start()
+        return True
+
+    def _beam_delay_done(self, res) -> None:
+        self._delay_abort = None
+        if self._thread is not None:
+            self._thread.join(5.0)  # (it has only this left to do)
+        self._set_running_ui(False)
+        self._run_msg = None
+        self.l_run.setText("idle")
+        self._update_status()
+        if isinstance(res, Exception):
+            self.log(f"beam delay not measured: {res}")
+        else:
+            self.log(f"beam delay measured: X {res.x_us:.2f}, Y {res.y_us:.2f} µs (detector {res.detector_us:.2f} µs)")
+
+    def _save_beam_delay(self, measured: dict) -> None:
+        self.settings.beam_delay_measured = measured
+        self._save_settings()
+        self.log(f"beam delay calibration saved: beam {beam_delay_us(measured):.2f} µs, images "
+                 f"{image_lag_us(measured):.2f} µs")
+
     # ================================================================ beam calibration
     def forget_beamcal(self):
         if self._running():
@@ -1547,7 +1645,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                               review=self._review_calibration, beamcals=self.settings.beamcals,
                               review_beam=self._review_beamcal, field_sizes=self.settings.field_sizes,
                               measured_pa=self.measured_pa, measured_map=self.measured_map,
-                              current_maps=self.settings.current_maps)
+                              current_maps=self.settings.current_maps,
+                              delay_cal=self.settings.beam_delay_measured, grid_focus=self.settings.grid_focus)
 
     # ---------------------------------------------------------------- calibration windows
     def _calwin(self) -> FieldCalWindow:
@@ -1662,8 +1761,40 @@ class LithoWindow(QtWidgets.QMainWindow):
             ops = self.schedule.operations
             chip = next((o.chip for o in ops[i:] if isinstance(o, Exposure) and o.enabled and o.chip), "")                 or next((o.chip for o in ops if isinstance(o, Exposure) and o.enabled and o.chip), "")
             forced = f"chip:{chip}" if chip and self.schedule.chip(chip) is not None else "stage"
-        # Center with stage: a field shift d (XCS) is brought to the centre by the stage move inv(B)·L·d
-        return {"options": opts, "forced": forced, "stage_move": np.linalg.inv(b) @ lin}
+        return {"options": opts, "forced": forced, "stage_move": self._stage_move_map()}
+
+    def _stage_move_map(self) -> np.ndarray:
+        """M for Center with stage: a field shift d (XCS) is brought to the centre by the stage move
+        M·d, M = inv(B)·L.  B and L are those of the magnification the column is at – the schedule's field size
+        when it has it, else another field size that has, else the field calibration of the closest one.  The
+        SEM's scan rotation now may differ from the field size's (the calibrated one): B is turned by the
+        difference (:data:`~easyebl.litho.coords.SCAN_ROTATION_SIGN`)."""
+        sizes = self.settings.field_sizes
+        fs = field_size_of(self._run_field_size(), sizes)
+        try:
+            mag = self.hw.magnification()
+        except Exception:  # noqa: BLE001
+            mag = None
+        cals = self.settings.fieldcals
+        if mag and int(round(mag)) != fs.magnification:
+            same = [s for s in sizes if s.magnification == int(round(mag))]
+            known = [s for s in sizes if s.name in cals]
+            if same:
+                fs = next((s for s in same if s.name in cals), same[0])
+            elif known:
+                fs = min(known, key=lambda s: abs(math.log(s.magnification / float(mag))))
+        fc = cals.get(fs.name)
+        b = stage_rotation(fc.stage_to_beam, self.axes) if fc is not None else self.axes.matrix
+        bc = self.beamcal(Condition(mag if mag else fs.magnification, None, None, fs.name))
+        lin = np.asarray(bc.L, float) if bc is not None else np.eye(2)
+        try:
+            rot = self.hw.scan_rotation()
+        except Exception:  # noqa: BLE001
+            rot = None
+        if rot is not None:
+            a = math.radians(SCAN_ROTATION_SIGN * (float(rot) - fs.rotation_deg))
+            b = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]]) @ b
+        return np.linalg.inv(b) @ lin
 
     def _skips_steps(self, start: int) -> bool:
         """A run from *start* skips its Field setting's steps (it starts at an Exposure)."""
@@ -1795,7 +1926,10 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._set_run_text("paused (after this step)" if on else "running")
 
     def abort(self):
-        if self.runner is not None:
+        if self._delay_abort is not None:
+            self._delay_abort.set()
+            self.hw.abort()
+        elif self.runner is not None:
             self.log("abort requested")
             self.bridge.cancelled.set()  # releases a wait for the user (e.g. Accept / Discard)
             self.runner.abort()
@@ -1867,6 +2001,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.log(f"field calibration of field size {name}: {res.describe(self.axes)} (saved)")
             self._update_status()
             self._replan_soon()
+        elif kind == "grid_focus":  # focused by hand on the calibration sample
+            self.settings.grid_focus = dict(data["focus"])
+            self._save_settings_quietly()
         elif kind == "beamcal_start":
             w = self._beamwin()
             w.start(data["position"], data["condition"], data["field_um"], data["pixels"])
@@ -1982,6 +2119,7 @@ class LithoWindow(QtWidgets.QMainWindow):
             ev.ignore()
             return
         self._timer.stop()
+        self._save_grid_focus()
         self.view.simulator.shutdown()
         close = getattr(self.hw, "close", None)
         if close is not None:

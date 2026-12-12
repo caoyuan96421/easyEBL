@@ -181,6 +181,9 @@ class BackendHardware(LithoHardware):
     def stage_axes(self):
         return self.axes
 
+    def stage_busy(self):
+        return bool(getattr(self.stage, "busy", False))
+
     def stage_z(self):
         st = self.stage
         z = st.positions.get("Z") if st is not None else None
@@ -297,6 +300,17 @@ class BackendHardware(LithoHardware):
         done.set_result(True)
 
     # ---------------------------------------------------------------- column
+    def set_image_lag(self, lag_us):
+        before = self.__dict__.setdefault("_lag_before", None)
+        if lag_us is None:
+            if before is not None:
+                self._lag_before = None
+                self.engine.update(lag_comp_s=before)
+            return
+        if before is None:
+            self._lag_before = float(self.engine.config.lag_comp_s)
+        self.engine.update(lag_comp_s=float(lag_us) * 1e-6)
+
     def scan_area(self):
         """The SEM imaging window's scan now (the engine's config): centre (XCS µm), width, height, rotation."""
         eng = self.engine
@@ -309,6 +323,17 @@ class BackendHardware(LithoHardware):
         if self.bundle is None:
             return None
         return self.bundle.sem.magnification() or getattr(self.bundle.field_scale, "magnification", None)
+
+    def read_magnification(self):
+        """``R MAG`` now: the magnification known otherwise is the last one read in the background."""
+        if self.bundle is None or not self.bundle.connected:
+            raise RuntimeError("no microscope: the magnification cannot be read")
+        sem = self.bundle.sem
+        sem.refresh(("MAG",)).result(30)
+        fs = self.bundle.field_scale
+        if fs is not None:
+            fs.apply()  # the field follows it (mostly done by the reading)
+        return sem.magnification()
 
     def capture_image(self, width_um, px, frames=1, speed=None):
         """A centred photo scan of *width_um* (scan rotation 0) with the imaging engine – narrowed to the
@@ -651,6 +676,8 @@ class BackendHardware(LithoHardware):
             w = LithoWriter(self.handle, self.engine.calibration, settings)
             # before the lease: compiling does not hold the DAQ
             job = w.compile(pattern, params, transform, progress=self.compile_progress)
+            if self.before_stream is not None:
+                self.before_stream()
         except Exception as e:
             e.nothing_written = True  # (the run's question says so)
             raise
@@ -662,6 +689,23 @@ class BackendHardware(LithoHardware):
                                                         external_control=True):
             self.status(f"exposing {len(pattern)} element(s)")
             return w.expose_job(job, progress=self.progress)
+
+    def measure_beam_delay(self, config=None, progress=None, abort=None):
+        """On the pattern under the beam now, at the field's centre and the present magnification, with the
+        SEM at Slow scan 2 (its scan speed sets the delay; the runs use it).  *abort*: an event; set it,
+        then :meth:`abort`."""
+        from ..beamdelay import measure_beam_delay
+
+        if self.handle is None or self.engine is None:
+            raise RuntimeError("the beam delay needs the DAQ")
+        self.engine.stop()
+        self.engine.wait_idle(5.0)
+        self.prepare_run()
+        rate = min(self.output_rate(), self.handle.config.max_scan_rate(1))
+        with self._reads_held():
+            return measure_beam_delay(self.handle, self.engine.calibration, config, rate,
+                                      self.engine.config.ai_channels[0], self.engine.options.ai_range_v,
+                                      progress, abort)
 
     def abort(self):
         self.bridge.cancelled.set()

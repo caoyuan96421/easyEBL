@@ -313,13 +313,85 @@ class TestCompiler:
         on = np.nonzero(~w.blank)[0]
         assert len(on) == 4 and on[2] - on[1] == 4  # 3 blanked settle samples between points
 
-    def test_blanker_delay_shifts_xy(self):
+    def test_a_slow_blanker_shifts_xy(self):
         runs = [ExposureRun([[0, 0]], 20e-6), ExposureRun([[5, 0]], 20e-6)]
         w0 = compile_runs(runs).preview_arrays()
-        w2 = compile_runs(runs, blanker_delay_s=20e-6).preview_arrays()
+        w2 = compile_runs(runs, beam_delay_s=-20e-6).preview_arrays()
         assert len(w2) == len(w0) + 2
         np.testing.assert_array_equal(w2.blank[: len(w0)], w0.blank)
         np.testing.assert_allclose(w2.x[2:], w0.x)  # XY delayed by 2 samples
+
+    def test_beam_delay_shifts_the_blank_edges_by_whole_samples(self):
+        runs = [ExposureRun([[0, 0]], 20e-6), ExposureRun([[5, 0]], 20e-6)]  # dots: no run-in
+        w0 = compile_runs(runs).preview_arrays()
+        job = compile_runs(runs, beam_delay_s=17e-6)  # 1.7 samples: 2
+        w2 = job.preview_arrays()
+        assert len(w2) == len(w0) + 2 == job.stats.total_samples
+        np.testing.assert_array_equal(w2.blank[2:], w0.blank)
+        assert w2.blank[:2].all()
+        np.testing.assert_array_equal(w2.x[: len(w0)], w0.x)
+        np.testing.assert_array_equal(compile_runs(runs, beam_delay_s=4e-6).preview_arrays().blank, w0.blank)  # none
+
+    def test_the_hold_at_a_runs_end_is_as_long_as_the_delay(self):
+        runs = [ExposureRun([[0, 0]], 20e-6), ExposureRun([[5, 0]], 20e-6)]
+        job = compile_runs(runs, beam_delay_s=50e-6)  # 5 samples, the hold set to 2
+        w = job.preview_arrays()
+        assert len(w) == job.stats.total_samples
+        on = np.flatnonzero(~w.blank)
+        assert len(on) == 4
+        assert w.x[on[1]] == pytest.approx(0.0) and w.x[on[1] + 1] > 0  # X leaves when the blanker has closed
+
+    def test_lines_have_a_run_in_and_a_run_out(self):
+        line = ExposureRun(np.column_stack([np.arange(8) * 0.1, np.zeros(8)]), 20e-6)  # 2 samples a point
+        runs = [line, ExposureRun([[5, 0]], 20e-6)]
+        w0 = compile_runs(runs).preview_arrays()
+        job = compile_runs(runs, beam_delay_s=20e-6)  # 2 samples: 6 of run-in, 2 of run-out
+        w = job.preview_arrays()
+        assert len(w) == job.stats.total_samples == len(w0) + 2 + 1  # (the settle here 5 samples: now 6)
+        short = compile_runs(runs, beam_delay_s=10e-6)  # a run-in of 3: out of the settle, no time added
+        assert len(short.preview_arrays()) == short.stats.total_samples == len(w0) + 1
+        x = w.x / CAL.volts_per_um
+        i = np.flatnonzero(~w.blank)[0] - 2  # the first sample at the line's first point
+        np.testing.assert_allclose(x[i - 6: i + 18], np.repeat(np.arange(-3, 9) * 0.1, 2), atol=1e-12)
+        assert np.all(w.blank[i - 6: i + 2]) and not np.any(w.blank[i + 2: i + 18]) and w.blank[i + 18]
+        dot = np.flatnonzero(~w.blank)[-2:]
+        np.testing.assert_allclose(x[dot[0] - 2 - 5: dot[-1] + 1], 5)  # a dot: the beam stands still
+
+    def test_a_long_run_in_waits_at_least_as_long(self):
+        line = ExposureRun([[0, 0], [0.1, 0], [0.2, 0]], 30e-6)
+        job = compile_runs([line], beam_delay_s=50e-6)  # run-in 15 samples, the settle 5
+        w = job.preview_arrays()
+        assert len(w) == job.stats.total_samples
+        i = np.flatnonzero(~w.blank)[0] - 5
+        np.testing.assert_allclose(w.x[i - 15: i] / CAL.volts_per_um, np.repeat(np.arange(-5, 0) * 0.1, 3), atol=1e-12)
+
+    def test_no_run_in_when_the_points_are_blanked_between_or_the_blanker_is_the_slow_one(self):
+        line = ExposureRun([[0, 0], [1, 0]], 20e-6)
+        for kw in (dict(blank_between_points=True, point_settle_s=30e-6, beam_delay_s=20e-6), dict(beam_delay_s=-20e-6)):
+            x = compile_runs([line], **kw).preview_arrays().x / CAL.volts_per_um
+            assert x.min() == 0 and x.max() == pytest.approx(1)
+
+    @pytest.mark.parametrize("angle", [0.0, 30.0, 90.0, 217.0])
+    def test_the_stream_stays_in_the_dac_range(self, angle):
+        half = CAL.field_size_um / 2
+        c, s = np.cos(np.radians(angle)), np.sin(np.radians(angle))
+        u = np.arange(-400, 401) * 0.5 * half / 100
+        runs = []
+        for off in np.linspace(-half, half, 41):  # lines across the whole field, edge to edge, both ways
+            p = np.column_stack([c * u - s * off, s * u + c * off])
+            p = p[np.all(np.abs(p) <= half, axis=1)]
+            if len(p) > 1:
+                runs += [ExposureRun(p, 20e-6), ExposureRun(p[::-1], 20e-6)]
+        corner = np.array([[half, half], [half - 0.3, half - 0.3]]) * (1 + 5e-10)  # (within the check's rounding)
+        runs += [ExposureRun(corner, 20e-6), ExposureRun(corner[::-1], 20e-6)]
+        for d in (0.0, 20e-6, 200e-6):
+            job = compile_runs(runs, beam_delay_s=d)
+            w = job.preview_arrays()
+            assert len(w) == job.stats.total_samples
+            assert w.max_abs_voltage() <= CAL.v_full_scale
+        near = ExposureRun([[-half + 0.25 + 0.1 * k, 0] for k in range(5)], 20e-6)  # room for 2 steps of 3
+        w = compile_runs([near], beam_delay_s=20e-6).preview_arrays()
+        assert w.x.min() / CAL.volts_per_um == pytest.approx(-half + 0.05)
 
     def test_error_diffusion(self):
         run = ExposureRun(np.zeros((8, 2)), np.full(8, 25e-6))  # 2.5 samples each

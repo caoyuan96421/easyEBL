@@ -147,13 +147,38 @@ def test_blanker_delay_compensation(make_manager, calibration):
     w.expose(dots, PARAMS)
     smeared = m.backend.dose.charge_c.copy()
     m.backend.dose.reset()
-    w.settings = VectorScanSettings(**base, blanker_delay_s=6e-6)
+    w.settings = VectorScanSettings(**base, beam_delay_s=-6e-6)
     w.expose(dots, PARAMS)
     fixed = m.backend.dose.charge_c
     hot = lambda q: np.count_nonzero(q > 1e-3 * q.max())  # noqa: E731
     assert hot(fixed) == 11  # every dot lands in one dose pixel
     assert hot(smeared) >= 11 + 2 * 10  # ≥2 trail pixels on each of the 10 jumps
     assert fixed.sum() == pytest.approx(smeared.sum(), rel=1e-9)  # same total charge, misplaced
+
+
+def test_the_calibrated_beam_delay_puts_the_line_ends_right(make_manager, calibration):
+    """The deflection later than the blanker: lines start too heavy and end short; with the measured delay they
+    do not."""
+    from easyebl.hal.simulated import FunctionSample
+    from easyebl.litho.beamdelay import BeamDelayConfig, beam_delay_us, measure_beam_delay
+
+    m, w = setup(make_manager, calibration, lag_tau_s=10e-6)
+    m.backend.sample = FunctionSample(lambda x, y: 0.3 + 0.4 * (np.cos(2 * np.pi * x) * np.cos(2 * np.pi * y) > 0))
+    cal = measure_beam_delay(w.handle, calibration, BeamDelayConfig(lines=40), rate=500e3).summary()
+    sq = rectangle(-5, -5, 5, 5)
+    params = ExposureParameters(beam_current_a=100e-12, area_dose_uC_cm2=10, area_step_um=0.1)  # 10 µs a point
+    ends = {}
+    for d in (0.0, beam_delay_us(cal)):
+        m.backend.dose.reset()
+        w.settings = VectorScanSettings(rate=500e3, beam_delay_s=d * 1e-6, settle_base_s=60e-6)
+        w.write_polygon(sq, params)
+        q = m.backend.dose.dose_uC_cm2()
+        x, y = m.backend.dose.coords()
+        row = q[np.abs(y) < 4].mean(axis=0) * 100e-12 / I  # (the simulated current is I)
+        ends[d] = row[np.argmin(np.abs(x + 4.95))], row[np.argmin(np.abs(x - 4.95))], float((row * x).sum() / row.sum())
+    (first0, last0, c0), (first, last, c) = ends.values()
+    assert first0 > 14 and last0 == 0 and c0 < -0.08  # the last point of each line lost, the first overdosed
+    assert first == pytest.approx(10, abs=2.1) and last == pytest.approx(10, abs=2.1) and abs(c) < 0.03  # (± a sample)
 
 
 def test_abort_mid_exposure(make_manager, calibration):

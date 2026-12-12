@@ -447,6 +447,29 @@ def test_plan_calibrations_by_field_size(frac_gds):
     assert not any("WD1" in w or "WD2" in w or "calibration sample's Z" in w for w in ws)
 
 
+@pytest.mark.parametrize("modes, cal, samples, lag", [
+    (("calibrated", "calibrated"), True, 5, 7.303), (("off", "off"), True, 0, 0.0),
+    (("typed", "typed"), True, 6, 4.0), (("calibrated", "calibrated"), False, 0, 0.0)])
+def test_a_run_uses_the_delay_corrections_of_the_schedule_settings(demo, modes, cal, samples, lag):
+    hw = SimulatedHardware(_rot(0.25, 1.0005), **DEMO_HW, **TRUE_BEAM)
+    lags, logs = [], []
+    hw.set_image_lag = lags.append
+    hw.output_rate = lambda: 2e6
+    c = _calibrated(None, mag=500, fs="250 µm")
+    c["field_sizes"] = None
+    s = Schedule.load(demo["schedule"])
+    st = s.settings
+    st.beam_delay, st.image_lag = modes
+    st.beam_delay_us, st.image_lag_us = 2.9, 4.0  # (typed)
+    measured = {"x_us": 2.53, "y_us": 2.55, "detector_us": 5.263, "sample_us": 0.5, "time": 0.0} if cal else None
+    r = ScheduleRunner(s, hw, measured_pa=100.0, delay_cal=measured, **c,
+                       on_event=lambda k, d: logs.append(d["text"]) if k == "log" else None)
+    assert r.run(N_FIXED) == "done"
+    assert {e["settings"].delay_samples for e in hw.exposures} == {samples}
+    assert lags[0] == pytest.approx(lag) and lags[-1] is None and len(lags) == 2  # set back after the run
+    assert any("never calibrated" in t for t in logs) == (not cal)
+
+
 def _demo_run(demo, hw, bc=None, local=True, **kw):
     """The demo Exposure run after the fixed steps, with the beam calibration *bc* (None: nominal beam)."""
     s = Schedule.load(demo["schedule"])
@@ -779,6 +802,27 @@ def test_the_beam_is_calibrated_at_the_chips_wd():
     assert ScheduleRunner(s, SimulatedHardware(), positions=POS, field_sizes=SIZES).target_wd() is None
 
 
+def test_the_focus_by_hand_starts_at_the_last_wd_on_the_sample():
+    """The WD noted on the calibration sample is set before the stage goes there (allowing for another Z);
+    each focus by hand in the run is noted in its place."""
+    s = _height_schedule([15.0])
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    noted = []
+    r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, grid_focus={"wd_mm": 15.6, "z_um": Z_CAL - 300.0},
+                       on_event=lambda k, d: noted.append(d["focus"]) if k == "grid_focus" else None)
+    hw.focus_model = (Z_CAL, 15.0)  # in focus at the chip's WD: one prompt
+    assert r.run(stop=2) == "done"
+    calls = hw.calls
+    i = calls.index(("wd", 15.9))  # 15.6 mm at 300 µm below Z_cal
+    assert i < calls.index(("move", CALS.x, CALS.y, Z_CAL)) < next(k for k, c in enumerate(calls) if c[0] == "focus")
+    assert noted == [{"wd_mm": 15.0, "z_um": Z_CAL}] and r.grid_focus == noted[0]
+    # nothing known: the focus stays
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    hw.refocus_wd = 15.0
+    assert ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES).run(stop=2) == "done"
+    assert not [c for c in hw.calls[: [c[0] for c in hw.calls].index("focus")] if c[0] == "wd"]
+
+
 def test_the_wd_search_fails_when_it_does_not_converge():
     s = _height_schedule([15.3])
     s[1].config.focus_iterations = 4
@@ -974,6 +1018,8 @@ def test_heights_and_the_plane_fit():
     const = ChipHeight()  # Single height, no focus set yet (there is no "keep the focus")
     assert const.mode == "constant" and not const.ready and "no focus (WD) set" in const.problem()
     assert const.wd_at((0, 0)) is None and const.describe() == "no focus (WD) set"
+    assert ChipHeight("constant", 0.0) == const  # 0: not set
+    assert "outside 4–60 mm" in ChipHeight("constant", 2.0).problem()
     const.wd_mm, const.z_um = 11.25, 11000.0
     assert const.ready and const.wd_at((1e4, -1e4)) == 11.25 and const.tilt_mrad() is None
     assert const.problem(11000.5, check_z=True) is None  # within 1 µm
@@ -1564,3 +1610,142 @@ def test_global_align_predicts_each_marker_from_the_ones_before(demo):
     g = r.chips["C"]
     np.testing.assert_allclose(g.to_scs(np.array(marks)), hw.true_position(Chip("C", ORIGIN).nominal(hw.axes)
                                                                              .to_scs(np.array(marks))), atol=1e-6)
+
+
+# ====================================================================== the magnification kept
+class _MagHardware(SimulatedHardware):
+    """Notes the magnification the markers and fields were done at."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.marked, self.written = [], []
+
+    def measure_marks(self, requests):
+        self.marked.append(self.mag)
+        return super().measure_marks(requests)
+
+    def expose(self, *a):
+        rec = super().expose(*a)
+        self.written.append(self.mag)
+        return rec
+
+
+def _mag_run(demo, mode="stored", current="typed", on_step=None):
+    """The demo schedule (×500) from its first step, the beam calibration *mode* (nothing measured);
+    *on_step(hw, i)*: what "the user" does when step *i* is done."""
+    s = Schedule.load(demo["schedule"])
+    kw = _calibrated(mag=500, fs="250 µm")
+    kw["field_sizes"] = None  # the defaults: "250 µm" is ×500
+    s[1].mode, s[2].mode, s[2].current_pa = mode, current, 100.0
+    hw = _MagHardware(**{**DEMO_HW, "magnification": 1000}, cup_at=((CUP.x, CUP.y), 5.0))
+    logs = []
+
+    def event(kind, d):
+        if kind == "log":
+            logs.append(d["text"])
+        elif kind == "step" and d.get("state") == "done" and on_step is not None:
+            on_step(hw, d["index"])
+
+    return hw, ScheduleRunner(s, hw, on_event=event, **kw), logs
+
+
+@pytest.mark.parametrize("mode", ["stored", "off"])
+@pytest.mark.parametrize("after", [0, 1, 2])
+def test_a_magnification_changed_between_the_steps_is_set_back(demo, mode, after):
+    """Nothing measured for the beam calibration or the current: the markers and the fields are still at the
+    field size's magnification."""
+    hw, r, logs = _mag_run(demo, mode, on_step=lambda hw, i: setattr(hw, "mag", 800.0) if i == after else None)
+    assert r.run() == "done", logs
+    assert set(hw.marked) == set(hw.written) == {500.0}
+    assert r.field == pytest.approx(200.0)
+    assert [t for t in logs if "WARNING the magnification was ×800, not ×500" in t]
+
+
+def test_an_untouched_magnification_is_set_once(demo):
+    hw, r, logs = _mag_run(demo)
+    assert r.run() == "done", logs
+    assert [c for c in hw.calls if c[0] == "mag"] == [("mag", 500)] and not [t for t in logs if "WARNING the mag" in t]
+
+
+def test_a_magnification_changed_while_marking_marks_again(demo):
+    hw, r, logs = _mag_run(demo)
+    real = hw.measure_marks
+
+    def marks(reqs):
+        got = real(reqs)
+        if len(hw.marked) == 1:
+            hw.mag = 2000.0  # zoomed to see the marker better
+            got = [(x + 5, y) for x, y in got]
+        return got
+
+    hw.measure_marks = marks
+    assert r.run() == "done", logs
+    assert set(hw.marked) == set(hw.written) == {500.0}
+    assert sum("mark again" in t for t in logs) == 1
+    assert not any("pass 3" in t for t in logs)  # the wrong marks were not used
+
+
+def test_a_magnification_changed_while_compiling_is_set_back_before_the_beam_writes(demo):
+    hw, r, logs = _mag_run(demo)
+    hw.compile_jobs = True
+    real = type(hw).expose
+    n = []
+
+    def expose(pattern, params, transform, settings):
+        check = hw.before_stream
+
+        def before():
+            hw.mag = 800.0  # turned during the compile
+            check()
+            n.append(hw.mag)
+
+        hw.before_stream = before
+        return real(hw, pattern, params, transform, settings)
+
+    hw.expose = expose
+    assert r.run() == "done", logs
+    assert n and set(n) == {500.0} and set(hw.written) == {500.0}
+    assert hw.before_stream is None
+
+
+def test_a_magnification_the_sem_does_not_take_stops_the_run(demo):
+    hw, r, logs = _mag_run(demo)
+    hw.set_magnification = lambda mag: hw.field_um()  # (the SEM stays at ×1000)
+    assert r.run() in ("failed", "aborted")
+    assert not hw.written and any("reads ×1000 after setting ×500" in e.error for e in hw.errors)
+
+
+def test_a_beam_calibration_is_refused_when_the_magnification_changed_during_it(demo):
+    hw, r, logs = _mag_run(demo, "measure")
+    r.fs_name = "250 µm"
+    r._set_magnification("test")
+    hw.mag = 800.0
+    with pytest.raises(ScheduleError, match="changed to ×800 during the beam calibration"):
+        r._magnification_kept("test", "the beam calibration")
+    assert hw.mag == 500
+
+
+def test_the_magnification_is_asked_of_the_sem_not_taken_from_the_last_reading():
+    """The background reading may be seconds old (or off): the run's check reads the SEM."""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from easyebl.litho.module.hardware import BackendHardware
+
+    class Sem:
+        shown, real = 500, 800
+
+        def magnification(self):
+            return self.shown
+
+        def refresh(self, items):
+            assert items == ("MAG",)
+            self.shown = self.real
+            f = Future()
+            f.set_result({})
+            return f
+
+    applied = []
+    hw = BackendHardware.__new__(BackendHardware)
+    hw.bundle = SimpleNamespace(sem=Sem(), connected=True, field_scale=SimpleNamespace(apply=lambda: applied.append(1)))
+    assert hw.magnification() == 500 and hw.read_magnification() == 800 and applied

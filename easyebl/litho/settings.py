@@ -146,6 +146,12 @@ class LithoSettings:
     #: current's centre): pA and when (seconds since the epoch); None: never – the Beam monitor shows it
     cup_current_pa: float | None = None
     cup_current_time: float | None = None
+    #: the calibrated beam delay (Calibration → Beam delay…): {x_us, y_us, detector_us, sample_us, time}, see
+    #: :mod:`easyebl.litho.beamdelay`; None: never measured
+    beam_delay_measured: dict | None = None
+    #: the focus used last on the calibration sample: {wd_mm, z_um} – noted while the stage is near it, and after
+    #: a run's focus by hand there; None: never.  A beam calibration starts focused at it
+    grid_focus: dict | None = None
     path: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self):
@@ -306,7 +312,8 @@ class LithoSettings:
                 "last_dir": self.last_dir,
                 "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage,
                 "r_direction": self.r_direction,
-                "cup_current_pa": self.cup_current_pa, "cup_current_time": self.cup_current_time}
+                "cup_current_pa": self.cup_current_pa, "cup_current_time": self.cup_current_time,
+                "beam_delay_measured": self.beam_delay_measured, "grid_focus": self.grid_focus}
 
     @classmethod
     def load(cls, path: str | None = None) -> "LithoSettings":
@@ -330,7 +337,9 @@ class LithoSettings:
                 ("sample_stage", str),
                 ("r_direction", lambda v: -1 if int(v) < 0 else 1),
                 ("cup_current_pa", lambda v: None if v is None else float(v)),
-                ("cup_current_time", lambda v: None if v is None else float(v))):
+                ("cup_current_time", lambda v: None if v is None else float(v)),
+                ("beam_delay_measured", lambda v: None if v is None else {str(k): float(x) for k, x in v.items()}),
+                ("grid_focus", lambda v: None if v is None else {k: float(v[k]) for k in ("wd_mm", "z_um")})):
             if key in d:
                 try:
                     setattr(s, key, fn(d[key]))

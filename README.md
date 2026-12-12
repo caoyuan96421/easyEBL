@@ -286,9 +286,13 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   - **wheel** – digital zoom of the image itself about the cursor, down to single pixels (a 5000 ×
     5000 capture can be inspected pixel by pixel); **middle drag** pans the zoomed image.
   - **right click** – *Center with beam* (beam shift to the clicked point), *Center with stage* (the
-    stage moves the clicked point to the image centre – with the Lithography schedule's field size through its beam
-    calibration and stage ↔ beam rotation (as the lithography), else through the stage mirror of
-    Hardware → Configure… – behind the modal stage dialog), *Clear measurement*, *Reset to Full FoV* (the full
+    stage moves the clicked point to the image centre – when the Lithography schedule has a field size through the
+    beam calibration and stage ↔ beam rotation of the field size at (or closest to) the column's magnification, else through the
+    stage mirror of Hardware → Configure… – behind the modal stage dialog; the log says how far it really
+    moved: it ends within 1 µm, and an axis less than 1 µm from its target does not move).  Both first
+    read the magnification, the scan rotation and the stage's X / Y: changed since the last completed scan (the
+    stage by more than 1.5 µm), nothing moves (scan again).  A scan rotation other than the field size's is
+    corrected for: +1° turns the field rotation by −1°, *Clear measurement*, *Reset to Full FoV* (the full
     beam field and no digital zoom).
 * **Data bar** with the scale bar, the image magnification (the column's magnification is that of the
   full field of view; zooming in multiplies it by full field / scan width) and date. There is also a
@@ -688,8 +692,15 @@ the **focus** does the rest:
    *largest Z move*).  The WD is kept when it is within **2 mm** of the nominal WD, else set to the
    nominal.  Then the Beam calibration step, when it measures, takes the stage to the **calibration
    sample** and waits while you **focus and stigmate by hand** (*Continue* / *Abort*; do not move Z).
+   It starts at the **WD last used on the calibration sample**: easyEBL notes the WD (as polled, with the
+   stage Z) all the time while the stage is within 3 mm of its position, and after each focus by hand there
+   in a run; a different stage Z is allowed for.
    When the magnification or Z will change, *Run* asks first.  A run from an
    Exposure sets the column the same way (no focus prompt) before it skips its Field setting's steps.
+   The **magnification is read from the SEM and set back** when it is not the field size's: before every
+   step and field, before and after markers are marked (changed meanwhile: the markers are asked for
+   again), and right before the beam writes.  The run's log warns about each change.  One the SEM does not
+   take is an error, and a beam or field calibration during which it changed is refused.
    An Exposure that finds the stage off Z_cal (Z moved since) moves it back to Z_cal (X / Y stay) and
    goes on; an information box says so (it does not stop the run).
 2. **Z_cal** needs no recording: it comes from the Field setting's field size.  Stage positions are
@@ -697,8 +708,8 @@ the **focus** does the rest:
    (calibration sample, field calibration, Faraday cup) go to its X, Y at Z_cal.
 3. **The chip's focus** (WD2): go to the chip, focus on the corner / first alignment mark with the
    stage at Z_cal, and record it in the chip's **Focus** group (select the chip in the schedule
-   tree): **Single height** – one WD for the chip (*Set* takes the WD in focus now; a new chip starts
-   at its field size's nominal WD) – or **Height map** – WDs at ≥ 3 points for a plane (a
+   tree): **Single height** – one WD for the chip (*Set* takes the WD in focus now; a new chip has
+   none, shown as 0.0000 mm, and the schedule does not run until it is set) – or **Height map** – WDs at ≥ 3 points for a plane (a
    least-squares plane in chip coordinates; each field's WD from it at its centre).  There is no
    "keep the focus" mode.  Recording it with the stage at another Z than the field size's is warned
    about (the one Z check); it is recorded anyway.
@@ -824,7 +835,7 @@ new one).
   - **Use saved map and measure at centre**: measured at the centre; the map saved for the field size
     corrects the dwell (not mapped again).  None saved: the run does not start.
 
-  Measuring first sets the magnification back to the field size's when it differs; the image the
+  The magnification is first set back to the field size's when it differs; the image the
   Faraday cup is found in covers the **full field** of
   the field size by default (*image width* at its lowest: "full field"); a width can be typed.  The
   cup is found **wherever it is in the image, whatever else is in view**: the darkest round feature
@@ -867,6 +878,33 @@ new one).
 A fit that is refused (rms over the limit, weak matches, …) is shown with **Use anyway** next to
 *Discard*: an override – the refused calibration is used (logged as such); *Discard* fails the
 step.  When nothing could be fitted at all (no grid found) there is nothing to use.
+
+**Beam delay** (*Calibration → Beam delay…*): how much later than the blanker the beam follows X / Y, and
+how late the detector is, measured on the calibration grid (under the beam, in focus; the stage stays).
+It belongs to the SEM's scan speed setting, not to the magnification, so there is one calibration for all
+field sizes, and *Measure* sets the SEM to Slow scan 2, as a run does.  First the beam is held still while
+the blanker switches on and off: the detector's own delay.  Then lines are scanned forwards and straight
+back over the same place at 4, 10 and 20 nm/µs, along X and along Y: the delay shifts the two traces apart
+by 2 · speed · delay.  The detector's response is taken out, so what is left is the deflection against the
+blanker.  A shift that is not proportional to the speed, X and Y more than 1 µs apart, or a detector signal
+at the input's limit is warned about.  The value is found within ± 0.45 of the grid's pitch (about 56 µs on
+a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settling after long jumps.
+
+*Schedule settings…* say what uses it, each **Off**, **Calibrated** (the default) or a **Typed value** (µs):
+
+- **Beam delay in exposures**: the blanker is sent later than X / Y by the beam delay (the mean of X and
+  Y), rounded to whole samples (2.54 µs: 5 samples at 2 MS/s).  Without it every line starts too heavy and
+  ends short.  The blanked hold at the end of a line is at least as long as the delay.  Every line also gets
+  a blanked **run-in** (3 × the delay, along its first step at the same speed) and **run-out** (1 × the
+  delay), so the beam is at speed at the first point and still at the last one.  The run-in is taken out of
+  the settle time before the line (which only grows if it is shorter than that) and the run-out out of the
+  hold after it.  Both end at the edge of the deflection range: a line that starts right at the edge has no
+  run-in.  Dots and step-and-blank exposures have none; corners inside an outline are not corrected.
+- **Lag in images**: the run's images (markers, beam calibration, Faraday cup) are corrected for beam +
+  detector delay, which otherwise shifts them along the scan by delay / pixel dwell.  The SEM window's own
+  *Lag compensation* is set back after the run.
+
+*Calibrated* without a calibration corrects nothing; the run's log and the settings say so.
 
 ### Stage
 
@@ -1097,7 +1135,7 @@ handle sharing, lag handling, dose quantisation).
 | **HAL** | One hardware‑timed stream at a time per device; exclusive **lease** with preemption of the live image; per‑module handles; exclusive claims for relays and other resources; automatic **blank + park** after every stream, including errors and aborts; voltage, rate and channel validation; event listeners for GUIs. |
 | **Imaging** | Pixel staircase with configurable **pre‑line** (overscan ramp or hold, optionally blanked), **flyback** (linear/cosine/step, blanked by default), frame settle, bidirectional scans, scan rotation, frame averaging, per‑pixel settle discard, fractional **lag compensation**, live rows, sync marker lines for EDS. |
 | **Alignment** | Sub‑pixel normalised cross‑correlation; cross/square/image templates; **bidirectional averaging** cancels deflection/video lag (the lag is reported as a health check); translation/rigid/similarity/affine fits; rejection of weak or inconsistent marks. |
-| **Vector litho** | Grid‑aligned raster fill (even–odd, so holes and keyhole polygons work), serpentine or unidirectional fill along x or y; single‑pass lines; dots; blanked jumps with distance‑dependent settle; step‑and‑blank mode; **blanker‑delay compensation**; dose **error diffusion**; streaming in chunks; abort. **Compiling** a field: every polygon's scan-line runs worked out at once (numpy, no point yet), then the points, the transform, the whole samples and the field check in pieces of 8192 points; a field of a million points or more on **worker processes** (half the logical CPUs – the compile is bound by memory traffic) writing straight into shared memory, started when a run starts. A field of 20 000 polygons / 94 million points: about 2.5 s (it was about 100 s). **Streaming** a field: a 10 s output buffer (`litho_buffer_s` in the DAQ configuration; nothing changes during an exposure, so the latency costs nothing) – the clock starts with 1 s queued and the rest fills while the beam writes; the thread making and feeding the samples runs at high OS priority with a 1 ms GIL switch interval, so a busy GUI or serial polling cannot starve it. Abort with more than 1 s still queued stops the output at once (then blank and park). Each field's log line gives the buffer, the least ever queued and the longest host gap. |
+| **Vector litho** | Grid‑aligned raster fill (even–odd, so holes and keyhole polygons work), serpentine or unidirectional fill along x or y; single‑pass lines; dots; blanked jumps with distance‑dependent settle; step‑and‑blank mode; **beam‑delay compensation**; dose **error diffusion**; streaming in chunks; abort. **Compiling** a field: every polygon's scan-line runs worked out at once (numpy, no point yet), then the points, the transform, the whole samples and the field check in pieces of 8192 points; a field of a million points or more on **worker processes** (half the logical CPUs – the compile is bound by memory traffic) writing straight into shared memory, started when a run starts. A field of 20 000 polygons / 94 million points: about 2.5 s (it was about 100 s). **Streaming** a field: a 10 s output buffer (`litho_buffer_s` in the DAQ configuration; nothing changes during an exposure, so the latency costs nothing) – the clock starts with 1 s queued and the rest fills while the beam writes; the thread making and feeding the samples runs at high OS priority with a 1 ms GIL switch interval, so a busy GUI or serial polling cannot starve it. Abort with more than 1 s still queued stops the output at once (then blank and park). Each field's log line gives the buffer, the least ever queued and the longest host gap. |
 | **GDS** | Flattened hierarchy and arrays; layer/datatype filter; dose factor from the **datatype, per layer** (datatype 0 only: uniform; else datatype / 1000; written back the same way); paths become polygons. |
 | **Dose utility** | Area/line/dot dose ↔ dwell, step from field and points, DAC resolution, clock quantisation, write time, plus warnings. |
 

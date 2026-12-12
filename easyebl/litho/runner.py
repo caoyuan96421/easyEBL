@@ -75,6 +75,7 @@ from typing import Callable
 
 import numpy as np
 
+from . import beamdelay
 from . import dose as dosemod
 from .compiler import VectorScanSettings, scan_settings
 from .coords import ChipTransform, FieldMap, StageAxes, check_field, fit_chip, stage_rotation
@@ -98,6 +99,8 @@ FOCUS_TOL_DEFAULT_MM = 0.002
 #: the focus on the calibration grid: the stage Z moved back and the focus asked again after a nudge,
 #: at most this many focus prompts in a row (then the step fails: the stage drifting?)
 Z_NUDGE_TRIES = 3
+#: markers asked for again when the magnification was changed meanwhile, at most this many times in a row
+MAG_PICK_TRIES = 3
 #: the progress dialog's updates (``"busy"`` events) at most this often while compiling (s)
 BUSY_INTERVAL_S = 0.1
 
@@ -132,6 +135,10 @@ class _Decided(Exception):
 
 
 _IGNORED = "ignored"
+
+
+def _mag_text(mag) -> str:
+    return "unknown" if mag is None else f"×{mag:g}"
 
 
 @dataclass
@@ -235,6 +242,9 @@ class LithoHardware:
     #: set by the runner around :meth:`expose`: ``compile_progress(fraction, stage text)`` while the
     #: pattern is compiled (fraction 1: compiled; it raises :class:`RunAborted` to stop the compile)
     compile_progress = None
+    #: set by the runner around :meth:`expose`: called when the pattern is compiled, right before the beam
+    #: writes (the magnification checked again – a large field compiles for minutes)
+    before_stream = None
 
     def output_rate(self) -> float | None:
         """The sample rate the exposure streams at by default: the DAQ's top output rate (None: the
@@ -245,6 +255,14 @@ class LithoHardware:
         """The DAQ's output limit for the X / Y stream (None: not known)."""
         return None
 
+    def measure_beam_delay(self, config=None, progress=None, abort=None):
+        """The deflection's delay against the blanker, on the pattern under the beam
+        (:func:`~easyebl.litho.beamdelay.measure_beam_delay`)."""
+        raise RuntimeError("the beam delay needs the DAQ")
+
+    def set_image_lag(self, lag_us: float | None) -> None:
+        """Images corrected for a detector signal *lag_us* late from now on; None: as before the run."""
+
     def stage_axes(self) -> StageAxes:
         """The stage axes against the beam (Hardware → Configure… → Microscope)."""
         from .coords import S3000_AXES
@@ -253,6 +271,10 @@ class LithoHardware:
 
     def stage_position(self) -> tuple | None:
         return None
+
+    def stage_busy(self) -> bool:
+        """A stage move is in progress."""
+        return False
 
     def stage_z(self) -> float | None:
         return None
@@ -268,6 +290,10 @@ class LithoHardware:
 
     def magnification(self) -> float | None:
         return None
+
+    def read_magnification(self) -> float | None:
+        """The column magnification asked of the SEM now (:meth:`magnification`: as read last)."""
+        return self.magnification()
 
     def scan_area(self) -> tuple | None:
         """The SEM imaging scan now: (centre (x, y) XCS µm, width µm, height µm, rotation rad) – a
@@ -708,6 +734,8 @@ class SimulatedHardware(LithoHardware):
 
                 LithoWriter(None, FieldCalibration(), settings).compile(pattern, params, check=False,
                                                                         progress=self.compile_progress)
+            if self.before_stream is not None:
+                self.before_stream()
         except Exception as e:
             e.nothing_written = True  # refused before anything was written
             raise
@@ -768,8 +796,13 @@ class ScheduleRunner:
                  positions: dict | None = None, stage_tolerance_um: float = 1.0, review: Callable | None = None,
                  beamcals=None, review_beam: Callable | None = None, field_sizes=None,
                  measured_pa: float | None = None, measured_map=None, current_maps: dict | None = None,
-                 calibrations: dict | None = None):
+                 calibrations: dict | None = None, delay_cal: dict | None = None,
+                 grid_focus: dict | None = None):
         self.schedule = schedule
+        #: the focus used last on the calibration sample (LithoSettings.grid_focus; None: not known)
+        self.grid_focus = grid_focus
+        #: the calibrated beam delay (LithoSettings.beam_delay_measured; None: never measured)
+        self.delay_cal = delay_cal
         self.hw = hardware
         self.axes = axes or hardware.stage_axes()
         self.library = library or PatternLibrary()
@@ -797,6 +830,7 @@ class ScheduleRunner:
         self.current_maps = dict(current_maps or {})
         self.field = None
         self.magnification = None
+        self._mag_set = None  # the field size whose magnification this run has set (a change after it: warned)
         self.preset = getattr(hardware, "last_preset", None)
         self.states = ["pending"] * len(schedule)
         self.state = "idle"
@@ -1071,6 +1105,7 @@ class ScheduleRunner:
             self._need_link()
             self.hw.prepare_run()
             self.log("SEM: RUN mode, Slow scan 2")
+            self._prepare_lag()
             if fset is not None and start != self.schedule.field_start(fset):
                 self._resume_column(fset)
 
@@ -1109,9 +1144,31 @@ class ScheduleRunner:
             msg = f"step {i + 1}: {type(e).__name__}: {e}"
             if 0 <= i < len(self.states):
                 self._step(i, "failed", f"{type(e).__name__}: {e}")
+        finally:
+            try:
+                self.hw.set_image_lag(None)
+            except Exception as e:  # noqa: BLE001 - the run is over
+                self.log(f"WARNING the SEM window's lag compensation was not set back: {e}")
         self.log(msg)
         self._emit("finished", state=self.state, message=msg)
         return self.state
+
+    def _delay_us(self) -> float:
+        """The beam delay the exposures are corrected for (µs), as the schedule settings say."""
+        st = self.schedule.settings
+        return beamdelay.chosen_us(st.beam_delay, st.beam_delay_us, beamdelay.beam_delay_us(self.delay_cal))
+
+    def _prepare_lag(self) -> None:
+        """The run's images corrected for the lag the schedule settings say; both corrections logged."""
+        st = self.schedule.settings
+        lag = beamdelay.chosen_us(st.image_lag, st.image_lag_us, beamdelay.image_lag_us(self.delay_cal))
+        self.hw.set_image_lag(lag)
+        for what, mode, us in (("exposures: beam delay", st.beam_delay, self._delay_us()),
+                               ("images: lag of beam and detector", st.image_lag, lag)):
+            if mode == "calibrated" and not self.delay_cal:
+                self.log(f"WARNING {what} not corrected: never calibrated (Calibration → Beam delay…)")
+            else:
+                self.log(f"{what} " + ("not corrected" if mode == "off" else f"{us:.2f} µs corrected ({mode})"))
 
     def _park(self) -> None:
         """After a finished run: the stage to the Faraday cup (X, Y; Z to Z_cal), so the beam rests in
@@ -1157,17 +1214,61 @@ class ScheduleRunner:
         self._emit("notice", title="Stage Z", text=text)
 
     def _set_magnification(self, label: str):
-        """The magnification to the field size's in force when it differs (e.g. changed while
-        focusing by hand); returns the field size."""
+        """The magnification read from the SEM now, and set to the field size's in force when it differs
+        (changed on the SEM or in a window since: warned in the log); returns the field size.  A
+        magnification the SEM does not take is an error."""
         fs = self._need_field_size()
-        mag = self.hw.magnification()
-        if mag is None or int(round(mag)) != fs.magnification:
+        mag = self._read_other_magnification(fs)
+        if mag is not False:
             self.field = float(self.hw.set_magnification(fs.magnification))
-            self.log(f"{label}: magnification ×{fs.magnification:g} (field size {fs.name})")
+            if self._mag_set == fs.name:
+                self.log(f"{label}: WARNING the magnification was {_mag_text(mag)}, not ×{fs.magnification:g} (field "
+                         f"size {fs.name}): set back")
+            else:
+                self.log(f"{label}: magnification ×{fs.magnification:g} (field size {fs.name})")
+            now = self._read_other_magnification(fs)
+            if now is not False:
+                raise ScheduleError(f"the magnification reads {_mag_text(now)} after setting ×{fs.magnification:g} "
+                                    f"(field size {fs.name})")
         else:
             self.field = float(self.hw.field_um())
         self.magnification = fs.magnification
+        self._mag_set = fs.name
         return fs
+
+    def _read_other_magnification(self, fs):
+        """The magnification the SEM has now when it is not field size *fs*'s (None: unknown); False: it is."""
+        mag = self.hw.read_magnification()
+        return False if mag is not None and int(round(mag)) == fs.magnification else mag
+
+    def _magnification_kept(self, label: str, what: str) -> None:
+        """After *what* was measured: the magnification must still be the field size's – else it is set back
+        and the measurement refused."""
+        fs = self._need_field_size()
+        mag = self._read_other_magnification(fs)
+        if mag is not False:
+            self._set_magnification(label)
+            raise ScheduleError(f"the magnification changed to {_mag_text(mag)} during {what}: it is back at "
+                                f"×{fs.magnification:g} – measure again")
+
+    def _pick(self, label: str, reqs: list):
+        """:meth:`LithoHardware.measure_marks` at the field size's magnification: changed while the user
+        looked for the marks, it is set back and they are asked for again."""
+        for _ in range(MAG_PICK_TRIES):
+            self._set_magnification(label)
+            got = self.hw.measure_marks(reqs)
+            if got is None:
+                return None
+            fs = self._need_field_size()
+            mag = self._read_other_magnification(fs)
+            if mag is False:
+                return got
+            self._check()
+            self.log(f"{label}: WARNING the magnification was changed to {_mag_text(mag)} during the marking: set "
+                     "back, mark again")
+            self._mag_set = None  # (said above)
+        self._set_magnification(label)
+        raise ScheduleError(f"the magnification changed during the marking {MAG_PICK_TRIES} times in a row")
 
     def _set_column(self, label: str) -> None:
         """The column to the field size in force, whichever differs: the magnification, the scan
@@ -1227,6 +1328,7 @@ class ScheduleRunner:
     def _execute(self, i: int, op) -> str:
         if isinstance(op, ColumnSetting):
             return self._column(i, op)
+        self._set_magnification(f"step {i + 1}")  # whatever happened since: every step at the field size's
         if isinstance(op, BeamCalibrationStep):
             return self._beam_calibrate(i, op)
         if isinstance(op, BeamCurrentStep):
@@ -1246,6 +1348,7 @@ class ScheduleRunner:
             self.preset = op.beam()
         self.current_pa = None
         self.current_map = None
+        self._mag_set = None
         self._set_column(f"step {i + 1}")  # the focus by hand follows on the calibration sample (Beam calibration)
         zc = self.z_cal
         wd = self._wd()
@@ -1290,7 +1393,7 @@ class ScheduleRunner:
         p = next((q for q in self.positions.values() if q.role == "faraday"), None)
         if p is None:
             raise ScheduleError("the Faraday cup's position is not recorded (Stage positions)")
-        self._set_magnification(f"step {i + 1}")  # the Beam calibration may have been skipped (reused)
+        self._set_magnification(f"step {i + 1}")  # (a Retry does not start the step again)
         self.log(f"step {i + 1}: stage → Faraday cup ({p.x:.1f}, {p.y:.1f}) µm (Z stays)")
         self.move_stage(p.x, p.y)
         self._check()
@@ -1328,6 +1431,7 @@ class ScheduleRunner:
         the run)."""
         from .faraday import FaradayCupError, find_cup_centre
 
+        self._set_magnification(f"step {i + 1}")
         image, pix = self.hw.capture_image(width, int(pixels))
         self._emit("beam_current_image", index=i, image=image, pixel_um=pix)
         try:
@@ -1338,7 +1442,7 @@ class ScheduleRunner:
             req = MarkRequest(f"step {i + 1} Faraday cup{where}", (0.0, 0.0), cup, predicted, width,
                               prompt=f"Step {i + 1}: the Faraday cup{where} was not found automatically – click the "
                                      "centre of its hole")
-            got = self.hw.measure_marks([req])
+            got = self._pick(f"step {i + 1}", [req])
             if not got:
                 raise RunAborted("Faraday cup centre not clicked") from e
             cx, cy = (float(v) for v in got[0])
@@ -1433,12 +1537,14 @@ class ScheduleRunner:
         cfg = op.config
         p = self._need_calibration_sample()
         x, y, zc = p.x, p.y, self.z_cal
+        self._focus_as_last(i)
         self.move_stage(x, y, zc)
         found = self._manual_focus(i, cfg)
         target = self.target_wd()
         z = zc
         if target is not None:
             z = self._focus_at_target(i, cfg, p, target, found)
+        self._set_magnification(f"step {i + 1}")
         cond = self.condition
         field = float(self.hw.field_um())
         self._emit("beamcal_start", index=i, position=(x, y, z), condition=cond, field_um=field,
@@ -1454,6 +1560,7 @@ class ScheduleRunner:
         try:
             res = measure_beam_calibration(self.hw, cfg, cond, self.log, self._check, on_image=on_image,
                                            on_progress=on_progress)
+            self._magnification_kept(f"step {i + 1}", "the beam calibration")
         except BeamCalError as e:
             if e.result is None or self.review_beam is None:
                 raise
@@ -1506,6 +1613,17 @@ class ScheduleRunner:
             pass
         lo = FOCUS_TOL_FINE_STEPS * float(fine) if fine else FOCUS_TOL_DEFAULT_MM
         return max(lo, float(dof) / 4.0 if dof else 0.0)
+
+    def _focus_as_last(self, i: int) -> None:
+        """The focus to where the calibration sample was in focus last (:attr:`grid_focus`), at Z_cal: the
+        focus by hand starts close.  Not known: it stays."""
+        g = self.grid_focus
+        if not g:
+            return
+        wd = round(g["wd_mm"] + (self.z_cal - g["z_um"]) / 1000.0, 4)
+        if 4.0 <= wd <= 60.0:
+            self.hw.set_working_distance(wd)
+            self.log(f"step {i + 1}: the focus at the calibration sample's last WD, {wd:.4f} mm")
 
     def _focus_at_target(self, i: int, cfg, p, target: float, found: float) -> float:
         """Bring the focus on the calibration sample to *target* (mm) from *found* (focused at Z_cal):
@@ -1579,6 +1697,8 @@ class ScheduleRunner:
         wd = round(wd, 4)
         if not 4.0 <= wd <= 60.0:
             raise ScheduleError(f"the WD after the focus ({wd:g} mm) is outside 4–60 mm")
+        self.grid_focus = {"wd_mm": wd, "z_um": float(zr)}
+        self._emit("grid_focus", focus=dict(self.grid_focus))
         return wd
 
     def _manual_focus(self, i: int, cfg) -> float:
@@ -1621,6 +1741,7 @@ class ScheduleRunner:
         try:
             res = measure_field_calibration(self.hw, config, (p.x, p.y), cond, self.log, self._check,
                                             self.axes, on_image=on_image, beamcal=bc)
+            self._magnification_kept("field calibration", "the field calibration")
         except FieldCalError as e:
             if e.result is None or self.review is None or not self.review(e.result):
                 raise
@@ -1659,7 +1780,7 @@ class ScheduleRunner:
         reqs = [MarkRequest(f"step {i + 1} {name}", tuple(map(float, c)), tuple(map(float, s)),
                             (float(p[0]), float(p[1])), op.view_um)
                 for (name, _), c, s, p in zip(marks, ccs, nom, pred)]
-        got = self.hw.measure_marks(reqs)
+        got = self._pick(f"step {i + 1}", reqs)
         if got is None:
             raise RunAborted(f"{kind} cancelled")
         self._check()
@@ -1768,6 +1889,7 @@ class ScheduleRunner:
                                 "(Field sizes…)")
         try:
             settings = scan_settings(self.schedule.vector_settings, self.hw.output_rate(), self.hw.max_output_rate())
+            settings.beam_delay_s = self._delay_us() * 1e-6
         except ValueError as e:
             raise ScheduleError(str(e)) from e
         if op.alignment_only:
@@ -1791,13 +1913,19 @@ class ScheduleRunner:
                 lo, hi = self.current_map.spread()
                 self.log(f"step {i + 1}: the dwell corrected point by point by the beam current map (current "
                          f"{100 * lo:+.1f} … {100 * hi:+.1f} % of the centre's; whole samples, the point step kept)")
-            self.log(f"step {i + 1}: streaming at {settings.rate / 1e6:.4g} MS/s ({1e6 / settings.rate:.3g} µs / sample)")
+            self.log(f"step {i + 1}: streaming at {settings.rate / 1e6:.4g} MS/s ({1e6 / settings.rate:.3g} µs / sample)"
+                     + (f", the blanker {settings.delay_samples} samples "
+                        f"({settings.delay_samples / settings.rate * 1e6:.3g} µs) later than X / Y"
+                        + (f", a run-in of {settings.run_in_samples} and a run-out of {settings.run_out_samples} "
+                           "samples at each line" if settings.run_in_samples else "")
+                        if settings.delay_samples else ""))
         n, written, skipped, failed = len(asg.order), 0, 0, 0
 
         def one(k_i, k):
             nonlocal g
             self._writing = False
             f = flds[k]
+            self._set_magnification(f"step {i + 1}")
             self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="running", map=None)
             target = g.to_scs(np.asarray(f.centre_ccs, float))
             wd = chip.wd_at(f.centre_ccs)
@@ -1877,13 +2005,15 @@ class ScheduleRunner:
                 self._busy(text, stage, fraction, force=stage != last[0])  # a new stage: always shown
                 last[0] = stage
 
+        self._set_magnification(f"step {i + 1}")  # compiled for the field at this magnification …
         self._busy(text, "", 0.0)
         self.hw.compile_progress = compiled
+        self.hw.before_stream = lambda: self._set_magnification(f"step {i + 1}")  # … and written at it
         self._writing = True  # from here on part of the field may be written
         try:
             rep = self.hw.expose(pat, params, fm, settings)
         finally:
-            self.hw.compile_progress = None
+            self.hw.compile_progress = self.hw.before_stream = None
             self._idle()
         line = stream_summary(getattr(rep, "info", None), settings.rate)
         if line:

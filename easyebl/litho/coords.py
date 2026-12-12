@@ -37,7 +37,11 @@ from ..alignment.fitting import fit_transform
 from ..core.transforms import AffineTransform
 
 __all__ = ["StageAxes", "S3000_AXES", "ChipTransform", "fit_chip", "stage_rotation", "FieldMap", "FieldCheck",
-           "check_field", "linear_params", "describe_linear"]
+           "check_field", "linear_params", "describe_linear", "SCAN_ROTATION_SIGN"]
+
+#: the SEM's scan rotation +1° turns the field calibration's rotation (:attr:`FieldCalResult.rotation_mrad`)
+#: by this many degrees: a positive scan rotation makes the field rotation more negative
+SCAN_ROTATION_SIGN = -1.0
 
 
 def _pt(p) -> np.ndarray:

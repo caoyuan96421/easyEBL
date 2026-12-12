@@ -14,6 +14,8 @@ with the stage elsewhere than the field size's Z is warned about (the Height dia
 
 * **constant** – one WD2 for the whole chip (Single height);
 * **map** – WD2x at ≥ 3 points (Height map).
+
+A new chip has no WD (shown as 0.0000 mm): a run that exposes it is refused until one is set.
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ __all__ = ["fit_plane", "ChipHeight", "HEIGHT_MODES", "Z_MATCH_UM", "z_problem"]
 HEIGHT_MODES = ("constant", "map")
 #: a chip height recorded farther than this from the field size's Z is warned about (µm)
 Z_MATCH_UM = 1.0
+#: the WDs the SEM can focus at (mm)
+WD_LIMITS_MM = (4.0, 60.0)
 
 
 def z_problem(z_um: float | None, z_cal: float | None, what: str = "the height") -> str | None:
@@ -76,7 +80,7 @@ class ChipHeight:
         self.points = [tuple(float(v) for v in p) for p in self.points]
         if any(len(p) != 3 for p in self.points):
             raise ValueError("a height map point is (x, y, WD)")
-        self.wd_mm = None if self.wd_mm is None else float(self.wd_mm)
+        self.wd_mm = float(self.wd_mm) if self.wd_mm else None  # 0: not set
         self.z_um = None if self.z_um is None else float(self.z_um)
 
     def plane(self) -> tuple[np.ndarray, float]:
@@ -90,13 +94,17 @@ class ChipHeight:
     def problem(self, z_cal: float | None = None, check_z: bool = False) -> str | None:
         """Why the height cannot be used (None: usable).  *check_z*: also that it was recorded at the
         calibration Z *z_cal*."""
-        if self.mode == "constant" and self.wd_mm is None:
+        if self.mode == "constant" and not self.wd_mm:
             return "no focus (WD) set"
         if self.mode == "map":
             try:
                 self.plane()
             except ValueError as e:
                 return str(e)
+        lo, hi = WD_LIMITS_MM
+        bad = [w for w in self.wds() if not lo <= w <= hi]
+        if bad:
+            return f"the focus (WD) {bad[0]:g} mm is outside {lo:g}–{hi:g} mm"
         if check_z:
             return z_problem(self.z_um, z_cal, "the chip height")
         return None

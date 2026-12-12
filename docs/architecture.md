@@ -87,7 +87,10 @@ scans and the correction.
   the integrated dose is exact even at 3–4 samples per point. `round` quantises each point
   independently. Requests are clamped to `min_samples_per_point` *before* diffusion, and
   clamped (overdosed) points are counted. `CompileStats` reports the per‑point and total errors.
-* **Blanker latency**: `blanker_delay_s` delays the XY stream relative to the blank stream.
+* **Beam delay**: `beam_delay_s` sends the blank edges later than X / Y by whole samples (the deflection
+  follows later than the blanker; negative: X / Y later). Lines then get a blanked
+  run-in (`RUN_IN_DELAYS` = 3 delays, out of the settle time) and run-out (one delay, out of the blanked
+  hold), both shortened at the deflection range. The schedule settings choose the delay.
 
 ## 7. Simulator
 

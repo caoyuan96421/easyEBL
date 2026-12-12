@@ -1013,6 +1013,12 @@ class ScheduleSettings:
     order: str = "least_travel"  # unused (each Exposure has its own order); kept for older files
     on_out_of_field: str = "ask"  # ask (skip the field or abort) | skip | abort
     max_z_change_um: float = 2000.0  # a stage Z move (to a stage position) larger than this fails
+    #: exposures: the blanker sent later by the beam delay – off | calibrated | typed (beamdelay.DELAY_MODES)
+    beam_delay: str = "calibrated"
+    beam_delay_us: float = 0.0  # typed
+    #: the run's images (marks, calibrations): corrected for the lag of beam + detector – as above
+    image_lag: str = "calibrated"
+    image_lag_us: float = 0.0  # typed
 
 
 class Schedule:

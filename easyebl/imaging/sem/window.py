@@ -59,6 +59,10 @@ def apply_dark_theme(app: QtWidgets.QApplication) -> None:
     app.setStyleSheet("QGroupBox{font-weight:bold;border:1px solid #555;border-radius:4px;margin-top:8px}"
                       "QGroupBox::title{subcontrol-origin:margin;left:8px;padding:0 3px}")
 
+#: Center with stage / beam: the stage farther than this from where the image was scanned (µm, X or Y) –
+#: scan again.  (A move ends within 1 µm of its target and may settle a little more.)
+IMAGE_STAGE_TOL_UM = 1.5
+
 
 class SEMWindow(QtWidgets.QMainWindow):
     """Commercial-SEM-style front end for :class:`ImagingEngine`.
@@ -109,6 +113,8 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.save_settings = SaveSettings(folder=os.path.join(os.getcwd(), "captures"))
         self.cb = ContrastBrightness(ai_range_v=self._ai_range())
         self._last_seq = 0
+        self._scans_done = 0  # scans completed in the run shown
+        self._scanned_at = (None, None, None)  # stage X, Y and scan rotation of the last completed scan
         self._capture_future = None
         self._adv: AdvancedDialog | None = None
         self._acb_pending = True  # auto contrast on the first image
@@ -451,6 +457,7 @@ class SEMWindow(QtWidgets.QMainWindow):
         f = self.engine.latest()
         if f is not None and f.seq != self._last_seq:
             self._last_seq = f.seq
+            self._note_scan(f)
             if self._acb_pending and f.rows_done > max(2, f.config.ny // 8):
                 self._acb_pending = False
                 self.auto_contrast(f)
@@ -478,6 +485,17 @@ class SEMWindow(QtWidgets.QMainWindow):
                 self.notify(ev.message)
         if self._capture_future is not None:
             self._poll_capture()
+
+    def _note_scan(self, f) -> None:
+        """A scan completed: the stage X, Y (µm) and the SEM's scan rotation it was taken at, as read last."""
+        done = int(f.frame_index) + (1 if f.complete else 0)  # scans completed in this run
+        new = f.complete or (done > 0 and done != self._scans_done)  # (a complete one may pass undisplayed)
+        self._scans_done = done
+        if not new:
+            return
+        pos = getattr(self._stage(), "positions", None) or {}
+        state = getattr(getattr(self.bundle, "sem", None), "state", None) or {}
+        self._scanned_at = (pos.get("X"), pos.get("Y"), state.get("rotation"))
 
     def _redraw(self):
         f = self.view.frame()
@@ -949,17 +967,77 @@ class SEMWindow(QtWidgets.QMainWindow):
         d = self.stage_move_matrix() @ np.array([x - cx, y - cy], float)
         return (float(d[0]), float(d[1]))
 
+    def _wait(self, fut, timeout_s: float = 10.0):
+        """The result of a link request, the window repainting meanwhile (clicks wait)."""
+        t0 = time.monotonic()
+        while not fut.done():
+            if time.monotonic() - t0 > timeout_s:
+                raise TimeoutError("no answer from the microscope")
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents, 20)
+            time.sleep(0.005)
+        return fut.result(0)
+
+    def _image_current(self) -> bool:
+        """Before a click on the image becomes a move: the magnification, the scan rotation and the
+        stage X / Y read now (the background reading is up to a round old, the rotation is not polled at all).
+        Not those of the last completed scan – the point is elsewhere by now: refused, with a message.
+        Without an SEM: True."""
+        b = self.bundle
+        sem = getattr(b, "sem", None) if b is not None else None
+        if sem is None or not getattr(b, "connected", False) or not hasattr(sem, "refresh"):
+            return True
+        st = self._stage()
+        try:
+            jobs = [sem.refresh(("MAG", "ROTATION"))] + ([st.refresh(("X", "Y"))] if st is not None else [])
+            for j in jobs:
+                self._wait(j)
+        except Exception as e:  # noqa: BLE001
+            self.notify(f"not moved: the magnification and stage could not be read ({type(e).__name__}: {e})")
+            return False
+        fs = getattr(b, "field_scale", None)
+        if fs is not None:
+            fs.apply()
+        rot = sem.state.get("rotation")
+        frame = self.view.frame()
+        field = float(self.engine.calibration.field_size_um)
+        if frame is not None and abs(frame.calibration.field_size_um - field) > 1e-6 * field:
+            mag = sem.magnification()
+            self.notify("not moved: the magnification" + (f" is ×{mag:g}, it" if mag else "") + " has changed since this "
+                        "image – scan again, then click")
+            return False
+        if frame is None:
+            return True
+        x0, y0, rot0 = self._scanned_at
+        if None not in (rot, rot0) and rot != rot0:
+            self.notify(f"not moved: the scan rotation has changed since this image ({rot0}° → {rot}°) – scan again, "
+                        "then click")
+            return False
+        pos = st.positions if st is not None else {}
+        d = [0.0 if None in (pos.get(a), v) else float(pos[a]) - float(v) for a, v in (("X", x0), ("Y", y0))]
+        if max(abs(v) for v in d) > IMAGE_STAGE_TOL_UM:
+            self.notify(f"not moved: the stage has moved by ({d[0]:+.2f}, {d[1]:+.2f}) µm since this image – scan again, "
+                        "then click")
+            return False
+        return True
+
     def center_with_stage(self, x: float, y: float) -> None:
         st = self._stage()
         if st is None:
             self.notify("no stage (microscope not connected)")
             return
+        if not self._image_current():
+            return
         dx, dy = self.stage_move_for(x, y)
         from ...microscope.movewait import run_blocking_move
 
         try:
-            run_blocking_move(st, {"X": dx, "Y": dy}, relative=True, parent=self)
-            self.notify(f"stage moved by ({dx:+.2f}, {dy:+.2f}) µm")
+            x0, y0 = st.positions.get("X"), st.positions.get("Y")
+            end = run_blocking_move(st, {"X": dx, "Y": dy}, relative=True, parent=self) or {}
+            if None in (x0, y0, end.get("X"), end.get("Y")):
+                self.notify(f"stage moved by ({dx:+.2f}, {dy:+.2f}) µm")
+            else:  # it stops within 1 µm of the target; an axis less than 1 µm from it does not move
+                self.notify(f"stage moved by ({end['X'] - x0:+.2f}, {end['Y'] - y0:+.2f}) µm (asked for "
+                            f"{dx:+.2f}, {dy:+.2f})")
         except Exception as e:  # noqa: BLE001
             self.notify(f"stage: {type(e).__name__}: {e}")
 
@@ -970,6 +1048,8 @@ class SEMWindow(QtWidgets.QMainWindow):
 
     # ---------------------------------------------------------------- actions
     def _center_at(self, x, y):
+        if not self._image_current():
+            return
         try:
             self.engine.set_beam_shift(x, y)
             self.fov.sync()

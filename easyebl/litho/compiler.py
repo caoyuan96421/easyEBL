@@ -11,8 +11,15 @@ is held for ``round(dwell · rate)`` samples; optionally each point can be
 preceded by a short blanked settle (``blank_between_points``, "step-and-
 blank" mode, useful for dot arrays).
 
-``blanker_delay_s`` compensates blanker latency relative to deflection by
-delaying X/Y (equivalently: advancing the blank edges).
+``beam_delay_s`` is how much later than the blanker the deflection follows the stream: the blank
+edges are sent that much later, in whole samples (negative – a slow blanker: X / Y later instead).
+The blanked hold at the end of a run is at least as long, so the beam is off before it leaves.
+With it, X / Y already move when a line starts and still move when it ends (both blanked)::
+
+    run-in (``RUN_IN_DELAYS`` delays, the line's first step and dwell) → line → run-out (one delay)
+
+so the beam is at speed at the first point, and over the last one when the blanker closes.  The run-in is
+taken out of the settle time, the run-out out of the blanked hold; both stop at the deflection range.
 """
 from __future__ import annotations
 
@@ -28,6 +35,10 @@ from ..core.waveform import OutputChunk
 __all__ = ["ExposureRun", "RunTable", "KINDS", "VectorScanSettings", "CompiledJob", "VectorScanCompiler",
            "CompileStats", "scan_settings",
            "device_rate"]
+
+#: the run-in before a line, in beam delays: the speed left to gain is e⁻³ (5 %) at most (a first-order
+#: lag; a steeper response settles sooner)
+RUN_IN_DELAYS = 3
 
 
 @dataclass
@@ -172,7 +183,7 @@ class VectorScanSettings:
     settle_per_um_s: float = 0.5e-6  # additional settle per µm of jump
     settle_max_s: float = 300e-6
     blank_lead_s: float = 2.5e-6  # blanked hold before leaving a run
-    blanker_delay_s: float = 0.0  # blanker latency to compensate
+    beam_delay_s: float = 0.0  # the deflection later than the blanker by this: compensated in whole samples
     max_unblanked_step_um: float | None = None  # larger in-run steps are split into jumps
     merge_runs_within_um: float | None = None  # runs starting this close continue without blanking
     blank_between_points: bool = False
@@ -194,6 +205,27 @@ class VectorScanSettings:
 
     def n(self, t: float) -> int:
         return max(0, int(round(t * self.rate)))
+
+    @property
+    def delay_samples(self) -> int:
+        """Samples the blank edges are sent later than X / Y (negative: X / Y later)."""
+        return int(round(self.beam_delay_s * self.rate))
+
+    @property
+    def lead_samples(self) -> int:
+        """Blanked samples before leaving a run: ``blank_lead_s``, at least the delay of the blank edges."""
+        return max(self.n(self.blank_lead_s), self.delay_samples)
+
+    @property
+    def run_out_samples(self) -> int:
+        """Samples X / Y move on past a line's last point: until the blanker has closed (0: not corrected,
+        or every point exposed standing still)."""
+        return 0 if self.blank_between_points else max(0, self.delay_samples)
+
+    @property
+    def run_in_samples(self) -> int:
+        """Samples X / Y move towards a line's first point, at the line's speed."""
+        return RUN_IN_DELAYS * self.run_out_samples
 
     def settle_samples(self, dist_um: float) -> int:
         t = min(self.settle_max_s, self.settle_base_s + self.settle_per_um_s * dist_um)
@@ -279,6 +311,8 @@ class _Block:
 #: the points compiled at a time: the temporary arrays stay in the CPU's cache (the compile is bound
 #: by memory traffic; larger pieces are slower, much smaller ones spend their time in Python)
 SUB_BLOCK_POINTS = 8192
+#: about the samples expanded at a time for the stream (a run is never split)
+PIECE_SAMPLES = 1 << 18
 #: from this many points a job is compiled in the worker processes (:mod:`easyebl.litho.parallel`)
 PARALLEL_POINTS = 1_000_000
 
@@ -495,6 +529,7 @@ class CompiledJob:
         self.settings = settings
         self.calibration = calibration
         self.start_um = np.asarray(start_um, float)
+        self._checked = bool(check)
         #: a :class:`~easyebl.litho.currentmap.CurrentMap`: each point's whole samples corrected by the beam
         #: current there (after the quantisation; the points stay)
         self.current_map = current_map
@@ -612,7 +647,12 @@ class CompiledJob:
         jump, dist = self._jumps()
         self._jump, self._dist = jump, dist
         st.n_jumps = int(jump.sum())
-        st.overhead_samples += st.n_jumps * s.n(s.blank_lead_s) + int(self._settle(dist[jump]).sum())
+        #: blanked samples from the jump to each run's first point: the settle, at least the run-in
+        self._wait = self._settle(dist)
+        if s.run_in_samples and len(jump):
+            moves = np.concatenate([np.any(self._end_steps(b, 0, len(b))[0], axis=1) for b in self._blocks])
+            self._wait = np.where(moves, np.maximum(self._wait, s.run_in_samples), self._wait)
+        st.overhead_samples += st.n_jumps * s.lead_samples + int(self._wait[jump].sum())
         st.n_runs = len(jump)
         num = den = 0.0
         for b in self._blocks:
@@ -627,10 +667,10 @@ class CompiledJob:
             st.clamped_points += clamped
         if s.blank_between_points:
             st.overhead_samples += s.n(s.point_settle_s) * st.n_points
-        st.overhead_samples += s.n(s.blank_lead_s)  # the end
+        st.overhead_samples += s.lead_samples  # the end
         if s.park_um is not None:
             st.overhead_samples += s.park_samples
-        st.overhead_samples += max(0, int(math.ceil(s.blanker_delay_s * s.rate)))
+        st.overhead_samples += abs(s.delay_samples)
         st.dose_error_rms = math.sqrt(num / den) if den else 0.0
         if st.requested_exposure_s > 0:
             st.dose_error_total = st.exposure_samples / s.rate / st.requested_exposure_s - 1.0
@@ -643,58 +683,120 @@ class CompiledJob:
                 self.calibration.um_to_volts(b.pts, check=True)
 
     # ----------------------------------------------------------------- stream
+    def _end_steps(self, b: _Block, r0: int, r1: int) -> tuple:
+        """(first step, last step) (R, 2) µm of the runs ``r0:r1``: what the run-in and run-out repeat – zero for
+        a single point, an unexposed end, or without a beam delay to correct."""
+        a, e = b.off[r0:r1], b.off[r0 + 1:r1 + 1]
+        s0, s1 = np.zeros((r1 - r0, 2)), np.zeros((r1 - r0, 2))
+        if self.settings.run_out_samples:
+            k = np.flatnonzero((e - a > 1) & (b.ns[a] > 0))
+            s0[k] = b.pts[a[k] + 1] - b.pts[a[k]]
+            k = np.flatnonzero((e - a > 1) & (b.ns[e - 1] > 0))
+            s1[k] = b.pts[e[k] - 1] - b.pts[e[k] - 2]
+        return s0, s1
+
+    def _steps_in_range(self, p: np.ndarray, step: np.ndarray, want: int, ns: np.ndarray) -> np.ndarray:
+        """Whole steps from the points *p* (R, 2) µm, *ns* samples each, to cover *want* samples – fewer where
+        the deflection range ends, none where the step is zero."""
+        moves = np.any(step != 0, axis=1)
+        n = np.where(moves, -(-want // np.maximum(ns, 1)), 0)
+        if not np.any(n):
+            return n
+        cal = self.calibration
+        v = cal.um_to_volts(p, check=False)
+        dv = cal.um_to_volts(p + step, check=False) - v
+        with np.errstate(divide="ignore", invalid="ignore"):
+            room = np.where(dv != 0, (cal.v_full_scale - np.sign(dv) * v) / np.abs(dv), np.inf).min(axis=1)
+        return np.minimum(n, np.floor(np.clip(room, 0, want))).astype(np.int64)
+
     def _raw_pieces(self) -> Iterator[tuple]:
-        """(points_um (n,2), blank (n,)) pieces before delay compensation/chunking."""
+        """(points_um (n,2), blank (n,)) pieces before delay compensation/chunking: some runs at a time."""
         s = self.settings
-        n_lead = s.n(s.blank_lead_s)
-        k_set = s.n(s.point_settle_s) if s.blank_between_points else 0
-        jump, dist = self._jump, self._dist
-        settle = self._settle(dist)
-        cur = self.start_um.copy()
+        n_lead = s.lead_samples
+        if n_lead:
+            yield np.repeat(self.start_um[None], n_lead, 0), np.ones(n_lead, bool)
+        jump_next = np.r_[self._jump[1:], True]
         g = 0
         for b in self._blocks:
-            for r in range(len(b)):
-                a, e = int(b.off[r]), int(b.off[r + 1])
-                pts, ns = b.pts[a:e], b.ns[a:e]
-                if jump[g]:
-                    if n_lead:
-                        yield np.repeat(cur[None], n_lead, 0), np.ones(n_lead, bool)
-                    yield np.repeat(pts[:1], int(settle[g]), 0), np.ones(int(settle[g]), bool)
-                if k_set > 0:
-                    reps = np.empty(2 * len(ns), np.int64)
-                    reps[0::2], reps[1::2] = k_set, ns
-                    p2 = np.repeat(pts, 2, axis=0)
-                    bl = np.tile([True, False], len(ns))
-                    yield np.repeat(p2, reps, axis=0), np.repeat(bl, reps)
-                else:
-                    yield np.repeat(pts, ns, axis=0), np.zeros(int(ns.sum()), bool)
-                cur = pts[-1]
-                g += 1
-        cur = np.asarray(cur, float).copy()
-        if n_lead:
-            yield np.repeat(cur[None], n_lead, 0), np.ones(n_lead, bool)
+            size = np.add.reduceat(b.ns, b.off[:-1]) + self._wait[g:g + len(b)] + n_lead
+            cum = np.cumsum(size)
+            cuts = np.unique(np.searchsorted(cum, np.arange(PIECE_SAMPLES, int(cum[-1]), PIECE_SAMPLES)) + 1)
+            for r0, r1 in zip(np.r_[0, cuts], np.r_[cuts, len(b)]):
+                if r1 > r0:
+                    w = slice(g + int(r0), g + int(r1))
+                    yield self._expand(b, int(r0), int(r1), self._jump[w], self._wait[w], jump_next[w])
+            g += len(b)
         if s.park_um is not None:
             yield np.repeat(np.asarray(s.park_um, float)[None], s.park_samples, 0), np.ones(s.park_samples, bool)
+
+    def _expand(self, b: _Block, r0: int, r1: int, jump, wait, jump_next) -> tuple:
+        """The samples of the runs ``r0:r1``, each: the wait at its start (*wait* samples where it is jumped
+        to, the run-in last), its points, the blanked hold at its end (before a jump; the run-out first).
+        Written as rows – a position held for some samples – then repeated."""
+        s = self.settings
+        n_lead = s.lead_samples
+        k_set = s.n(s.point_settle_s) if s.blank_between_points else 0
+        a, e = b.off[r0:r1], b.off[r0 + 1:r1 + 1]
+        p0, p1, ns0, ns1 = b.pts[a], b.pts[e - 1], b.ns[a], b.ns[e - 1]
+        s0, s1 = self._end_steps(b, r0, r1)
+        k0 = self._steps_in_range(p0, -s0, s.run_in_samples, ns0)
+        k1 = self._steps_in_range(p1, s1, s.run_out_samples, ns1)
+        per = 2 if k_set else 1  # rows per point
+        n_in = np.where(jump, np.maximum(k0, 1), 0)
+        n_pt = (e - a) * per
+        n_out = np.where(jump_next, np.maximum(k1, 1), 0)
+        n_row = n_in + n_pt + n_out
+        start = np.cumsum(n_row) - n_row
+        rows = int(n_row.sum())
+        pos, cnt, blank = np.empty((rows, 2)), np.empty(rows, np.int64), np.ones(rows, bool)
+        seg, j = _seg_index(n_in)  # the jump lands on the run-in's first position and waits there
+        to = start[seg] + j
+        pos[to] = p0[seg] - (k0[seg] - j)[:, None] * s0[seg]
+        cnt[to] = np.where(j == 0, (wait - (n_in - 1) * ns0)[seg], ns0[seg])
+        seg, j = _seg_index(n_pt)
+        to = (start + n_in)[seg] + j
+        src = a[seg] + j // per
+        pos[to] = b.pts[src]
+        exposed = j % per == per - 1
+        cnt[to] = np.where(exposed, b.ns[src], k_set)
+        blank[to] = ~exposed
+        seg, j = _seg_index(n_out)  # the last position held for the rest
+        to = (start + n_in + n_pt)[seg] + j
+        pos[to] = p1[seg] + np.minimum(j + 1, k1[seg])[:, None] * s1[seg]
+        cnt[to] = np.where(j == n_out[seg] - 1, (n_lead - (n_out - 1) * ns1)[seg], ns1[seg])
+        return np.repeat(pos, cnt, axis=0), np.repeat(blank, cnt)
 
     def chunks(self) -> Iterator[OutputChunk]:
         s = self.settings
         cal = self.calibration
-        d = max(0, int(math.ceil(s.blanker_delay_s * s.rate)))
+        d = s.delay_samples
+        late = abs(d)  # d > 0: the blank edges d samples late, d < 0: X / Y
         size = s.chunk_samples
         buf_p: list = []
         buf_b: list = []
         n_buf = 0
-        carry_p = None  # last d positions (XY delayed by d samples)
+        carry_p = None  # the last positions (X / Y late)
+        carry_b = np.ones(late, bool)  # the last blank states (blank late)
+        last = None
+
+        def volts(pts: np.ndarray) -> np.ndarray:
+            v = cal.um_to_volts(pts, check=False)
+            # every point was checked, the run-ins and run-outs are limited: what is left is rounding and the
+            # blanked start / park position – never a reason for the DAQ to stop an exposure
+            return np.clip(v, -cal.v_full_scale, cal.v_full_scale) if self._checked else v
 
         def emit(pts: np.ndarray, bl: np.ndarray) -> OutputChunk:
-            nonlocal carry_p
-            if d:
+            nonlocal carry_p, carry_b, last
+            if d > 0:
+                allb = np.concatenate([carry_b, bl])
+                carry_b, bl = allb[-d:], allb[:-d]
+            elif d < 0:
                 if carry_p is None:
-                    carry_p = np.repeat(pts[:1], d, 0)
+                    carry_p = np.repeat(pts[:1], late, 0)
                 allp = np.vstack([carry_p, pts])
-                carry_p = allp[-d:]
-                pts = allp[:-d]
-            v = cal.um_to_volts(pts, check=False)
+                carry_p, pts = allp[-late:], allp[:-late]
+            last = pts[-1:]
+            v = volts(pts)
             return OutputChunk(v[:, 0], v[:, 1], bl)
 
         for pts, bl in self._raw_pieces():
@@ -710,9 +812,9 @@ class CompiledJob:
                 n_buf -= size
         if n_buf:
             yield emit(np.vstack(buf_p), np.concatenate(buf_b))
-        if d and carry_p is not None:  # flush delayed XY, blanked
-            v = cal.um_to_volts(carry_p, check=False)
-            yield OutputChunk(v[:, 0], v[:, 1], np.ones(d, bool))
+        if d and last is not None:  # what is still late: the rest of X / Y (blanked), of the blank states (held)
+            v = volts(carry_p if d < 0 else np.repeat(last, d, 0))
+            yield OutputChunk(v[:, 0], v[:, 1], np.ones(late, bool) if d < 0 else carry_b)
 
     def preview_arrays(self, max_samples: int = 2_000_000) -> OutputChunk:
         """Whole stream as one chunk (refuses very long jobs)."""

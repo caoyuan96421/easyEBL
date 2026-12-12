@@ -8,6 +8,7 @@ import re
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..beamdelay import DELAY_MODES, beam_delay_us, chosen_us, image_lag_us
 from ..schedule import (BEAMCAL_MODES, CURRENT_MODES, FIXED_STEPS, KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep,
                         BeamCurrentStep, ColumnSetting,
                         Exposure, FieldSetting, Operation, dose_readout, format_duration, written_point)
@@ -248,7 +249,8 @@ class ChipEditor(QtWidgets.QWidget):
         self.w_single = QtWidgets.QWidget()
         fs = QtWidgets.QFormLayout(self.w_single)
         fs.setContentsMargins(0, 0, 0, 0)
-        self.wd_value = _spin(15.0, 4, 60, 4, " mm", 0.01)
+        self.wd_value = _spin(0.0, 0, 60, 4, " mm", 0.01)
+        self.wd_value.setToolTip("the WD in focus on this chip; 0: not set – the schedule does not run")
         self.wd_value.valueChanged.connect(self._wd_typed)
         self.b_set = QtWidgets.QPushButton("Set")
         self.b_set.setToolTip("the WD in focus now (focus on the chip first, the stage Z at Z_cal)")
@@ -329,8 +331,7 @@ class ChipEditor(QtWidgets.QWidget):
             (self.rb_map if h.mode == "map" else self.rb_single).setChecked(True)
             self.w_single.setVisible(h.mode != "map")
             self.w_map.setVisible(h.mode == "map")
-            if h.wd_mm is not None:
-                self.wd_value.setValue(h.wd_mm)
+            self.wd_value.setValue(h.wd_mm or 0.0)  # 0: not set
             self._fill_points()
         finally:
             self._filling = False
@@ -417,8 +418,6 @@ class ChipEditor(QtWidgets.QWidget):
         if h is None or self._filling or h.mode == mode:
             return
         h.mode = mode
-        if mode == "constant" and h.wd_mm is None:
-            self._wd_typed(self.wd_value.value())
         self.refresh()
         self._edited()
 
@@ -426,8 +425,8 @@ class ChipEditor(QtWidgets.QWidget):
         if self.chip is None or self._filling:
             return
         h = self.chip.height
-        h.wd_mm = float(v)
-        if h.z_um is None:  # typed: taken as focused at Z_cal
+        h.wd_mm = float(v) or None  # 0: not set
+        if h.wd_mm is not None and h.z_um is None:  # typed: taken as focused at Z_cal
             h.z_um = self.z_cal(self.chip.name)
         self._info()
         self._edited()
@@ -1401,6 +1400,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self.field_sizes = lambda: []  # [FieldSize] offered in a Field setting's row
         self.confirm = lambda: True  # ask before deleting a Field setting / a chip with Exposures
         self.output_rate = lambda: None  # () -> the DAQ's output rate the exposure streams at (the window sets it)
+        self.delay_cal = lambda: None  # () -> the calibrated beam delay (the window sets it)
         self.measured_map = lambda: None  # () -> the beam current map measured last (the window sets it)
         self._items: list = []  # every _Item, in tree order
         self._fs_combos: list = []
@@ -1475,8 +1475,9 @@ class ScheduleTab(QtWidgets.QWidget):
         dl.addWidget(bb)
         self.settings_dialog = d
         self.b_settings = QtWidgets.QPushButton("Schedule settings…")
-        self.b_settings.setToolTip("Pattern outside the FoV, area fill direction, largest Z move")
-        self.b_settings.clicked.connect(self.settings_dialog.exec)
+        self.b_settings.setToolTip("Pattern outside the FoV, area fill direction, largest Z move, beam delay and image "
+                                   "lag correction")
+        self.b_settings.clicked.connect(lambda: (self._show_delays(), self.settings_dialog.exec()))
         bar.insertWidget(bar.indexOf(self.b_clear_current), self.b_settings)
         self.s_maxz = _spin(2000.0, 1, 50000, 0, " µm", 100)
         self.s_maxz.setToolTip("A stage Z move larger than this (to bring a sample into focus) fails the step: "
@@ -1484,9 +1485,18 @@ class ScheduleTab(QtWidgets.QWidget):
         sf.addRow("Pattern outside the FoV", self.s_policy)
         sf.addRow("Area fill direction", self.s_fill)
         sf.addRow("Largest Z move", self.s_maxz)
+        self.s_delay, self.s_delay_us, self.l_delay = self._delay_row(
+            sf, "Beam delay in exposures", "The beam follows X / Y later than the blanker: the blanker is sent later "
+            "by whole samples, so lines start and end where they should", -50.0)
+        self.s_lag, self.s_lag_us, self.l_lag = self._delay_row(
+            sf, "Lag in images", "The detector signal is late by the beam's and the detector's delay, which shifts an "
+            "image along the scan: the run's images (markers, calibrations) are corrected for it", 0.0)
         self.s_policy.currentIndexChanged.connect(self._settings_edited)
         self.s_fill.currentIndexChanged.connect(self._settings_edited)
         self.s_maxz.valueChanged.connect(self._settings_edited)
+        for c, v in ((self.s_delay, self.s_delay_us), (self.s_lag, self.s_lag_us)):
+            c.currentIndexChanged.connect(self._settings_edited)
+            v.valueChanged.connect(self._settings_edited)
 
         self.b_run = QtWidgets.QPushButton("Run")
         self.b_run.setToolTip("Run the schedule from the first step")
@@ -1537,14 +1547,19 @@ class ScheduleTab(QtWidgets.QWidget):
         self.states = ["pending"] * len(schedule)
         self.messages = {}
         st = schedule.settings
-        self.s_maxz.blockSignals(True)
-        self.s_maxz.setValue(st.max_z_change_um)
-        self.s_maxz.blockSignals(False)
+        for w, val in ((self.s_maxz, st.max_z_change_um), (self.s_delay_us, st.beam_delay_us),
+                       (self.s_lag_us, st.image_lag_us)):
+            w.blockSignals(True)
+            w.setValue(val)
+            w.blockSignals(False)
         for w, val in ((self.s_policy, self.s_policy.findData(st.on_out_of_field)),
-                       (self.s_fill, self.s_fill.findText(st.fill_direction.upper()))):
+                       (self.s_fill, self.s_fill.findText(st.fill_direction.upper())),
+                       (self.s_delay, self.s_delay.findData(st.beam_delay)),
+                       (self.s_lag, self.s_lag.findData(st.image_lag))):
             w.blockSignals(True)
             w.setCurrentIndex(max(0, val))
             w.blockSignals(False)
+        self._show_delays()
         self.refresh(select=schedule.fields[0] if schedule.fields else None)
 
     def set_plans(self, plans) -> None:
@@ -1921,8 +1936,51 @@ class ScheduleTab(QtWidgets.QWidget):
             return
         self.schedule.settings.on_out_of_field = self.s_policy.currentData()
         self.schedule.settings.fill_direction = self.s_fill.currentText().lower()
-        self.schedule.settings.max_z_change_um = float(self.s_maxz.value())
+        st = self.schedule.settings
+        st.max_z_change_um = float(self.s_maxz.value())
+        st.beam_delay, st.beam_delay_us = self.s_delay.currentData(), float(self.s_delay_us.value())
+        st.image_lag, st.image_lag_us = self.s_lag.currentData(), float(self.s_lag_us.value())
+        self._show_delays()
         self.changed.emit()
+
+    def _delay_row(self, form, label: str, tip: str, lo: float) -> tuple:
+        """(choice, typed value, what it comes to) of one delay correction, as a row of *form*."""
+        c = QtWidgets.QComboBox()
+        for k, t in DELAY_MODES.items():
+            c.addItem(t, k)
+        v = _spin(0.0, lo, 100.0, 2, " µs", 0.5)
+        info = QtWidgets.QLabel()
+        info.setStyleSheet("color:#9aa")
+        for w in (c, v, info):
+            w.setToolTip(tip)
+        box = QtWidgets.QHBoxLayout()
+        for w in (c, v, info):
+            box.addWidget(w)
+        box.addStretch(1)
+        form.addRow(label, box)
+        return c, v, info
+
+    def _show_delays(self) -> None:
+        """What the two corrections come to now."""
+        cal = self.delay_cal()
+        missing = "never calibrated: no correction (Calibration → Beam delay…)"
+        for c, v, info, value in ((self.s_delay, self.s_delay_us, self.l_delay, beam_delay_us(cal)),
+                                  (self.s_lag, self.s_lag_us, self.l_lag, image_lag_us(cal))):
+            mode = c.currentData()
+            v.setVisible(mode == "typed")
+            info.setStyleSheet("color:#fb4" if mode == "calibrated" and not cal else "color:#9aa")
+            if mode == "off":
+                info.setText("")
+            elif mode == "calibrated" and not cal:
+                info.setText(missing)
+            else:
+                us = chosen_us(mode, v.value(), value)
+                text = f"{us:.2f} µs" if mode == "calibrated" else ""
+                rate = self.output_rate() if c is self.s_delay else None
+                if rate:
+                    n = round(us * 1e-6 * rate)
+                    text += (" → " if text else "") + f"{n} samples ({n / rate * 1e6:.3g} µs)"
+                info.setText(text)
 
     # ---------------------------------------------------------------- edits
     def _edited(self, select) -> None:

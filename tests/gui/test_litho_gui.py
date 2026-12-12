@@ -311,9 +311,10 @@ def test_editor_types_chips_and_warnings(win, demo):
     assert len(win.schedule.fields) == 2 and win.schedule.fields[1].field_size == "500 µm"
     assert [o.TYPE for o in win.schedule][5:] == ["column", "beam_calibration", "beam_current"]
     assert tab.selected_obj() is win.schedule.fields[1] and tab.b_del.isEnabled()
-    tab.add_menu.actions()[1].trigger()  # Chip: in the selected Field setting, at the stage, in focus at its WD
+    tab.add_menu.actions()[1].trigger()  # Chip: in the selected Field setting, at the stage, its WD not set
     c = win.schedule.fields[1].chips[0]
-    assert c.name == "Chip 1" and c.origin == ORIGIN and c.height.wd_mm == 24.0 and c.height.z_um == 24000.0
+    assert c.name == "Chip 1" and c.origin == ORIGIN and c.height.wd_mm is None
+    assert tab.chip_editor.wd_value.value() == 0.0 and tab.chip_editor.wd_value.text() == "0.0000 mm"
     assert tab.selected_obj() is c and not tab.chip_editor.isHidden() and tab.editor.isHidden()
     tab.add_menu.actions()[2].trigger()  # Exposure: on it
     assert win.schedule.exposures[-1].chip == "Chip 1" and [it.kind for it in tab._items] == [
@@ -365,7 +366,7 @@ def test_menu_bar(win):
     cal = [a.text() for a in win.menuBar().actions()[2].menu().actions() if a.text()]
     assert cal == ["Run the selected Field setting's steps only (field size, beam setting, beam calibration, beam "
                    "current)", "Field calibration…",
-                   "Field sizes…", "Forget the beam calibration of this field size",
+                   "Field sizes…", "Beam delay…", "Forget the beam calibration of this field size",
                    "Forget the field calibration of this field size"]
     step = [a.text() for a in win.menuBar().actions()[1].menu().actions() if a.text()]
     assert "Add Beam calibration" not in step and "Add Chip" in step and "Add Field setting" in step
@@ -586,6 +587,27 @@ def test_a_run_sets_the_schedules_field_size(win, demo, monkeypatch):
     # a chip height recorded at another Z than Z_cal: no run problem
     _set_height(win, "Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC + 40.0))
     assert not any("chip Demo chip" in p for p in win.run_problems())
+
+
+def test_a_run_is_refused_while_a_chip_has_no_wd(win, demo):
+    """A new chip's WD is 0 (not the field size's nominal WD): forgotten, nothing starts."""
+    assert win.open_schedule(demo["schedule"])
+    tab, ce = win.tab_schedule, win.tab_schedule.chip_editor
+    chip = win.schedule.chip("Demo chip")
+    tab.select(chip)
+    ce.wd_value.setValue(0.0)
+    assert chip.height.wd_mm is None and tab.item_of(chip).text(1) == "No focus (WD) set"
+    assert "chip Demo chip: no focus (WD) set" in win.run_problems()
+    assert not win.run(0, confirm=False) and win.runner is None and not win.hw.calls
+    ce.wd_value.setValue(2.0)
+    assert any("2 mm is outside 4–60 mm" in p for p in win.run_problems())
+    ce.wd_value.setValue(11.2)
+    assert chip.height.wd_mm == 11.2 and not any("Demo chip" in p for p in win.run_problems())
+    # a map without points switched to Single height: still not set, whatever the box showed for another chip
+    chip.height = ChipHeight("map")
+    ce.refresh()
+    ce.rb_single.setChecked(True)
+    assert chip.height.wd_mm is None and ce.wd_value.value() == 0.0
 
 
 def test_the_field_calibration_dialog(win, qtbot, monkeypatch):
@@ -1697,6 +1719,88 @@ def test_an_exposure_holds_the_daq_with_the_sem_on_external_scan(ui):
     assert h.external_control is not True and ui.backend.manager.lease is None
 
 
+def test_delay_corrections_in_the_schedule_settings(win, tmp_path):
+    tab, st = win.tab_schedule, win.schedule.settings
+    assert (st.beam_delay, st.image_lag) == ("calibrated", "calibrated")  # the default
+    tab._show_delays()
+    assert "never calibrated" in tab.l_delay.text() and "never calibrated" in tab.l_lag.text()
+    tab.s_delay.setCurrentIndex(tab.s_delay.findData("typed"))
+    tab.s_delay_us.setValue(2.5)
+    tab.s_lag.setCurrentIndex(tab.s_lag.findData("off"))
+    assert (st.beam_delay, st.beam_delay_us, st.image_lag) == ("typed", 2.5, "off")
+    assert not tab.s_delay_us.isHidden() and tab.s_lag_us.isHidden() and tab.l_lag.text() == ""
+    back = Schedule.load(win.schedule.save(str(tmp_path / "s.ebls.json")))
+    tab.set_schedule(Schedule())
+    assert tab.s_delay.currentData() == tab.s_lag.currentData() == "calibrated"
+    tab.set_schedule(back)
+    assert tab.s_delay.currentData() == "typed" and tab.s_delay_us.value() == 2.5 and tab.s_lag.currentData() == "off"
+
+
+def test_beam_delay_measured_and_saved(ui, qtbot, tmp_path):
+    """Calibration → Beam delay…: measured on the pattern under the beam (the SEM at Slow 2), saved on Save only;
+    Abort and a missing pattern end it with the beam blanked and the DAQ free."""
+    from easyebl.hal.simulated import FunctionSample
+    from easyebl.litho.beamdelay import beam_delay_us, image_lag_us
+
+    w = ui.open("litho")
+    w.ask_on_close = False
+    be = ui.backend.manager.backend
+    be.params.stage_offset, be.params.sample_period_um, be.params.beam_blur = None, 0.0, None
+    be.params.lag_tau_s, be.params.video_delay_s = 10e-6, 2e-6
+    be.sample = FunctionSample(lambda x, y: 0.3 + 0.4 * (np.cos(2 * np.pi * (x + 0.03 * y))
+                                                         * np.cos(2 * np.pi * (y - 0.03 * x)) > 0))
+    w.a_beamdelay.trigger()
+    d = w.beamdelay_window
+    assert d.isVisible() and "never" in d.stored.text() and not d.b_save.isEnabled() and not d.b_abort.isVisible()
+    d.b_measure.click()
+    assert d.measuring and w._running_ui and not w.measure_beam_delay()  # one at a time
+    qtbot.waitUntil(lambda: not d.measuring, timeout=60000)
+    assert d.result is not None, d.step.text()
+    assert d.result.delay_us == pytest.approx(9.0, abs=0.5), d.step.text()  # (the simulator's discrete lag)
+    assert ui.backend.microscope.sem.state["scan"] == "2"
+    assert not w._running() and not w._running_ui and w.settings.beam_delay_measured is None
+    assert ui.backend.manager.lease is None and ui.backend.manager.beam_state.blank
+    shot = os.environ.get("EASYEBL_SHOTS")
+    if shot:
+        d.grab().save(os.path.join(shot, "beam_delay.png"))
+    d.b_save.click()
+    kept = LithoSettings.load(w.settings.path).beam_delay_measured
+    assert beam_delay_us(kept) == pytest.approx(d.result.delay_us) and not d.b_save.isEnabled()
+    assert image_lag_us(kept) == pytest.approx(d.result.delay_us + 2, abs=0.2)  # + the detector, not the converter
+    assert "never" not in d.stored.text()
+    # the schedule settings use it
+    tab = w.tab_schedule
+    tab._show_delays()
+    n = round(beam_delay_us(kept) / 2)
+    assert f"→ {n} samples ({2 * n} µs)" in tab.l_delay.text() and tab.l_lag.text() == f"{image_lag_us(kept):.2f} µs"
+    if shot:
+        tab.s_lag.setCurrentIndex(tab.s_lag.findData("typed"))
+        tab.settings_dialog.show()
+        qtbot.wait(100)
+        tab.settings_dialog.grab().save(os.path.join(shot, "schedule_settings.png"))
+        tab.settings_dialog.hide()
+        tab.s_lag.setCurrentIndex(0)
+    # a run's images: corrected, then the SEM window's own setting again
+    eng = w.hw.engine
+    eng.update(lag_comp_s=1e-6)
+    w.hw.set_image_lag(7.3)
+    w.hw.set_image_lag(7.3)
+    assert eng.config.lag_comp_s == pytest.approx(7.3e-6)
+    w.hw.set_image_lag(None)
+    assert eng.config.lag_comp_s == pytest.approx(1e-6)
+    w.hw.set_image_lag(None)
+    be.sample = FunctionSample(lambda x, y: 0.5 + 0 * x)
+    d.b_measure.click()
+    qtbot.waitUntil(lambda: not d.measuring, timeout=60000)
+    assert "no pattern" in d.step.text() and w.settings.beam_delay_measured == kept
+    be.params.realtime = True
+    d.b_measure.click()
+    qtbot.wait(300)
+    d.b_abort.click()
+    qtbot.waitUntil(lambda: not d.measuring, timeout=20000)
+    assert "aborted" in d.step.text() and not w._running_ui and ui.backend.manager.lease is None
+
+
 def test_field_calibration_in_the_program(ui, qtbot):
     """BackendHardware on the simulators: real stage moves, SEM captures and the simulated image following
     the stage – the standalone field calibration finds the simulators' hidden map (an identity beam calibration:
@@ -1717,7 +1821,7 @@ def test_field_calibration_in_the_program(ui, qtbot):
     qtbot.waitUntil(lambda: w.runner is None, timeout=30000)
     assert w.calibration is not None, w.log_box.toPlainText()
     assert np.allclose(w.calibration.stage_to_beam, np.asarray(SIM_STAGE_TO_BEAM), atol=5e-3)
-    assert mic.stage.positions["X"] == pytest.approx(300.0, abs=0.5)
+    assert mic.stage.positions["X"] == pytest.approx(300.0, abs=1.0)  # (a move ends within 1 µm)
     assert LithoSettings.load(w.settings.path).fieldcal("t") is not None  # kept for the field size
 
 
@@ -1732,6 +1836,127 @@ def test_sem_center_with_stage_in_the_program(ui, qtbot):
     sem.center_with_stage(c[0] + 4.0, c[1] - 3.0)  # behind the modal stage dialog, which closes itself
     assert st.positions["X"] == pytest.approx(x0 - 4.0, abs=1.0)  # (a move ends within 1 µm)
     assert st.positions["Y"] == pytest.approx(y0 - 3.0, abs=1.0)
+
+
+def test_a_click_on_an_image_of_another_magnification_does_not_move(ui, qtbot):
+    """The magnification turned on the SEM itself and not polled yet: Center with stage / beam read it before
+    they move – the image's µm are not those of the sample."""
+    sem, b = ui.open("sem"), ui.backend.microscope
+    b.sem.set_polling(False)
+    b.sem.refresh(("MAG", "ROTATION")).result(30)
+    sem.engine.single()
+    qtbot.waitUntil(lambda: sem.view.frame() is not None and sem.view.frame().complete, timeout=30000)
+    said = []
+    sem.notify = said.append
+    b.stage.refresh(("X", "Y")).result(30)
+    before, mag = dict(b.stage.positions), b.sem.magnification()
+    dev = ui.backend.microscope.link.session.sem
+    dev.set_magnification(800 if mag != 800 else 1200)  # past easyEBL's own reading
+    assert b.sem.magnification() == mag
+    c = sem.engine.config.center_um
+    sem.center_with_stage(c[0] + 4.0, c[1] - 3.0)
+    assert b.stage.positions == before and "magnification is ×800, it has changed" in said[-1]
+    c = sem.engine.config.center_um
+    sem._center_at(c[0] + 4.0, c[1])
+    assert sem.engine.config.center_um == c and "not moved" in said[-1]
+    sem.view.clear()
+    sem.engine.single()  # scanned again: it moves, and says by how much
+    qtbot.waitUntil(lambda: sem.view.frame() is not None and sem.view.frame().complete, timeout=30000)
+    sem.center_with_stage(c[0] + 4.0, c[1] - 3.0)
+    assert "asked for" in said[-1] and b.stage.positions["X"] != before["X"]
+    b.sem.set_polling(True)
+
+
+@pytest.mark.parametrize("what", ["stage", "rotation"])
+def test_a_click_on_an_image_taken_elsewhere_does_not_move(ui, qtbot, what):
+    """The stage moved, or the scan rotation turned on the SEM, since the last completed scan."""
+    sem, b = ui.open("sem"), ui.backend.microscope
+    b.sem.refresh(("MAG", "ROTATION")).result(30)
+    b.stage.refresh(("X", "Y")).result(30)
+    said = []
+    sem.notify = said.append
+
+    def scan():
+        last = sem._last_seq
+        sem.engine.single()
+        qtbot.waitUntil(lambda: sem._last_seq != last and sem.view.frame().complete, timeout=30000)
+
+    sem.engine.update(width_um=0.5 * sem.engine.calibration.field_size_um)  # room for a beam shift
+    scan()
+    if what == "stage":
+        b.stage.move({"X": 40.0}, relative=True).result(60)
+    else:
+        b.link.session.sem.command("ROTATION 5")
+        b.link.session.sem.command("ROTATION ON")
+    c, before = sem.engine.config.center_um, dict(b.stage.positions)
+    for click in (sem.center_with_stage, sem._center_at):
+        click(c[0] + 4.0, c[1] - 3.0)
+        assert {"stage": "the stage has moved by (+", "rotation": "the scan rotation has changed"}[what] in said[-1]
+    assert sem.engine.config.center_um == c
+    assert b.stage.positions["X"] == pytest.approx(before["X"], abs=0.5)
+    scan()
+    sem._center_at(c[0] + 4.0, c[1] - 3.0)
+    assert sem.engine.config.center_um == pytest.approx((c[0] + 4.0, c[1] - 3.0))
+
+
+def test_the_wd_on_the_calibration_sample_is_noted(win, monkeypatch):
+    p, st, hw = win.settings.calibration, win.settings, win.hw
+    saves = []
+    monkeypatch.setattr(win, "_save_settings_quietly", lambda: saves.append(st.grid_focus))
+    st.grid_focus = None
+
+    def at(dx, wd, z=ZC):
+        hw.readback, hw.wd, hw.z = np.array([p.x + dx, p.y]), wd, z
+        win._tick()
+        return st.grid_focus
+
+    assert at(3100.0, 11.2) is None  # not on the sample
+    assert at(2900.0, 11.9) == {"wd_mm": 11.9, "z_um": ZC} and at(0.0, 11.95, ZC - 50)["z_um"] == ZC - 50
+    assert not saves
+    assert at(5000.0, 11.1)["wd_mm"] == 11.95 and saves == [st.grid_focus]  # left: written once, kept
+    monkeypatch.setattr(hw, "stage_busy", lambda: True, raising=False)
+    assert at(0.0, 11.1)["wd_mm"] == 11.95  # passing by
+    monkeypatch.setattr(hw, "stage_busy", lambda: False)
+    # a run leaves a chip's WD there: not a focus on the sample, until it is changed
+    monkeypatch.setattr(win, "_running", lambda: True)
+    assert at(0.0, 11.3)["wd_mm"] == 11.95
+    win._on_event("grid_focus", {"focus": {"wd_mm": 11.97, "z_um": ZC}})
+    monkeypatch.setattr(win, "_running", lambda: False)
+    assert at(0.0, 11.3)["wd_mm"] == 11.97 and at(0.0, 11.3)["wd_mm"] == 11.97
+    assert at(0.0, 11.96)["wd_mm"] == 11.96
+    assert win._make_runner().grid_focus == st.grid_focus
+    assert LithoSettings.load(st.save(str(st.path) + ".x")).grid_focus == st.grid_focus
+
+
+def test_center_with_stage_uses_the_calibration_of_the_magnification_now(win):
+    from easyebl.litho.coords import S3000_AXES
+    from easyebl.litho.fieldcal import Condition, FieldCalResult
+
+    sizes = {f.name: f for f in win.settings.field_sizes}
+    for name, mrad in (("250 µm", 10.0), ("500 µm", 30.0)):
+        win.settings.fieldcals[name] = FieldCalResult.typed_rotation(
+            mrad, win.axes, Condition(float(sizes[name].magnification), None, None, name), 100.0)
+    win.settings.beamcals.clear()
+    win.schedule.field_size = "250 µm"
+
+    def turn(m):  # mrad of the move against the stage axes
+        r = np.linalg.inv(m) @ np.linalg.inv(S3000_AXES.matrix)
+        return 1e3 * np.arctan2(r[1, 0], r[0, 0])
+
+    win.hw.rotation = sizes["250 µm"].rotation_deg
+    win.hw.mag = 500
+    m = win._stage_move_map()
+    assert turn(m) == pytest.approx(10.0, abs=0.01)
+    win.hw.mag = 250  # the column is at another field size than the schedule's
+    assert turn(win._stage_move_map()) == pytest.approx(30.0, abs=0.01)
+    win.hw.mag = 200  # none has it: the closest
+    assert turn(win._stage_move_map()) == pytest.approx(30.0, abs=0.01)
+    # the scan rotation is not the field size's: positive turns the field rotation negative
+    ref, deg = sizes["250 µm"].rotation_deg, 1e3 * np.radians(1.0)
+    win.hw.mag = 500
+    for d in (4, -3):
+        win.hw.rotation = (ref + d) % 360
+        assert turn(win._stage_move_map()) == pytest.approx(10.0 - d * deg, abs=0.01)
 
 
 def test_focus_prompt_in_the_program(ui, qtbot):
