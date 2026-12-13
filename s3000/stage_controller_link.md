@@ -150,8 +150,7 @@ controller 2). Times are seconds from opening the port.
 ## Reading during a move (2026-12-10, COM7)
 
 Z 27 000 → 26 700 µm and back, then X +500 µm and back. After C0, the PC sent R3 / R3 / R1 to
-all three controllers back to back until the move's completion event
-(`logs/com7_pollmove.log`):
+all three controllers back to back until the move's completion event:
 
 * **Every read was answered during the move**, also on the moving controller, and the moving
   axis read its live position (Z `093212` → `093155` → `091A4A` → done at `0917E8`; X `1CD8D2` →
@@ -193,7 +192,7 @@ and unframes the lines and matches answers by letter; the stage has its own `Mic
 (worker, queue, poller, state, Resync, failure log), polls X/Y, Z/T and R back to back also during
 moves, tries a read with no answer again after 10 s (three tries), and sends the start-up settings
 (`10O2 1`, R soft limits ±720°, trackball gain and speed) when it connects.  Checked on COM7 the same
-day (`logs/hw_stage_link.log`): start-up accepted, a poll round ≈ 0.5 s, live positions during Z / X
+day: start-up accepted, a poll round ≈ 0.5 s, live positions during Z / X
 moves, the X approach from below, STOP mid-move in 0.45 s, no late answers.
 
-The capture logs are in `logs/com6_sniff.log` and `logs/com7_probe.log` and `logs/com7_move.log` (not committed). The test scripts are not kept.
+The capture logs and the test scripts are not kept.
