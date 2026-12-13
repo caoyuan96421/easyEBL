@@ -6,6 +6,11 @@
   at 20 kV was shown as 18 mm). Reading and setting the WD, the auto focus steps and the focus tolerance of the
   beam calibration use the voltage. Nothing changes at 30 kV.
   **Focus and *Set* again every chip focus (WD) that was recorded below 30 kV with an older version.**
+- Windows: `install.bat` checks Python, makes `.venv`, installs what is missing and puts an easyEBL shortcut on the
+  Desktop. The program is now `easyebl.exe`, without a console window; its messages go to
+  `%APPDATA%\easyEBL\easyebl.log`.
+- SEM images are saved in your Pictures folder (before: `captures` in the folder easyEBL was started from); EDS and
+  Lithography file dialogs start in Documents until you choose a folder.
 - Fixed: below 30 kV the auto focus could not go to the coarse focus values needed there.
 
 ## 0.9.5 (2026-12-12)

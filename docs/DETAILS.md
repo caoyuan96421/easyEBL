@@ -803,7 +803,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 ### Known bugs and traps (proven in this version's code)
 
 1. *(Fixed after 0.9.5.)* **Focus tolerance fixed at 2 µm**: the depth of focus and the fine-focus step were never found (a wrong import in `module/hardware.py`). They are used now, with 2 µm as the smallest tolerance.
-2. **Older version-7 files change steps silently.** `Operation.from_dict` drops unknown keys; `reuse`, `skip`, `map_current`, `use_saved_map` are not converted to `mode` although the version number is the same. The shipped `examples/litho/dummy_demo.ebls.json` (`"skip": true`, typed 100 pA) opens as *Measure at centre*; "reuse" opens as *Measure*. After opening an older file check both steps and save. `python -m easyebl.litho.demo` writes the demo files anew.
+2. **Older version-7 files change steps silently.** `Operation.from_dict` drops unknown keys; `reuse`, `skip`, `map_current`, `use_saved_map` are not converted to `mode` although the version number is the same. `"skip": true` opens as *Measure at centre*; "reuse" opens as *Measure*. After opening an older file check both steps and save. `python -m easyebl.litho.demo` writes the demo files anew.
 3. **Abort during a stage move ends as failed.** `BackendHardware.move_stage` raises `CancelledError`; `_guard` treats it as an error which the abort answers; final state `failed`, message `step {n}: CancelledError: stopped`.
 4. **After an aborted run, stage moves from the Lithography window stop by themselves.** `GuiBridge.cancelled` is set by Abort and cleared only by the next `run` / `run_field_calibration`; until then *Move stage…*, *Go to* and *Go to the selected step's first field* call `StageControl.stop` ≈ 0.1 s after starting: `ERROR stage move: CancelledError: …`. Workaround: move from the Microscope's Stage tab, or restart the window; a started run clears it.
 5. **Run from selected refused with Beam calibration Off.** `LithoWindow.run_problems` wants a stored beam calibration; `ScheduleRunner._resume_column` would use the identity. Workaround: run from the Field setting, or type sx = 1, sy = 1, shear = 0 in Field sizes….
@@ -840,7 +840,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | Refused: "no field calibration for field size …" | none for that name and magnification | Field calibration…, or type the rotation in Field sizes… |
 | Run from selected refused: "no beam calibration for … run its Field setting first" | nothing stored, or mode Off (bug 5) | run from the Field setting; or type 1 / 1 / 0 |
 | "no beam current measured yet …" | run from an Exposure in a new session or after Clear Measured Current | Ctrl+K first, or *Use typed value* |
-| "schedule file version 3 is not supported …" | old format (e.g. the shipped `multifield demo2.ebls.json`) | build it again; there is no converter |
+| "schedule file version 3 is not supported …" | old format | build it again; there is no converter |
 | An old schedule suddenly measures grid and current | bug 2 | set both modes, save |
 | Stage goes to X 0, Y 0 | Faraday cup or calibration sample never set (bug 7) | set both in the Microscope's Stage tab |
 | Faraday cup not found | wrong position, cup not fully in view, low contrast | check the position, *Image width*, contrast; or click the centre |
@@ -1423,7 +1423,7 @@ Option errors (`ValueError`): "`rate must be positive`", "`latency must be betwe
 
 ### Export, metadata, recording
 
-`export.py:save_frame`. Captures are saved automatically to `<working directory>/captures`, stem `sem_YYYYmmdd_HHMMSS`. Folder and formats (Advanced… → Saving) last for the session only.
+`export.py:save_frame`. Captures are saved automatically to the user's Pictures folder (`gui/folders.py:pictures_dir`), stem `sem_YYYYmmdd_HHMMSS`. Folder and formats (Advanced… → Saving) last for the session only.
 
 | File | Content |
 |---|---|
@@ -1723,7 +1723,9 @@ Quick facts:
 
 | File | Contents |
 |---|---|
-| `easyebl/__main__.py` | `python -m easyebl` → `easyebl.app.main` |
+| `easyebl/__main__.py` | `python -m easyebl` → `easyebl.app.main` (messages in the console) |
+| `easyebl/launch.py` | `easyebl.exe` (pip GUI program, no console) → `easyebl.app.main`; prints and crash tracebacks to `%APPDATA%\easyEBL\easyebl.log` |
+| `install.bat`, `tools/install.py` | Windows installer: Python check, `.venv`, missing packages, `easyebl.exe`, Desktop shortcut |
 | `app/__init__.py` | `main`, `_parser`, `instance_name`, `_send_to_running`, `_listen`, `SUBSYSTEM_KEYS` |
 | `app/config.py` | `SystemConfig`, `DAQSection`, `EDSSection`, `MicroscopeSection`, `PicoammeterSection`, `ScanMonitorSection`, `default_config_path` (no Qt) |
 | `app/backend.py` | `SystemBackend`, `ComponentStatus`, `COMPONENTS`, `couple_sim_stage`, `SIM_STAGE_TO_BEAM` (no Qt) |
@@ -2797,7 +2799,7 @@ ASCII `CMD=VAL;`. The driver enforces no limits; the DP5 rejects with `BAD_PARAM
 - From xraydb (Elam, Ravel & Sieber 2002): Z 1–94, lines 0.1–30 keV, subshells K, L1–L3, M1–M5; attenuation per line and on a 700-point grid 0.05–40 keV.
 - `lines(element, family, beam_kv)` keeps lines with edge < beam energy; `weight` is relative to the family's strongest line; `lines_near(E, tol)` lists candidates.
 - Errors: `unknown element '…'`, `Z=… outside 1…94`, `negative mass fraction`, `empty composition`, `unknown window '…'` (all `ValueError`).
-- Regenerate: `pip install xraydb`, then `python tools/gen_xray_data.py` (the only file in `tools/`).
+- Regenerate: `pip install xraydb`, then `python tools/gen_xray_data.py` (a developer tool).
 
 ### Files
 

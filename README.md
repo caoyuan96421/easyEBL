@@ -46,13 +46,25 @@ Read it online at <https://caoyuan96421.github.io/easyEBL/>, or here:
 
 ## Install
 
-Python 3.10 or newer.
+**Windows**: get the source (`git clone`, or *Code → Download ZIP* on GitHub) into the folder where it is to stay, and
+double-click **`install.bat`** there.  It
+
+1. checks for 64-bit Python 3.10 or newer (if there is none it says where to get it);
+2. makes the virtual environment `.venv` when it is missing;
+3. installs the packages that are missing;
+4. installs easyEBL with its program, `easyebl.exe`;
+5. puts an **easyEBL** shortcut on the Desktop.
+
+What is there already is left alone, so run it again after an update, to repair the installation, or after moving the
+folder.
+
+By hand, or on another system:
 
 ```bash
 python -m venv .venv
 .venv\Scripts\activate            # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
-pip install -e .                   # the easyebl package and the `easyebl` command
+pip install -e .                   # the easyebl package and the `easyebl` program
 ```
 
 `requirements.txt` lists every prerequisite (numpy, scipy, PySide6, pyqtgraph, gdstk, nidaqmx,
@@ -62,14 +74,19 @@ a libusb/WinUSB driver.
 
 ## Running
 
-There is one program:
+Double-click the **easyEBL** shortcut on the Desktop, or start the program from a terminal (with `.venv` activated):
 
 ```bash
 easyebl                  # the hardware configured in Hardware → Configure… (saved per user)
 easyebl --sim            # this session on simulators only (the saved configuration is kept)
 easyebl --open litho     # bring this forward: sem, eds, litho (tabs) or microscope (side bar)
-python -m easyebl        # the same as easyebl
+python -m easyebl        # the same program, with its messages in the terminal
 ```
+
+**Files**: images go to your **Pictures** folder and other files to **Documents** until you choose another folder.
+Settings and logs are in `%APPDATA%\easyEBL`: `easyebl.exe` has no console, so what it would print there goes to
+`easyebl.log` (an error that ends the program is also shown in a message box), and the records of lost serial
+connections to `linklogs`.  Nothing is written into the program's own folder.
 
 While it starts, a **splash screen** shows the easyEBL logo and, in a line at the bottom, each step:
 the DAQ, the EDS, the microscope and the picoammeter as they are opened (with the device from the

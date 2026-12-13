@@ -26,6 +26,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
 from ... import xray
+from ...gui.folders import documents_dir, pictures_dir
 from .. import analysis as A
 from ..controller import EDSController
 from ..datamanager import LINE, MAP, SPECTRUM, DataItem, DataManager, default_filename, flatten
@@ -2011,13 +2012,14 @@ class EDSWindow(QtWidgets.QMainWindow):
         self._fill_speeds()  # the shaping may have been changed by hand
 
     # ================================================================ files
-    def _folder(self):
-        return self.settings.save_folder or os.getcwd()
+    def _folder(self, images: bool = False):
+        """Where file dialogs start: the folder used last, else Documents (*images*: Pictures)."""
+        return self.settings.save_folder or (pictures_dir() if images else documents_dir())
 
     def export_maps(self):
         if not self._maps:
             return
-        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export maps to", self._folder())
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export maps to", self._folder(images=True))
         if not folder:
             return
         from ...imaging.export import write_png
@@ -2049,7 +2051,7 @@ class EDSWindow(QtWidgets.QMainWindow):
         if self.image is None:
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save electron image",
-                                                        os.path.join(self._folder(), "electron.png"),
+                                                        os.path.join(self._folder(images=True), "electron.png"),
                                                         "PNG (*.png);;NumPy (*.npy)")
         if not path:
             return

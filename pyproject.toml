@@ -20,8 +20,9 @@ picoammeter = ["pyvisa>=1.13"]
 test = ["pytest>=7", "pytest-qt>=4", "gdstk>=0.9", "PySide6>=6.5", "pyqtgraph>=0.13"]
 all = ["gdstk>=0.9", "PySide6>=6.5", "pyqtgraph>=0.13", "nidaqmx>=0.9", "pyusb>=1.2", "libusb-package>=1.0", "pyserial>=3.5", "pyvisa>=1.13"]
 
-[project.scripts]
-easyebl = "easyebl.app:main"
+# a program without a console window: .venv/Scripts/easyebl.exe (in a console: python -m easyebl)
+[project.gui-scripts]
+easyebl = "easyebl.launch:main"
 
 [tool.setuptools.packages.find]
 include = ["easyebl*"]

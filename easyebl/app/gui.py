@@ -36,10 +36,14 @@ SUBSYSTEMS = (
 _BY_KEY = {s.key: s for s in SUBSYSTEMS}
 
 
+#: the sizes drawn (px); the larger ones for the Desktop shortcut (tools/install.py)
+ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+
+
 def make_icon(state: str | None = None) -> QtGui.QIcon:
     """The easyEBL icon: an electron-beam spot; a small status dot in one corner."""
     icon = QtGui.QIcon()
-    for size in (16, 24, 32, 48, 64):
+    for size in ICON_SIZES:
         pm = QtGui.QPixmap(size, size)
         pm.fill(QtCore.Qt.transparent)
         p = QtGui.QPainter(pm)

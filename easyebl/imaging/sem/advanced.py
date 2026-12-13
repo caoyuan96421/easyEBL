@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtWidgets
 
+from ...gui.folders import pictures_dir
 from ..engine import SCAN_SPEEDS, ImagingEngine, valid_rates
 from .display import format_length
 
@@ -18,9 +19,9 @@ __all__ = ["AdvancedDialog", "SaveSettings"]
 class SaveSettings:
     """Where/how captures are saved (owned by the main window)."""
 
-    def __init__(self, folder: str = "captures", auto_save: bool = True, formats=("tif", "png", "json"),
+    def __init__(self, folder: str | None = None, auto_save: bool = True, formats=("tif", "png", "json"),
                  data_bar: bool = True):
-        self.folder = folder
+        self.folder = folder or pictures_dir()  # the user's Pictures
         self.auto_save = auto_save
         self.formats = tuple(formats)
         self.data_bar = data_bar
@@ -388,7 +389,7 @@ class AdvancedDialog(QtWidgets.QDialog):
                 ai_latency_samples=self.ai_lat.value(),
             )
             s = self.save
-            s.folder = self.folder.text().strip() or "captures"
+            s.folder = self.folder.text().strip() or pictures_dir()
             s.auto_save = self.auto_save.isChecked()
             s.formats = tuple(k for cb, k in ((self.f_tif, "tif"), (self.f_png, "png"), (self.f_npy, "npy"),
                                               (self.f_json, "json")) if cb.isChecked())

@@ -59,6 +59,13 @@ def _microscope_settings_in_tmp(tmp_path, monkeypatch):
     monkeypatch.setenv("EASYEBL_MICROSCOPE_SETTINGS", str(tmp_path / "microscope.json"))
 
 
+@pytest.fixture(autouse=True)
+def _saved_files_in_tmp(tmp_path, monkeypatch):
+    """… nor do images and files go to the user's Pictures and Documents."""
+    monkeypatch.setenv("EASYEBL_PICTURES_DIR", str(tmp_path / "Pictures"))
+    monkeypatch.setenv("EASYEBL_DOCUMENTS_DIR", str(tmp_path))
+
+
 
 @pytest.fixture(autouse=True)
 def _system_config_in_tmp(tmp_path, monkeypatch):

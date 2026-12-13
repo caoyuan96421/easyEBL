@@ -7,4 +7,19 @@ dist/
 .venv/
 *.gds
 !tests/data/*.gds
+
+# what easyEBL, its tests and its users leave behind: no data, pictures or logs in the repository
+.venv-old/
 captures/
+logs/
+*.log
+*.tif
+*.tiff
+*.npy
+*.mp4
+*.png
+*.jpg
+# … but the documentation's pictures
+!docs/**/*.png
+# the demo schedules (python -m easyebl.litho.demo writes them)
+examples/litho/*.ebls.json

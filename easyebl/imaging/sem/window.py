@@ -110,7 +110,7 @@ class SEMWindow(QtWidgets.QMainWindow):
             from ...microscope.coupling import FieldScale
 
             self.field_scale = FieldScale(self.mic, [engine])
-        self.save_settings = SaveSettings(folder=os.path.join(os.getcwd(), "captures"))
+        self.save_settings = SaveSettings()
         self.cb = ContrastBrightness(ai_range_v=self._ai_range())
         self._last_seq = 0
         self._scans_done = 0  # scans completed in the run shown

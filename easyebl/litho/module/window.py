@@ -16,6 +16,7 @@ import time
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ...gui.folders import documents_dir
 from ..coords import SCAN_ROTATION_SIGN, stage_rotation
 from ..height import Z_MATCH_UM
 from ..fieldcal import Condition
@@ -920,7 +921,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         return r == QtWidgets.QMessageBox.Yes
 
     def _dir(self) -> str:
-        return self.settings.last_dir or os.getcwd()
+        return self.settings.last_dir or documents_dir()
 
     def _remember_dir(self, path: str):
         self.settings.last_dir = os.path.dirname(os.path.abspath(path))
