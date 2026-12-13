@@ -2042,6 +2042,7 @@ One `Poller` per link; reads back to back, no fixed interval (the next starts wh
 
 - SEM read ≈ 0.25–0.75 s; stage read 0.13–0.19 s, round ≈ 0.5 s (obs).
 - Everything else on the SEM (emission, beam, stigmator, contrast, brightness, RUN, detector, scan, rotation) is read only at start/reconnect, after easyEBL sets it, and by *Advanced… → Read All* (`ON_DEMAND_ITEMS`). **A change of these on the SEM's own panel is not seen until Read All.**
+- Chamber pressure (`R VACD`, state `pressure`; not in the manual, checked on the S-3000) and vacuum mode (`R VAC`, state `vacuum`), `SEMControl.read_vacuum`: shown in Column → Advanced… as *Pressure* and *Vacuum mode*. Replies `<1Pa`, `1` … `270`, `>270Pa` are shown as `< 1 Pa`, `10 Pa`, `> 270 Pa`. The pressure is polled every 4th round (≈ 5 s), the mode only while that window is open; *Read All* reads both. The status bar's *Vacuum* light (`MainWindow.update_vacuum`): green `< 1 Pa`, red 1 Pa or more (with the pressure; also in low-vacuum mode), gray not known; a change is written to Messages. `not available`: the SEM refuses the read. The mode says only what is selected: in high vacuum a pumped chamber reads `< 1 Pa`.
 - After a failed read the poller waits 1 s. A poll waiting > 120 s counts as failed.
 - `poller.held()` (nestable context manager) starts no new reads. `SEMControl.hold_polling()` holds the SEM link's poller only. Users: auto focus/stigmation, imaging for calibrations, field writing, Align Rotation.
 - Measured cost/period: tooltip of the stage-read label; `poller.stats()`.
@@ -2109,7 +2110,7 @@ Quirks (obs) and how the code handles them:
 
 Setters queue at `SEM_SET` and return a `concurrent.futures.Future`; readbacks come from the cache at once (None = not read).
 
-`state` keys: `hv_on`, `hv_kv` (None while off), `hv_setpoint_kv`, `mag`, `wd_mm`, `emission`, `beam_coarse`, `beam_fine`, `focus_coarse`, `focus_fine`, `stig_x`, `stig_y`, `contrast`, `brightness`, `running`, `detector`, `scan`, `rotation`. `t_read[key]` = time of the last readback.
+`state` keys: `hv_on`, `hv_kv` (None while off), `hv_setpoint_kv`, `mag`, `wd_mm`, `emission`, `beam_coarse`, `beam_fine`, `focus_coarse`, `focus_fine`, `stig_x`, `stig_y`, `contrast`, `brightness`, `running`, `detector`, `scan`, `rotation`, `vacuum`, `pressure`. `t_read[key]` = time of the last readback.
 
 | Method | Notes |
 |---|---|
@@ -2435,6 +2436,7 @@ All but the last three rows derive from `s3000/errors.py:S3000Error`. "Call resy
 | `'MAG …' -> E9` / `-> E2` / `-> E8` | value refused / not executable now / unknown command | use a listed value; check the SEM's state |
 | Coarse focus does not go below 5174 (at 30 kV) | SEM clamp (`COARSE_MIN`) | WD cannot go beyond ≈ 60 mm |
 | `HV ON: the SEM did not report HV on within 120 s` | the SEM did not switch on | look at the SEM itself; then Read All |
+| `'HV ON' -> E2 (Unexecuted …)` | the SEM refuses in its present state, e.g. the chamber is not pumped (seen at 10 Pa with the water chiller off) | the *Vacuum* light must be green (*Pressure* `< 1 Pa`); look at the SEM's own vacuum status and messages |
 | HV value typed but nothing happens | HV is off: kept for the next HV ON | press HV ON |
 | Beam, stigmator, contrast differ from the SEM panel | not polled | Advanced… → Read All |
 | AGA/ABC: SEM not connected after 3 min | routine longer than 180 s | wait for the SEM; Reconnect ▸ SEM |

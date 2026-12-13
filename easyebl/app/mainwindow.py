@@ -12,7 +12,7 @@
   errors marked) and the EDS live spectrum.  A marker pick of the lithography brings the SEM tab
   forward (the pick is there).
 * **Status bar** – a light per piece of hardware (green connected, blue simulator, orange waiting
-  or check, red failed).
+  or check, red failed), and the chamber's vacuum (green: below 1 Pa, red: not).
 * **Menus** – *File*, *Hardware*, the active subsystem's menus (its *File* items in the program's
   *File*), *Panels*, *Help*; a subsystem's keyboard shortcuts work only while its tab is shown.  **Esc stops everything**: the stage (every axis), a running
   exposure schedule, EDS acquisitions, the auto functions and the SEM scan.
@@ -529,6 +529,42 @@ class MainWindow(QtWidgets.QMainWindow):
             sb.addPermanentWidget(box)
             self.status_labels[key] = lab
             self.status_lights[key] = light
+        box = QtWidgets.QWidget()  # the chamber's vacuum (update_vacuum)
+        h = QtWidgets.QHBoxLayout(box)
+        h.setContentsMargins(6, 0, 8, 0)
+        h.setSpacing(4)
+        self.vacuum_light, self.vacuum_label = QtWidgets.QLabel(), QtWidgets.QLabel("Vacuum")
+        self.vacuum_light.setFixedSize(11, 11)
+        h.addWidget(self.vacuum_light)
+        h.addWidget(self.vacuum_label)
+        sb.addPermanentWidget(box)
+        self._vacuum_shown = None
+        self.update_vacuum()
+
+    def update_vacuum(self) -> None:
+        """The Vacuum light (the timer's): green – the chamber pressure is below 1 Pa; red – it is not (the
+        pressure beside it); gray – not known."""
+        from ..microscope.sem import pressure_text
+
+        sem = getattr(getattr(self.app.backend, "microscope", None), "sem", None)
+        good = getattr(sem, "vacuum_good", None)
+        text = pressure_text(sem.state.get("pressure")) if good is not None else ""
+        if (good, text) == self._vacuum_shown:
+            return
+        was = self._vacuum_shown[0] if self._vacuum_shown else None
+        self._vacuum_shown = (good, text)
+        state = "off" if good is None else "ok" if good else "error"
+        self.vacuum_light.setStyleSheet(self._light_style(state))
+        self.vacuum_light.setProperty("state", state)
+        self.vacuum_label.setText(f"Vacuum {text}" if good is False else "Vacuum")
+        tip = ("Chamber pressure: " + (text or "not known (SEM not connected, or it does not report it)")
+               + "\nGreen: below 1 Pa (pumped for high vacuum); red: 1 Pa or more")
+        for w in (self.vacuum_light, self.vacuum_label):
+            w.setToolTip(tip)
+        if good is False and was is True:
+            self.notify(f"WARNING: chamber vacuum lost – {text}")
+        elif good and was is False:
+            self.notify(f"chamber vacuum is good again ({text})")
 
     def update_status(self, status: dict, config) -> None:
         for key, lab in self.status_labels.items():

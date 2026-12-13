@@ -44,7 +44,7 @@ READ_COMMANDS: dict[str, str] = {
     "ROTATION": "Raster rotation data",
     "PSPEED": "Direct photographing time",
     "MPSPEED": "Memory photographing time",
-    "VAC": "Vacuum level (low-vacuum-capable models only)",
+    "VAC": "Vacuum mode (HIGH, LOW; the manual: low-vacuum-capable models only)",
     "WD": "Working distance",
     "LINEP": "Line analysis position",
     "SPOTP X": "Spot analysis X position",
@@ -55,6 +55,8 @@ READ_COMMANDS: dict[str, str] = {
     "AREAI Y": "Area analysis Y size",
     # not in the manual's list, but answered by the S-3000 ("R SCAN 1 G0"; checked 2026-11-25)
     "SCAN": "Scan mode (F, S, 1-4, R as for SCAN)",
+    # nor this one ("R VACD 10 G0"; checked 2026-12-13): the pressure measured, "<1Pa" … ">270Pa"
+    "VACD": "Chamber pressure (Pa; <1Pa below, >270Pa above the gauge's range)",
 }
 
 #: Magnifications exactly as printed in the source table (manual section 8).

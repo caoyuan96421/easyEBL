@@ -20,6 +20,7 @@ calibrated probe current.
 from __future__ import annotations
 
 import concurrent.futures
+import re
 import threading
 import time
 from typing import Callable
@@ -27,10 +28,11 @@ from typing import Callable
 from .control import MicroscopeControl, NotAvailable
 from .link import READ, SEM_SET, MicroscopeLink
 from .s3000 import commands as C
+from .s3000.errors import CommandFailed
 from .s3000.focus_wd import WD_RANGE_MM, focus_for_wd, focus_kv, kv_from_wd_readback, wd_from_focus
 
 __all__ = ["SEMControl", "STATUS_ITEMS", "ALL_ITEMS", "POLLED", "ON_DEMAND_ITEMS", "MAGNIFICATIONS", "SCAN_MODES",
-           "PRESET_KEYS"]
+           "PRESET_KEYS", "vacuum_text", "pressure_text"]
 
 #: read on start and by "Refresh"
 ALL_ITEMS = ("HV", "MAG", "EMI", "BEAM C", "BEAM F", "FOCUS C", "FOCUS F", "STG X", "STG Y",
@@ -51,12 +53,26 @@ SCAN_MODES = C.SCAN_MODES  # {"F": "TV scan 1", …}
 _KEYS = {"HV": "hv_kv", "MAG": "mag", "EMI": "emission", "BEAM C": "beam_coarse",
          "BEAM F": "beam_fine", "FOCUS C": "focus_coarse", "FOCUS F": "focus_fine", "STG X": "stig_x",
          "STG Y": "stig_y", "CONT": "contrast", "BRT": "brightness", "RUN": "running", "INPUTS AF": "detector",
-         "SCAN": "scan", "ROTATION": "rotation"}
+         "SCAN": "scan", "ROTATION": "rotation", "VAC": "vacuum", "VACD": "pressure"}
 _LIMITS = {"focus_coarse": (0, 16383), "focus_fine": (0, 4095), "stig_x": (0, 4095), "stig_y": (0, 4095),
            "beam_coarse": (0, 99), "beam_fine": (0, 99), "contrast": (0, 4095), "brightness": (0, 4095)}
 #: what a beam preset holds (state key -> readback item), in the order a recall sends them
 PRESET_KEYS = {"beam_coarse": "BEAM C", "beam_fine": "BEAM F", "stig_x": "STG X", "stig_y": "STG Y",
                "contrast": "CONT", "brightness": "BRT"}
+
+
+def vacuum_text(data: str | None) -> str:
+    """The SEM's ``R VAC`` answer – the vacuum mode – in words."""
+    d = (data or "").strip()
+    return {"": "–", "HIGH": "High vacuum", "LOW": "Low vacuum"}.get(d.upper(), d)
+
+
+def pressure_text(data: str | None) -> str:
+    """The SEM's ``R VACD`` answer – the chamber pressure – with its unit: ``10`` → "10 Pa", ``<1Pa`` (below
+    the gauge's range) → "< 1 Pa", ``>270Pa`` (above it) → "> 270 Pa"."""
+    d = (data or "").strip()
+    m = re.fullmatch(r"([<>]?)\s*(\d+(?:\.\d+)?)\s*(?:Pa)?", d, re.IGNORECASE)
+    return (d or "–") if m is None else f"{m[1]} {m[2]} Pa".strip()
 
 
 def _parse(item: str, data: str) -> dict:
@@ -71,6 +87,8 @@ def _parse(item: str, data: str) -> dict:
             return {"hv_on": None, "hv_kv": None}
     if item == "MAG":
         return {"mag": C.MAG_VALUES.get(d.lower())}
+    if item in ("VAC", "VACD"):
+        return {_KEYS[item]: d}
     if item == "RUN":
         return {"running": d.upper() == "ON"}
     if item == "SCAN":
@@ -111,6 +129,17 @@ class SEMControl(MicroscopeControl):
             link.poller.add(f"SEM {item}", lambda s, i=item: self._read_items(s, (i,)), owner=self,
                             key=("sem-read", (item,)), what=f"SEM read {item}", enabled=lambda: self._polling,
                             order=order, every=every, cost_s=0.3)
+        #: the chamber pressure is read in the background about every 5 s (the status bar's Vacuum light),
+        #: the vacuum mode too while it is shown (*watch_vacuum*: the Advanced window); why the SEM does not
+        #: report one (then not asked again in the background): {"VACD" / "VAC": text}
+        self.watch_vacuum = False
+        self.vacuum_errors: dict[str, str] = {}
+        self._vacuum_answered: set = set()
+        for item, watched in (("VACD", lambda: True), ("VAC", lambda: self.watch_vacuum)):
+            link.poller.add(f"SEM {item}", lambda s, i=item: self._read_vacuum(s, (i,)), owner=self,
+                            key=("sem-read", (item,)), what=f"SEM read {item}",
+                            enabled=lambda i=item, w=watched: self._polling and w() and i not in self.vacuum_errors,
+                            order=4, every=4, cost_s=0.3)
         if refresh_on_start:
             self.refresh()
 
@@ -190,6 +219,37 @@ class SEMControl(MicroscopeControl):
                 self._setpoint_from_wd(session, out)
         self._update(out)
         return out
+
+    def _read_vacuum(self, session, items=("VACD", "VAC")) -> dict:
+        """``R VACD`` (the chamber pressure) and ``R VAC`` (the vacuum mode), by themselves: an SEM that
+        refuses one (the manual: low-vacuum models only) keeps every other read working –
+        :attr:`vacuum_errors` says why."""
+        out = {}
+        for item in items:
+            try:
+                out.update(_parse(item, session.sem.read(item)))
+                self._vacuum_answered.add(item)
+                self.vacuum_errors.pop(item, None)
+            except CommandFailed as e:
+                self.vacuum_errors[item] = f"not reported by this SEM ({e.reply.result}: {e.reply.result_meaning})"
+                out[_KEYS[item]] = None
+            except Exception as e:  # no answer: the link is lost
+                if item not in self._vacuum_answered:  # never answered: do not lose it again for this read
+                    self.vacuum_errors[item] = f"no answer – Read All asks again ({e})"
+                raise
+        self._update(out)
+        return out
+
+    @property
+    def vacuum_good(self) -> bool | None:
+        """The chamber is pumped for high vacuum: its pressure is below the gauge's range (``<1Pa``).  None:
+        not known (not connected, not read yet, or not reported)."""
+        p = self.state.get("pressure")
+        return p.startswith("<") if p and self.connected else None
+
+    def read_vacuum(self) -> concurrent.futures.Future:
+        """Read the chamber pressure and the vacuum mode now (also after the SEM refused it before)."""
+        return self.link.submit(self._read_vacuum, READ, "SEM read VAC", key=("sem-read", ("VAC", "now")))
 
     def _setpoint_from_wd(self, session, out: dict) -> None:
         """HV is off and its setpoint was never seen (``R HV`` says only OFF), but the focus depends on

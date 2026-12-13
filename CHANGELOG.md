@@ -11,6 +11,8 @@
   `%APPDATA%\easyEBL\easyebl.log`.
 - SEM images are saved in your Pictures folder (before: `captures` in the folder easyEBL was started from); EDS and
   Lithography file dialogs start in Documents until you choose a folder.
+- A *Vacuum* light in the status bar: green when the chamber pressure is below 1 Pa, else red with the pressure.
+  Column → Advanced… shows the pressure and the vacuum mode.
 - Lithography, *Move stage…*: *To* and *By* typed chip or stage coordinates.
 - Fixed: below 30 kV the auto focus could not go to the coarse focus values needed there.
 

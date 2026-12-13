@@ -46,6 +46,7 @@ class SimOptions:
     """Behaviour switches for the simulator."""
 
     low_vacuum_capable: bool = False
+    reports_vacuum: bool = True  # False: ``R VAC`` and ``R VACD`` are refused (E8)
     #: Seconds to "execute" ordinary commands and automatic routines.
     command_delay: float = 0.0
     auto_delay: float = 0.3
@@ -123,6 +124,7 @@ class SimulatedInstrument:
             "PSPEED": "40",
             "MPSPEED": "40",
             "VAC": "HIGH",
+            "VACD": "<1Pa",  # the chamber pressure: <1Pa, 1 … 270, >270Pa
             "WD": "15",
             "LINEP": "255",
             "SPOTP X": "319",
@@ -255,7 +257,7 @@ class SimulatedInstrument:
         head, args = tok[0], tok[1:]
         if head == "R":
             key = " ".join(args)
-            if key not in C.READ_COMMANDS:
+            if key not in C.READ_COMMANDS or (key in ("VAC", "VACD") and not self.options.reports_vacuum):
                 return "E8", None
             if key == "HV":
                 return "G0", (s["HV_SET"] if s["HV_ON"] else "OFF")

@@ -47,6 +47,27 @@ def test_the_window_shows_the_hardware(ui):
     assert not QtWidgets.QApplication.instance().quitOnLastWindowClosed()  # the program ends with shutdown()
 
 
+def test_the_vacuum_light(ui, qtbot):
+    """Green below 1 Pa, red with the pressure otherwise, gray when it is not known; read by itself."""
+    mw, m = ui.main, ui.backend.microscope
+    sim = m.link.session.simulator
+
+    def shows(state, text):
+        qtbot.waitUntil(lambda: (mw.vacuum_light.property("state"), mw.vacuum_label.text()) == (state, text),
+                        timeout=15000)
+
+    shows("ok", "Vacuum")
+    assert "< 1 Pa" in mw.vacuum_light.toolTip()
+    for sent, text in (("10", "Vacuum 10 Pa"), (">270Pa", "Vacuum > 270 Pa"), ("1", "Vacuum 1 Pa")):
+        sim.sem["VACD"] = sent
+        shows("error", text)
+    assert "chamber vacuum lost – 10 Pa" in mw.log.toPlainText()
+    sim.sem["VACD"] = "<1Pa"
+    shows("ok", "Vacuum")
+    sim.options.reports_vacuum = False  # an SEM without it: gray
+    shows("off", "Vacuum")
+
+
 def test_the_subsystems_share_the_backend(ui, qtbot):
     mw = ui.main
     sem, eds = ui.open("sem"), ui.open("eds")

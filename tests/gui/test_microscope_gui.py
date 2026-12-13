@@ -388,6 +388,23 @@ def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
     qtbot.waitUntil(lambda: "R ROTATION" in sim.received[n:], timeout=5000)
     sent = sim.received[n:]
     assert "R HV" in sent and "R STG X" in sent and not any(t.startswith("R FOCUS") for t in sent)
+    # chamber pressure and vacuum mode: under Advanced, read by Read All and while the window is open
+    assert w.adv.isAncestorOf(w.pressure) and w.adv.isAncestorOf(w.vacuum)
+    qtbot.waitUntil(lambda: w.pressure.text() == "< 1 Pa" and w.vacuum.text() == "High vacuum", timeout=5000)
+    assert not bundle.sem.watch_vacuum
+    w.b_adv.click()
+    qtbot.waitUntil(lambda: bundle.sem.watch_vacuum, timeout=2000)
+    for sent, shown in (("1", "1 Pa"), ("10", "10 Pa"), ("270", "270 Pa"), (">270Pa", "> 270 Pa")):
+        sim.sem["VACD"] = sent
+        bundle.sem.read_vacuum().result(5)
+        qtbot.waitUntil(lambda: w.pressure.text() == shown, timeout=2000)
+    sim.options.reports_vacuum = False  # an SEM that refuses them: said so, everything else goes on
+    w.b_read_all.click()
+    qtbot.waitUntil(lambda: w.pressure.text() == w.vacuum.text() == "not available", timeout=5000)
+    assert "E8" in w.pressure.toolTip()
+    assert bundle.link.connected and bundle.sem.refresh(("MAG",)).result(5)["mag"] == 1000
+    w.adv.close()
+    qtbot.waitUntil(lambda: not bundle.sem.watch_vacuum, timeout=2000)
     # Scan rotation: under Advanced, set as typed (Off: 0), locked while a schedule runs
     assert w.adv.isAncestorOf(w.rotation) and w.rotation.value() == 0 and w.rotation.minimum() == -180
     w.rotation.setValue(15)

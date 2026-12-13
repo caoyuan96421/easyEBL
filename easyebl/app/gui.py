@@ -589,6 +589,7 @@ class EasyEBLApp(QtCore.QObject):
     def refresh_status(self):
         st = self.backend.status()
         self.main.update_status(st, self.config)
+        self.main.update_vacuum()
         return st
 
     def available(self, key: str, status: dict | None = None) -> tuple[bool, str]:

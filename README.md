@@ -558,7 +558,7 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
 * The side bar's **Column** group: one setting per line – Acceleration (kV,
   with the HV ON / OFF button), Magnification (the combo box shows and sets it), Focus (WD), then
   Beam Preset…, AGA (Auto Gun Alignment) and **Advanced…**: a floating window (not modal: the panel
-  stays usable; clicked again it comes to the front) with Read All, stigmation X / Y, coarse /
+  stays usable; clicked again it comes to the front) with Read All, the chamber pressure and vacuum mode, stigmation X / Y, coarse /
   fine focus, contrast / brightness, scan, detector, beam coarse / fine (condenser), Freeze and
   **Scan rotation** – the SEM's raster rotation, whole degrees −180 … 180 (0: off; the SEM takes
   0 … 359: −5° is sent as 355° and 355° read back shows as −5°), read by Read All and not in the

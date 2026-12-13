@@ -281,10 +281,11 @@ def test_poller_schedule_on_the_simulator():
         stage = StageControl(link)
         poller, sp = link.poller, link.stage_link.poller
         assert poller is not sp
-        assert {t.name for t in poller.tasks()} == {"SEM MAG", "SEM FOCUS C", "SEM FOCUS F", "SEM HV"}
+        assert {t.name for t in poller.tasks()} == {"SEM MAG", "SEM FOCUS C", "SEM FOCUS F", "SEM HV", "SEM VACD", "SEM VAC"}
+        assert not poller.task("SEM VAC").is_enabled()  # only while the Advanced window shows it
         assert [t.name for t in sp.round_tasks(0)] == ["stage X/Y", "stage Z/T", "stage R"]
         assert poller.task("SEM HV").every == 2
-        tasks = poller.tasks() + sp.tasks()
+        tasks = [t for t in poller.tasks() if t.name != "SEM VAC"] + sp.tasks()
         t0 = time.monotonic()
         while (any(t.reads < 2 for t in tasks) and time.monotonic() - t0 < 60):
             time.sleep(0.1)

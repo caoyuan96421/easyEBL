@@ -23,7 +23,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .control import NotAvailable
 from .link import MicroscopeLink
 from .s3000 import commands as C
-from .sem import MAGNIFICATIONS, ON_DEMAND_ITEMS, PRESET_KEYS, SCAN_MODES, SEMControl
+from .sem import MAGNIFICATIONS, ON_DEMAND_ITEMS, PRESET_KEYS, SCAN_MODES, SEMControl, pressure_text, vacuum_text
 from .settings import MicroscopeSettings
 from .stage import AXES, TRACKBALL_SPEEDS, StageControl
 
@@ -459,6 +459,15 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.rotation.valueChanged.connect(lambda v: self._user(sem.set_rotation, v))
         g.addWidget(QtWidgets.QLabel("Scan rotation"), 5, 2)
         g.addWidget(self.rotation, 5, 3)
+        self.pressure = QtWidgets.QLabel("–")
+        self.pressure.setToolTip("the chamber pressure the SEM measures; its gauge covers 1 … 270 Pa (a pumped "
+                                 "chamber in high vacuum: < 1 Pa).  Read about every 5 s")
+        self.vacuum = QtWidgets.QLabel("–")
+        self.vacuum.setToolTip("the vacuum mode selected on the SEM – not whether the chamber is pumped: see Pressure")
+        g.addWidget(QtWidgets.QLabel("Pressure"), 6, 0)
+        g.addWidget(self.pressure, 6, 1)
+        g.addWidget(QtWidgets.QLabel("Vacuum mode"), 6, 2)
+        g.addWidget(self.vacuum, 6, 3)
         return w
 
     def open_advanced(self) -> None:
@@ -693,7 +702,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.settings.stage_polling = bool(v)
 
     def refresh_sem(self):
-        """Read All: every SEM setting but the focus (read all the time)."""
+        """Read All: every SEM setting but the focus (read all the time), the chamber pressure and the vacuum mode."""
+        self._call(self.sem.read_vacuum, what="SEM read vacuum")
         return self._call(self.sem.refresh, ON_DEMAND_ITEMS, what="SEM read all")
 
     read_all = refresh_sem
@@ -830,6 +840,15 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                 shown = rot - 360 if rot > 180 else rot
                 if self.rotation.value() != shown:
                     self.rotation.setValue(shown)
+            self.sem.watch_vacuum = self.adv.isVisible()
+            for lab, item, text in ((self.pressure, "VACD", pressure_text(s.get("pressure"))),
+                                    (self.vacuum, "VAC", vacuum_text(s.get("vacuum")))):
+                err = self.sem.vacuum_errors.get(item)
+                lab.setText("not available" if err else text)
+                tip = lab.property("tip") or lab.toolTip()
+                lab.setProperty("tip", tip)
+                if lab.toolTip() != (new := f"{tip}\n{err}" if err else tip):
+                    lab.setToolTip(new)
             if s.get("running") is not None:
                 self.b_run.setChecked(not s["running"])
                 self.b_run.setText("Frozen – Run" if not s["running"] else "Freeze")
