@@ -1,5 +1,13 @@
 # Changes
 
+## After 0.9.5
+
+- **The working distance is now right at every accelerating voltage** (0.5–30 kV; before, only at 30 kV: 10 mm
+  at 20 kV was shown as 18 mm). Reading and setting the WD, the auto focus steps and the focus tolerance of the
+  beam calibration use the voltage. Nothing changes at 30 kV.
+  **Focus and *Set* again every chip focus (WD) that was recorded below 30 kV with an older version.**
+- Fixed: below 30 kV the auto focus could not go to the coarse focus values needed there.
+
 ## 0.9.5 (2026-12-12)
 
 The first numbered version of easyEBL (source code only): electron-beam lithography, SEM imaging and EDS in one

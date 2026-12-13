@@ -8,6 +8,10 @@ Dense implementation reference for agents answering users' questions. People: st
 - **Units:** µm (stage, chip, field), mm (WD), mrad, pA/nA, µC/cm², s unless stated. 1 mm of WD = 1000 µm of stage Z.
 - **Coordinates:** GDS → CCS (chip) → SCS (stage) → BCS (beam, true µm) → XCS (scan µm) → volts.
 
+## Changes since 0.9.5
+
+- **Working distance and accelerating voltage**: the WD ↔ focus conversion now uses the voltage (before: right at 30 kV only; a WD of 10 mm at 20 kV was shown as 18 mm). See [Focus and working distance](#focus-and-working-distance-s3000focus_wdpy). **Chip focus values (WD) and the calibration sample's focus recorded below 30 kV by an older version are wrong: focus and *Set* them again.**
+
 ## Changes since `d706144`, in 0.9.5
 
 The sections below describe `d706144`. Newer than that:
@@ -247,7 +251,7 @@ Symbols: `ScheduleRunner._ask_focus`, `_manual_focus`, `_focus_at_target`, `focu
 - Z off Z_cal before prompt 1 → moved back + notice. Z moved during a prompt by > max(tolerance, 1 µm) → moved back, focus discarded, asked again: `The stage Z had moved to {a} µm: it is back at {b} µm and that focus is discarded – focus and stigmate again.` After `Z_NUDGE_TRIES = 3` prompts in a row the step fails.
 - WD after the focus must be 4–60 mm; rounded to 4 decimals (mm).
 - Iteration: `Z1 = Z_cal + (T − WD0)·1000`; for k = 1 … `focus_iterations` (6): move Z, set WD = T, focus by hand → WD_k; |T − WD_k| < tol → done; else `Z += (T − WD_k)·1000`.
-- `tol = max(FOCUS_TOL_FINE_STEPS (4) × fine-focus step, depth of focus / 4)`; first term replaced by `FOCUS_TOL_DEFAULT_MM = 0.002` mm when the step is unknown. On real hardware it is **always 0.002 mm (2.00 µm)** in this version (known bug 1).
+- `tol = max(FOCUS_TOL_FINE_STEPS (4) × fine-focus step, depth of focus / 4)`, at least `FOCUS_TOL_DEFAULT_MM = 0.002` mm (2 µm). It is larger at a long WD and at a low voltage (4 fine steps at WD 11: 0.9 µm at 30 kV, 2.2 µm at 5 kV).
 - The iteration's Z moves obey *Largest Z move*: a chip WD > 2 mm from the grid's WD0 fails with "Z would move by …" at the default limit.
 
 ### Beam calibration: algorithm and acceptance
@@ -798,7 +802,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 
 ### Known bugs and traps (proven in this version's code)
 
-1. **Focus tolerance fixed at 2 µm.** `module/hardware.py:BackendHardware.depth_of_focus_mm` and `fine_focus_step_mm` import `..microscope.s3000.focus_wd`, i.e. the non-existent `easyebl.litho.microscope` (three dots needed). The ImportError is swallowed, both return None, `focus_tolerance_mm` uses 0.002 mm. The intended 4 fine steps are ≈ 0.54 µm at WD 7, 0.87 µm at WD 11, 2.3 µm at WD 24 (from `WD_TABLE`), or depth of focus / 4 when larger. Seen in the log as `2.00 µm`.
+1. *(Fixed after 0.9.5.)* **Focus tolerance fixed at 2 µm**: the depth of focus and the fine-focus step were never found (a wrong import in `module/hardware.py`). They are used now, with 2 µm as the smallest tolerance.
 2. **Older version-7 files change steps silently.** `Operation.from_dict` drops unknown keys; `reuse`, `skip`, `map_current`, `use_saved_map` are not converted to `mode` although the version number is the same. The shipped `examples/litho/dummy_demo.ebls.json` (`"skip": true`, typed 100 pA) opens as *Measure at centre*; "reuse" opens as *Measure*. After opening an older file check both steps and save. `python -m easyebl.litho.demo` writes the demo files anew.
 3. **Abort during a stage move ends as failed.** `BackendHardware.move_stage` raises `CancelledError`; `_guard` treats it as an error which the abort answers; final state `failed`, message `step {n}: CancelledError: stopped`.
 4. **After an aborted run, stage moves from the Lithography window stop by themselves.** `GuiBridge.cancelled` is set by Abort and cleared only by the next `run` / `run_field_calibration`; until then *Move stage…*, *Go to* and *Go to the selected step's first field* call `StageControl.stop` ≈ 0.1 s after starting: `ERROR stage move: CancelledError: …`. Workaround: move from the Microscope's Stage tab, or restart the window; a started run clears it.
@@ -2081,7 +2085,7 @@ Commands used by the HAL:
 |---|---|---|
 | Magnification | `MAG <token>` | 65 listed values; ≥ 1000 needs k notation (`MAG 1200` → `E9`, `MAG 1.2k` ok) (obs) |
 | HV | `HV 5.00`, `HV 20.0`, `HV ON`, `HV OFF` | 0.30–9.99 kV step 0.01; 10.0–30.0 kV step 0.1; `R HV` gives kV or `OFF` |
-| Focus | `FOCUS C n`, `FOCUS F n` | 0–16383 (SEM clamps at ≥ 5174), 0–4095 |
+| Focus | `FOCUS C n`, `FOCUS F n` | 0–16383 (SEM clamps at ≥ 5174 at 30 kV, lower at lower voltages), 0–4095 |
 | Stigmator | `STG X n`, `STG Y n` | 0–4095, SEM steps of 16 |
 | Beam current 1 | `BEAM C n`, `BEAM F n` | 0–99 raw |
 | Contrast / brightness | `CONT n`, `BRT n` | 0–4095 |
@@ -2136,10 +2140,19 @@ GUI Column group:
 ### Focus and working distance (`s3000/focus_wd.py`)
 
 - `effective focus e = FOCUS C + 0.08155 × (FOCUS F − 2048)` (`FINE_WEIGHT`, `FINE_CENTRE`).
-- `wd_from_focus(c, f)`: monotone cubic (PCHIP) through the table (e → WD), linear extension outside, clamped to 3–60 mm. `focus_for_wd(mm)`: input clamped to 4–60 mm, coarse = rounded e, remainder in fine counts.
-- One coarse count ≈ 1 µm at 5 mm, 4 µm at 15 mm, 27 µm at 60 mm; one fine count ≈ 1/12 of that. Higher focus value = shorter WD.
-- Measured with HV off at one HV setpoint; dependence on the voltage was not measured. `SEMControl` does not compare it with the SEM's `R WD`.
-- Table, WD mm → FOCUS C (FOCUS F is 2042–2053 throughout):
+- **Voltage**: the lens setting x = e + 167.0 = `FOCUS C + 0.08155 × FOCUS F` goes with √V\*, V\* = V (1 + 0.000978 V), V in kV; s = √(V\*(V) / V\*(30 kV)) (`lens_scale`):
+
+  | Voltage | Lens setting for a WD |
+  |---|---|
+  | above 15 kV | x = s × x30(WD) |
+  | 0.5–15 kV | x = s × (x30(WD) + D(V, WD)) |
+
+  x30 is the 30 kV table below; D (+35 … −500 counts) is a correction the SEM adds at low voltage, interpolated in the measured rows of `s3000/focus_kv_data.py`. s: 25 kV 0.911, 20 kV 0.813, 15 kV 0.702, 10 kV 0.572, 5 kV 0.403, 1 kV 0.180.
+- `wd_from_focus(c, f, kv)`: monotone cubic (PCHIP) through the table at that voltage (e → WD), linear extension outside, clamped to 3–60 mm. `focus_for_wd(mm, kv)`: input clamped to 4–60 mm, coarse = rounded e, remainder in fine counts. Without `kv`: 30 kV.
+- Which voltage: `SEMControl.focus_kv()` = HV's, or the setpoint while HV is off. The SEM sets its focus anew for the same WD when the voltage changes; easyEBL reads the focus together with a new voltage. If HV is off when easyEBL starts, `R HV` says only `OFF`: the setpoint is then taken from the SEM's own `R WD` (read once). A setpoint changed on the SEM's panel while HV is off is seen only when HV is on.
+- At 30 kV one coarse count ≈ 1 µm at 5 mm, 4 µm at 15 mm, 27 µm at 60 mm (1/s times that at a lower voltage); one fine count ≈ 1/12 of that. Higher focus value = shorter WD.
+- Measured: the 30 kV table 2026-11-23; 15 voltages from 0.5 to 30 kV on 2026-12-12 (`WD n` sent, the focus read back). Checked at 14, 8, 4 and 1.2 kV, not used in the fit: within 5 µm of WD of the 30 kV table's own accuracy. The reference is the SEM's calibration, not a sample of known height.
+- Table at 30 kV, WD mm → FOCUS C (FOCUS F is 2042–2053 throughout):
 
 | WD | C | WD | C | WD | C | WD | C | WD | C | WD | C |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -2332,7 +2345,7 @@ Used with `--sim`, *All simulators*, or the default configuration.
 |---|---|
 | DAQ | `hal.SimulatedBackend`, real-time, noise σ 0.05, demo sample repeating every 120 µm, 500 kS/s default |
 | EDS | the DP5 driver's mock device |
-| SEM | `s3000/simulator.py:SimulatedInstrument`: same text grammar, result codes, k-notation rule, focus/WD coupling, coarse clamp 5174; 0.25 s per reply; HV ON and auto routines ≈ 1 s more |
+| SEM | `s3000/simulator.py:SimulatedInstrument`: same text grammar, result codes, k-notation rule, focus / WD / voltage coupling, coarse clamp; 0.25 s per reply; HV ON and auto routines ≈ 1 s more |
 | Stage | a second instance behind `FramedStagePort` (frames as the controller); 0.15 s per reply; 51200 pulses/s on every axis (2000 µm/s in X/Y); X/Y/Z/T report done 26 pulses (≈ 1 µm) short and settle within 1 s |
 | Picoammeter | simulated beam current; 0 while blanked |
 
@@ -2393,7 +2406,7 @@ All but the last three rows derive from `s3000/errors.py:S3000Error`. "Call resy
 | `backend.py`: reconnects "quietly" | an error line per failed port open (bug 5) |
 | Stage group text `No stage port configured (Settings: Microscope, Stage port).` | set it in Hardware → Configure… → Devices → *Stage port* |
 | `SerialTransport` docstring: "fixed at 9600 8N1" | `baudrate` is a parameter (stage 4800) |
-| `focus_wd.py` docstring: `SEMControl` compares with the SEM's `WD` readback | it does not; `R WD` is never read |
+| `focus_wd.py` docstring: `SEMControl` compares with the SEM's `WD` readback | corrected after 0.9.5 |
 
 ### Hardware tests
 
@@ -2418,7 +2431,7 @@ All but the last three rows derive from `s3000/errors.py:S3000Error`. "Call resy
 | `NotConnected: microscope link not connected (COM4) – Reconnect (Hardware menu)` | an earlier lost reply or port error | find the first error in Messages / `linklogs`; Reconnect ▸ SEM |
 | `Refusing '…': …. Call resync(confirm=True).` | link uncertain since the quoted reason | Reconnect; verify the last setting |
 | `'MAG …' -> E9` / `-> E2` / `-> E8` | value refused / not executable now / unknown command | use a listed value; check the SEM's state |
-| Coarse focus does not go below 5174 | SEM clamp (`COARSE_MIN`) | WD cannot go beyond ≈ 60 mm |
+| Coarse focus does not go below 5174 (at 30 kV) | SEM clamp (`COARSE_MIN`) | WD cannot go beyond ≈ 60 mm |
 | `HV ON: the SEM did not report HV on within 120 s` | the SEM did not switch on | look at the SEM itself; then Read All |
 | HV value typed but nothing happens | HV is off: kept for the next HV ON | press HV ON |
 | Beam, stigmator, contrast differ from the SEM panel | not polled | Advanced… → Read All |

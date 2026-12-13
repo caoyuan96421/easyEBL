@@ -27,7 +27,7 @@ from typing import Callable
 from .control import MicroscopeControl, NotAvailable
 from .link import READ, SEM_SET, MicroscopeLink
 from .s3000 import commands as C
-from .s3000.focus_wd import COARSE_MIN, WD_RANGE_MM, focus_for_wd, wd_from_focus
+from .s3000.focus_wd import WD_RANGE_MM, focus_for_wd, focus_kv, kv_from_wd_readback, wd_from_focus
 
 __all__ = ["SEMControl", "STATUS_ITEMS", "ALL_ITEMS", "POLLED", "ON_DEMAND_ITEMS", "MAGNIFICATIONS", "SCAN_MODES",
            "PRESET_KEYS"]
@@ -38,8 +38,8 @@ ALL_ITEMS = ("HV", "MAG", "EMI", "BEAM C", "BEAM F", "FOCUS C", "FOCUS F", "STG 
 #: the readbacks that matter most to imaging / EDS
 STATUS_ITEMS = ("MAG", "HV", "FOCUS C", "FOCUS F")
 #: the background reads (easyebl.microscope.poll): item -> (place in the round, every n rounds).
-#: The working distance is never read from the SEM – it is computed from the coarse and fine focus
-#: (s3000.focus_wd), with µm resolution
+#: The working distance is not read from the SEM – it is computed from the coarse and fine focus and the
+#: accelerating voltage (s3000.focus_wd), with µm resolution
 POLLED = {"MAG": (0, 1), "FOCUS C": (1, 1), "FOCUS F": (2, 1), "HV": (3, 2)}
 #: what Read All reads: everything but the focus (polled all the time)
 ON_DEMAND_ITEMS = tuple(i for i in ALL_ITEMS if i not in ("FOCUS C", "FOCUS F"))
@@ -135,9 +135,14 @@ class SEMControl(MicroscopeControl):
         return self.state.get("mag")
 
     def working_distance_mm(self) -> float | None:
-        """Working distance (mm) computed from the focus values (≈µm resolution, see
-        :mod:`~easyebl.microscope.s3000.focus_wd`); the SEM's own readback has whole mm."""
+        """Working distance (mm) computed from the focus values at the accelerating voltage (≈µm
+        resolution, see :mod:`~easyebl.microscope.s3000.focus_wd`); the SEM's own readback has whole mm."""
         return self.state.get("wd_mm")
+
+    def focus_kv(self) -> float:
+        """The accelerating voltage (kV) the focus and the WD belong to: HV's, or its setpoint while it
+        is off (30 kV when not known)."""
+        return focus_kv(self)
 
     def accelerating_voltage_kv(self) -> float | None:
         return self.state.get("hv_kv") if self.state.get("hv_on") else None
@@ -150,11 +155,12 @@ class SEMControl(MicroscopeControl):
     def _update(self, changes: dict) -> None:
         now = time.time()
         with self._lock:
-            if "focus_coarse" in changes or "focus_fine" in changes:
-                c = changes.get("focus_coarse", self.state.get("focus_coarse"))
-                f = changes.get("focus_fine", self.state.get("focus_fine"))
+            if {"focus_coarse", "focus_fine", "hv_kv", "hv_setpoint_kv"} & changes.keys():
+                new = {**self.state, **changes}
+                c, f = new.get("focus_coarse"), new.get("focus_fine")
                 if isinstance(c, int) and isinstance(f, int):
-                    changes = dict(changes, wd_mm=round(wd_from_focus(c, f), 4))
+                    kv = new.get("hv_setpoint_kv") or new.get("hv_kv")  # (None: taken as 30 kV)
+                    changes = dict(changes, wd_mm=round(wd_from_focus(c, f, kv), 4))
             diff = {k: v for k, v in changes.items() if self.state.get(k, object()) != v}
             self.state.update(changes)
             for k in changes:
@@ -171,8 +177,32 @@ class SEMControl(MicroscopeControl):
         out = {}
         for item in items:
             out.update(_parse(item, session.sem.read(item)))
+        if "HV" in items:
+            kv = out.get("hv_setpoint_kv")
+            known = self.state.get("hv_setpoint_kv")
+            if (kv is not None and kv != known) or (kv is None and known is None and out.get("hv_on") is False):
+                # another voltage: the SEM has set its focus anew for it – read together, so that the WD
+                # never mixes the focus of one voltage with another
+                for item in ("FOCUS C", "FOCUS F"):
+                    if item not in items:
+                        out.update(_parse(item, session.sem.read(item)))
+            if kv is None and known is None and out.get("hv_on") is False:
+                self._setpoint_from_wd(session, out)
         self._update(out)
         return out
+
+    def _setpoint_from_wd(self, session, out: dict) -> None:
+        """HV is off and its setpoint was never seen (``R HV`` says only OFF), but the focus depends on
+        it: take the voltage that gives the SEM's own ``WD`` readback."""
+        c, f = out.get("focus_coarse"), out.get("focus_fine")
+        if not (isinstance(c, int) and isinstance(f, int)):
+            return
+        try:
+            kv = kv_from_wd_readback(c, f, float(session.sem.read("WD")))
+        except (C.ValidationError, ValueError):
+            return
+        if kv is not None:
+            out["hv_setpoint_kv"] = kv
 
     def refresh(self, items=ALL_ITEMS, priority: int = READ) -> concurrent.futures.Future:
         """Read *items* (default: everything shown in the GUI)."""
@@ -269,14 +299,22 @@ class SEMControl(MicroscopeControl):
         text = C.hv_setting(kv)
 
         def send(session, v):
-            session.sem.command(v)
             kv_ = float(v.split()[1])
-            ch = {"hv_setpoint_kv": kv_}
+            ch = self._send_hv(session, v, kv_)
             if self.state.get("hv_on"):
                 ch["hv_kv"] = kv_
             self._update(ch)
 
         return self._set_latest("hv", text, send, text)
+
+    @staticmethod
+    def _send_hv(session, text: str, kv: float) -> dict:
+        """Send the voltage setpoint and read the focus the SEM has set for it (the same WD)."""
+        session.sem.command(text)
+        ch = {"hv_setpoint_kv": kv}
+        for item in ("FOCUS C", "FOCUS F"):
+            ch.update(_parse(item, session.sem.read(item)))
+        return ch
 
     #: the accelerating voltage HV ON starts at (when HV was off)
     DEFAULT_HV_KV = 30.0
@@ -286,8 +324,7 @@ class SEMControl(MicroscopeControl):
         def job(session):
             if kv is not None and not self.state.get("hv_on"):
                 text = C.hv_setting(kv)
-                session.sem.command(text)
-                self._update({"hv_setpoint_kv": float(text.split()[1])})
+                self._update(self._send_hv(session, text, float(text.split()[1])))
             session.sem.hv_on()
             return self._read_items(session, ("HV", "EMI"))
 
@@ -317,8 +354,6 @@ class SEMControl(MicroscopeControl):
 
         def send(session, t):
             n = int(t.rsplit(" ", 1)[1])
-            if state_key == "focus_coarse":
-                n = max(n, COARSE_MIN)  # the SEM holds the coarse focus there
             if item is None:
                 session.sem.command(t)
                 self._update({state_key: n})
@@ -327,6 +362,8 @@ class SEMControl(MicroscopeControl):
             for _ in range(2):
                 session.sem.command(t)
                 got = _parse(item, session.sem.read(item)).get(state_key)
+                if state_key == "focus_coarse" and got is not None and n < got <= focus_for_wd(60.0, self.focus_kv())[0]:
+                    n = got  # the SEM holds the coarse focus at its lowest value, beyond WD 60
                 if got == n:
                     break
             self._update({state_key: got if got is not None else n})
@@ -460,25 +497,32 @@ class SEMControl(MicroscopeControl):
 
     def set_working_distance(self, mm: float) -> concurrent.futures.Future:
         """Set the working distance (mm, any value in 4–60) through the focus: ``FOCUS C`` and
-        ``FOCUS F`` from the focus table (s3000.focus_wd), not the SEM's whole-mm ``WD n``; both
-        are read back, so :meth:`working_distance_mm` follows."""
+        ``FOCUS F`` from the focus table (s3000.focus_wd) at the accelerating voltage in force when it
+        is sent, not the SEM's whole-mm ``WD n``; both are read back, so :meth:`working_distance_mm`
+        follows."""
         mm = float(mm)
         lo, hi = 4.0, float(WD_RANGE_MM[1])  # the focus table's range
         if not lo <= mm <= hi:
             raise ValueError(f"working distance must be {lo:g}–{hi:g} mm (got {mm:g})")
-        c, f = focus_for_wd(mm)
+        c, f = focus_for_wd(mm, self.focus_kv())
         with self._lock:  # a pending coarse / fine request is replaced by this WD
             self._targets["focus_coarse"] = C.focus("C", c)
             self._targets["focus_fine"] = C.focus("F", f)
 
         def send(session, value):
-            cc, ff = value
+            mm_, texts = value
+            with self._lock:  # ours are done with this WD (a later focus step starts from what is read back)
+                for key, text in texts.items():
+                    if self._targets.get(key) == text:
+                        del self._targets[key]
+            cc, ff = focus_for_wd(mm_, self.focus_kv())  # (an HV setting queued before it has been sent)
             session.sem.command(C.focus("C", cc))
             session.sem.command(C.focus("F", ff))
             self._update({"focus_coarse": cc, "focus_fine": ff})
             self._read_items(session, ("FOCUS C", "FOCUS F"))
 
-        return self._set_latest("wd", (c, f), send, f"WD {mm:.3f} mm (FOCUS C {c}, F {f})")
+        return self._set_latest("wd", (mm, {"focus_coarse": C.focus("C", c), "focus_fine": C.focus("F", f)}), send,
+                                f"WD {mm:.3f} mm (FOCUS C {c}, F {f})")
 
     # scan, detector -----------------------------------------------------------------
     def set_rotation(self, degrees: int) -> concurrent.futures.Future:

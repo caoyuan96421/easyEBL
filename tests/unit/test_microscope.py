@@ -95,11 +95,101 @@ def test_wd_from_focus_table():
         assert 0 <= f <= 4095 and wd_from_focus(c, f) == pytest.approx(wd, abs=0.002)
 
 
+#: (FOCUS C, FOCUS F) the S-3000 set for WD n at voltages that are not in the table (2026-12-13)
+FOCUS_OTHER_KV = {
+    16.5: {4: (11840, 2049), 20: (7027, 2049), 60: (4675, 2047)},
+    15.5: {4: (11465, 2047), 20: (6802, 2052), 60: (4524, 2044)},
+    14.0: {4: (10898, 2051), 10: (8288, 2049), 20: (6448, 2043), 35: (5214, 2052), 60: (4278, 2043)},
+    8.0: {4: (8155, 2047), 10: (6183, 2042), 20: (4789, 2043), 35: (3852, 2047), 60: (3138, 2051)},
+    4.0: {4: (5688, 2047), 10: (4285, 2049), 20: (3295, 2052), 35: (2630, 2051), 60: (2123, 2050)},
+    1.2: {4: (3021, 2042), 10: (2244, 2049), 20: (1698, 2044), 35: (1330, 2053), 60: (1051, 2047)},
+}
+
+
+def test_wd_follows_the_accelerating_voltage():
+    """The focus for a WD goes with √V* (and a measured correction at 15 kV and below)."""
+    from easyebl.microscope.s3000 import focus_kv_data, focus_wd as fw
+
+    for wd, (c, f) in fw.WD_TABLE.items():  # 30 kV: the table itself, as without a voltage
+        assert fw.wd_from_focus(c, f, 30) == fw.wd_from_focus(c, f) == pytest.approx(wd, abs=1e-6)
+        assert fw.focus_for_wd(wd, 30.0) == fw.focus_for_wd(wd)
+    rows = {kv: dict(zip(focus_kv_data.WDS, row)) for kv, row in focus_kv_data.MEASURED.items()}
+    for kv, row in {**rows, **FOCUS_OTHER_KV}.items():
+        for wd, (c, f) in row.items():  # within 2 counts (the 30 kV table's own repeatability), 0.3 % of the WD
+            assert fw.effective_focus(*fw.focus_for_wd(wd, kv)) == pytest.approx(fw.effective_focus(c, f), abs=2.1)
+            assert fw.wd_from_focus(c, f, kv) == pytest.approx(wd, rel=0.002), (kv, wd)
+    for kv in (0.3, 0.5, 4.2, 15.0, 15.1, 22.0, 29.9):  # invertible, falling, above the lowest coarse focus
+        w = [fw.wd_from_focus(*fw.focus_for_wd(x, kv), kv) for x in (4.0, 7.3, 15.0, 33.3, 59.9)]
+        assert w == pytest.approx([4.0, 7.3, 15.0, 33.3, 59.9], abs=0.03)
+        assert fw.coarse_min(kv) < fw.focus_for_wd(60, kv)[0]
+    assert fw.coarse_min(30) == fw.COARSE_MIN
+    assert fw.counts_per_mm(15, 5) == pytest.approx(0.41 * fw.counts_per_mm(15, 30), rel=0.02)
+    # HV off, the setpoint unknown: from the SEM's whole-mm WD readback (this one: 20 kV)
+    assert fw.kv_from_wd_readback(7241, 2053, 24) == 20.0
+    assert fw.kv_from_wd_readback(*fw.WD_TABLE[24], 24) == 30.0
+
+
+def test_a_new_voltage_keeps_the_wd(mic):
+    """The SEM sets its focus anew for another voltage; the WD stays, set and read at the voltage in force."""
+    from easyebl.microscope.s3000.focus_wd import focus_for_wd
+
+    link, sem, stage = mic
+    sim = link.session.simulator
+    sem.set_working_distance(11.25).result(10)
+    seen = []
+    sem.add_listener(lambda ch: seen.append(ch["wd_mm"]) if "wd_mm" in ch else None)
+    for kv in (30, 5, 1.5, 20):
+        sem.set_hv(kv).result(10)
+        assert sem.focus_kv() == kv and sem.state["focus_coarse"] == int(sim.sem["FOCUS C"])
+        assert abs(sem.state["focus_coarse"] - focus_for_wd(11.25, kv)[0]) <= 1
+        assert sem.working_distance_mm() == pytest.approx(11.25, abs=0.01)
+    sim.set_kv("10.0")  # on the SEM's own panel: seen with the next HV read, focus and voltage together
+    sem.refresh(("HV",)).result(10)
+    assert sem.focus_kv() == 10 and sem.working_distance_mm() == pytest.approx(11.25, abs=0.01)
+    assert seen == [] or all(abs(w - 11.25) < 0.01 for w in seen)  # never a WD of mixed voltages
+    # a WD queued behind a voltage: set for the new one; a focus step then starts from what was read back
+    busy = _block(link, 0.2)
+    sem.set_hv(3)
+    sem.set_working_distance(20).result(10)
+    busy.result(10)
+    assert (sem.state["focus_coarse"], sem.state["focus_fine"]) == focus_for_wd(20, 3)
+    assert sim.wd_mm() == pytest.approx(20, abs=0.01)
+    sem.set_hv(25).result(10)
+    c = sem.state["focus_coarse"]
+    sem.focus(1, coarse=True).result(10)
+    assert sem.state["focus_coarse"] == c + sem.coarse_focus_step
+    # low voltage: coarse values far below the 30 kV minimum are valid
+    sem.set_hv(2).result(10)
+    assert sem.set_focus("C", 1500).result(10) == 1500 and 50 < sem.working_distance_mm() < 60
+
+
+def test_hv_off_uses_the_setpoint():
+    """HV off: the focus belongs to the setpoint – unknown at the start, taken from the SEM's own WD."""
+    link = MicroscopeLink.simulated(command_delay_s=0.0)
+    try:
+        sim = link.session.simulator
+        sim.sem["HV_ON"] = False
+        sem = SEMControl(link, polling=False, refresh_on_start=False)
+        sem.refresh().result(10)
+        assert sem.state["hv_on"] is False and sem.accelerating_voltage_kv() is None
+        assert sem.focus_kv() == 20.0 and sem.working_distance_mm() == pytest.approx(15, abs=0.01)
+        n = len(sim.received)
+        sem.refresh().result(10)
+        assert "R WD" not in sim.received[n:]  # once is enough
+        sem.hv_on().result(10)  # 30 kV
+        assert sem.focus_kv() == 30.0 and sem.working_distance_mm() == pytest.approx(15, abs=0.01)
+        sem.hv_off().result(10)
+        assert sem.focus_kv() == 30.0 and sem.working_distance_mm() == pytest.approx(15, abs=0.01)
+    finally:
+        link.close()
+
+
 def test_sem_computes_wd_from_the_focus(mic):
     link, sem, stage = mic
     sim = link.session.simulator
     from easyebl.microscope.s3000.focus_wd import focus_for_wd
 
+    sem.set_hv(30).result(10)
     n0 = len(sim.received)
     sem.set_working_distance(22.0).result(10)  # through the focus: FOCUS C and F of the table
     assert sim.sem["FOCUS C"] == "9262" and sem.state["focus_coarse"] == 9262

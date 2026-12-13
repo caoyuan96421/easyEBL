@@ -129,7 +129,7 @@ def test_the_engine_holds_the_sem_on_external_scan_between_captures(tmp_path, mo
 @pytest.fixture
 def sim_tuner(tmp_path):
     """The simulators: the SEM image blurs with the simulated focus and stigmator (best: FOCUS C
-    10670, FOCUS F 2300, stigmator X 2400, Y 1808)."""
+    10670, FOCUS F 2300 at 30 kV, stigmator X 2400, Y 1808)."""
     from easyebl.app.backend import SystemBackend
     from easyebl.app.config import SystemConfig
 
@@ -141,6 +141,7 @@ def sim_tuner(tmp_path):
     b.engine.update(nx=640, ny=480)
     sem.set_stigmator("X", 2400).result(5)
     sem.set_stigmator("Y", 1808).result(5)
+    sem.set_hv(30).result(5)
     sem.set_focus("C", 10670).result(5)
     events = []
     b.microscope.autotune.add_listener(lambda e: events.append(e.get("text", "")))
@@ -167,6 +168,25 @@ def test_auto_focus_searches_near_the_present_value_first(sim_tuner, start):
     assert abs(r.final["focus_fine"] - 2300) <= max(2 * t.focus_tolerance_counts(), 30)
     assert not any("whole range" in e for e in events)  # a peak or a trend near the start
     assert r.steps <= 22  # the full-range grid alone is 9 images, then the halvings to 1 count
+
+
+def test_auto_focus_at_a_low_voltage(sim_tuner):
+    """5 kV: the coarse focus lies below its 30 kV minimum (5174) and the steps are smaller in counts."""
+    from easyebl.microscope.s3000.focus_wd import wd_from_focus
+
+    b, sem, t, _ = sim_tuner
+    per_mm = t.counts_per_mm()
+    sem.set_hv(5).result(5)
+    assert sem.state["focus_coarse"] < 5174 and 0.35 < t.counts_per_mm() / per_mm < 0.5
+    best = wd_from_focus(10670, 2300)  # (at 30 kV)
+    sem.set_working_distance(best + 0.02).result(5)
+    r = t.run_focus("auto")
+    assert r.ok, r.message
+    assert sem.working_distance_mm() == pytest.approx(best, abs=0.01)
+    sem.set_working_distance(best + 0.6).result(5)  # too far for FOCUS F near the start: coarse steps
+    r = t.run_focus("coarse")
+    assert r.ok, r.message
+    assert r.final["focus_coarse"] < 5174 and sem.working_distance_mm() == pytest.approx(best, abs=0.1)
 
 
 def test_auto_stigmation_searches_near_the_present_value_first(sim_tuner):

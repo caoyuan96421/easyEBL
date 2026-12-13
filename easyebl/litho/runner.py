@@ -91,9 +91,10 @@ from .writer import ExposureParameters
 
 #: the WD a run keeps: within this of the field size's nominal WD (mm; else set to the nominal)
 WD_RANGE_MM = 2.0
-#: the focus tolerance of the beam calibration's WD search: at least this many FOCUS F steps
+#: the focus tolerance of the beam calibration's WD search: at least this many FOCUS F steps (they are
+#: larger in mm at a low accelerating voltage)
 FOCUS_TOL_FINE_STEPS = 4
-#: … or this (mm) when the fine-focus step is not known
+#: … and at least this (mm)
 FOCUS_TOL_DEFAULT_MM = 0.002
 
 #: the focus on the calibration grid: the stage Z moved back and the focus asked again after a nudge,
@@ -1601,7 +1602,7 @@ class ScheduleRunner:
 
     def focus_tolerance_mm(self) -> float:
         """How close the focus found must be to the target WD: a quarter of the depth of focus, at
-        least FOCUS_TOL_FINE_STEPS fine-focus steps (a hand focus is not finer)."""
+        least FOCUS_TOL_FINE_STEPS fine-focus steps and FOCUS_TOL_DEFAULT_MM (a hand focus is not finer)."""
         dof = fine = None
         try:
             dof = self.hw.depth_of_focus_mm()
@@ -1611,7 +1612,7 @@ class ScheduleRunner:
             fine = self.hw.fine_focus_step_mm()
         except Exception:  # noqa: BLE001
             pass
-        lo = FOCUS_TOL_FINE_STEPS * float(fine) if fine else FOCUS_TOL_DEFAULT_MM
+        lo = max(FOCUS_TOL_DEFAULT_MM, FOCUS_TOL_FINE_STEPS * float(fine) if fine else 0.0)
         return max(lo, float(dof) / 4.0 if dof else 0.0)
 
     def _focus_as_last(self, i: int) -> None:

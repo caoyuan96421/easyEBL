@@ -352,8 +352,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
         # --- focus / WD and stigmator
         self.wd = _dspin(3.0, 60.0, 3, 15.0, 0.1, " mm")
-        self.wd.setToolTip("working distance computed from the coarse and fine focus; a new value sets the "
-                           "focus (FOCUS C and F from the focus table)")
+        self.wd.setToolTip("working distance computed from the coarse and fine focus at the accelerating voltage; "
+                           "a new value sets the focus (FOCUS C and F from the focus table)")
         self.wd.valueChanged.connect(lambda v: self._user(sem.set_working_distance, float(v)))
         row("Focus (WD)", self.wd)
 

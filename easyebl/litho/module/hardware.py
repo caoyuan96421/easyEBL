@@ -204,22 +204,20 @@ class BackendHardware(LithoHardware):
         if t is None:
             return None
         try:
-            from ..microscope.s3000.focus_wd import FINE_WEIGHT
+            from ...microscope.s3000.focus_wd import FINE_WEIGHT
 
             return float(t.focus_tolerance_counts()) * FINE_WEIGHT / float(t.counts_per_mm())
         except Exception:  # noqa: BLE001
             return None
 
     def fine_focus_step_mm(self):
-        """One FOCUS F count in mm of WD at the present focus (the focus table)."""
+        """One FOCUS F count in mm of WD at the present focus and accelerating voltage (the focus table)."""
         sem = getattr(self.bundle, "sem", None) if self.bundle is not None else None
         try:
-            from ..microscope.s3000.focus_wd import FINE_WEIGHT, effective_focus, focus_for_wd
+            from ...microscope.s3000.focus_wd import FINE_WEIGHT, counts_per_mm, focus_kv
 
             wd = sem.working_distance_mm() if sem is not None else None
-            wd = min(max(float(wd if wd is not None else 15.0), 4.05), 59.95)
-            per_mm = abs(effective_focus(*focus_for_wd(wd - 0.05)) - effective_focus(*focus_for_wd(wd + 0.05))) / 0.1
-            return FINE_WEIGHT / per_mm if per_mm > 0 else None
+            return FINE_WEIGHT / counts_per_mm(float(wd if wd is not None else 15.0), focus_kv(sem))
         except Exception:  # noqa: BLE001
             return None
 

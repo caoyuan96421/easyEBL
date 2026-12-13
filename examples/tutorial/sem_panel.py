@@ -13,7 +13,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from easyebl.litho.schedule import MAGNIFICATIONS
 from easyebl.microscope.s3000.commands import MAG_TABLE
-from easyebl.microscope.s3000.focus_wd import COARSE_MIN, FINE_WEIGHT
+from easyebl.microscope.s3000.focus_wd import FINE_WEIGHT, coarse_min
 
 __all__ = ["SEMPanel", "KNOBS"]
 
@@ -165,7 +165,7 @@ class SEMPanel(QtWidgets.QDialog):
             if not 200 <= f <= 3895:  # the fine range is used up: the rest goes to the coarse focus
                 d = round((f - 2048) * FINE_WEIGHT)
                 c, f = c + d, round(f - d / FINE_WEIGHT)
-            sem["FOCUS C"], sem["FOCUS F"] = str(min(16383, max(COARSE_MIN, c))), str(min(4095, max(0, f)))
+            sem["FOCUS C"], sem["FOCUS F"] = str(min(16383, max(coarse_min(sem["HV_SET"]), c))), str(min(4095, max(0, f)))
 
     def _magnification(self) -> float:
         t = str(self.instrument.sem["MAG"]).strip().lower()

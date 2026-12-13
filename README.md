@@ -502,9 +502,9 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   closed and opened again and everything is read again (a lost reply may or may not have been
   executed: the reads show what the instrument did).
 * **`SEMControl`** (column HAL): HV setpoint / on / off, magnification (the 65-step list), working
-  distance (never read from the SEM: computed from the coarse and fine focus through the S-3000's
+  distance (computed from the coarse and fine focus and the accelerating voltage through the S-3000's
   focus table, µm resolution; setting a WD, any value in 4–60 mm, sends the table's `FOCUS C` and
-  `FOCUS F`), coarse/fine focus, stigmator, condenser coarse/fine (raw 0–99), SEM display contrast /
+  `FOCUS F` for the voltage in force), coarse/fine focus, stigmator, condenser coarse/fine (raw 0–99), SEM display contrast /
   brightness / scan mode / freeze, detector, AFC / ASF / ABC / AGA (AFC / ASF are no longer in the
   GUIs: easyEBL's own auto focus / stigma replace them).  A focus setting is confirmed by one
   readback (written again once if the SEM reports something else, then an error).  A stigmator

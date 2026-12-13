@@ -97,13 +97,13 @@ class SimulatedInstrument:
             "RUN": "ON",
             "EMI": "10",
             "HV": "OFF",
-            "HV_SET": "15.0",
+            "HV_SET": "30.0",
             "HV_ON": False,
             "BEAM C": "50",
             "BEAM F": "50",
             "BEAM2 C": "50",
             "BEAM2 F": "50",
-            "FOCUS C": "10670",  # WD 15 (see focus_wd)
+            "FOCUS C": "10670",  # WD 15 at 30 kV (see focus_wd)
             "FOCUS F": "2048",
             "MAG": "100",
             "STG X": "2048",
@@ -234,6 +234,21 @@ class SimulatedInstrument:
             print("simulator error", exc)
 
     # ------------------------------------------------------------------ SEM
+    def set_kv(self, kv: str) -> None:
+        """The voltage setpoint; like the S-3000 the focus follows it, at the same WD (HV on or off)."""
+        from .focus_wd import focus_for_wd
+
+        wd = self.wd_mm()
+        self.sem["HV_SET"] = str(kv)
+        c, f = focus_for_wd(wd, float(kv))
+        self.sem["FOCUS C"], self.sem["FOCUS F"] = str(c), str(f)
+
+    def wd_mm(self) -> float:
+        """The WD in focus: the focus values at the voltage setpoint."""
+        from .focus_wd import wd_from_focus
+
+        return wd_from_focus(int(self.sem["FOCUS C"]), int(self.sem["FOCUS F"]), float(self.sem["HV_SET"]))
+
     def _sem(self, line: str) -> tuple[str, str | None]:
         s = self.sem
         tok = line.split(" ")
@@ -247,9 +262,7 @@ class SimulatedInstrument:
             if key in ("ROTATION", "DYNF", "TILTC"):
                 return "G0", (s[key + "_SET"] if s[key] == "ON" else "OFF")
             if key == "WD":  # like the S-3000: the focus read through the WD table, whole mm
-                from .focus_wd import wd_from_focus
-
-                return "G0", str(int(round(wd_from_focus(int(s["FOCUS C"]), int(s["FOCUS F"])))))
+                return "G0", str(int(round(self.wd_mm())))
             return "G0", s[key]
 
         def num(v: str, lo: int, hi: int) -> bool:
@@ -297,16 +310,16 @@ class SimulatedInstrument:
                 C.format_hv(args[0])
             except Exception:
                 return "E9", None
-            s["HV_SET"] = args[0]
+            self.set_kv(args[0])
             return "G0", None
         if head in ("BEAM", "BEAM2") and n == 2 and args[0] in ("C", "F"):
             return setv(f"{head} {args[0]}", args[1], 0, 99), None
         if head == "FOCUS" and n == 2 and args[0] in ("C", "F"):
             r = setv(f"FOCUS {args[0]}", args[1], 0, 16383 if args[0] == "C" else 4095)
             if r == "G0" and args[0] == "C":
-                from .focus_wd import COARSE_MIN
+                from .focus_wd import coarse_min
 
-                s["FOCUS C"] = str(max(int(s["FOCUS C"]), COARSE_MIN))  # the S-3000 holds it there
+                s["FOCUS C"] = str(max(int(s["FOCUS C"]), coarse_min(float(s["HV_SET"]))))  # the S-3000 holds it there
             return r, None
         if head == "STG" and n == 2 and args[0] in ("X", "Y"):
             return setv(f"STG {args[0]}", args[1], 0, 4095), None
@@ -360,9 +373,10 @@ class SimulatedInstrument:
         if head == "WD" and n == 1:
             r = setv("WD", args[0], 3, 60)
             if r == "G0":  # like the S-3000: WD n sets the coarse focus and centres the fine focus
-                from .focus_wd import WD_TABLE
+                from .focus_wd import KV_REF, WD_TABLE, focus_for_wd
 
-                c, f = WD_TABLE.get(int(args[0]), (16383, 4095))
+                n_, kv = int(args[0]), float(s["HV_SET"])
+                c, f = WD_TABLE.get(n_, (16383, 4095)) if kv == KV_REF else focus_for_wd(n_, kv)
                 s["FOCUS C"], s["FOCUS F"] = str(c), str(f)
             return r, None
         if head == "#STAGE" and args in (["ON"], ["OFF"]):

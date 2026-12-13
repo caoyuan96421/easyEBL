@@ -13,6 +13,7 @@ from easyebl.hal import DAQConfig, DAQManager, SimParams, SimulatedBackend  # no
 from easyebl.imaging.engine import EngineOptions, ImagingEngine  # noqa: E402
 from easyebl.microscope import MicroscopeLink, SEMControl, StageControl  # noqa: E402
 from easyebl.microscope.bundle import MicroscopeBundle  # noqa: E402
+from easyebl.microscope.s3000.focus_wd import focus_for_wd  # noqa: E402
 from easyebl.microscope.settings import MicroscopeSettings  # noqa: E402
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from easyebl.microscope.gui import MoveDialog  # noqa: E402
@@ -67,9 +68,10 @@ def test_microscope_window(qtbot, bundle):
     qtbot.waitUntil(lambda: bundle.sem.state.get("hv_setpoint_kv") == 12.5, timeout=3000)
     # readbacks changed elsewhere (the SEM panel) appear without sending anything back
     n_sent = len(bundle.link.session.simulator.received)
-    bundle.link.session.simulator.sem["FOCUS C"] = "9262"  # focused at WD 22 on the SEM panel
+    c22 = focus_for_wd(22, 12.5)[0]
+    bundle.link.session.simulator.sem["FOCUS C"] = str(c22)  # focused at WD 22 on the SEM panel
     bundle.sem.refresh(("FOCUS C",)).result(5)
-    qtbot.waitUntil(lambda: w.focus_c.value() == 9262 and abs(w.wd.value() - 22.0) < 0.01, timeout=2000)
+    qtbot.waitUntil(lambda: w.focus_c.value() == c22 and abs(w.wd.value() - 22.0) < 0.01, timeout=2000)
     time.sleep(0.3)
     assert len(bundle.link.session.simulator.received) == n_sent + 1  # only the R FOCUS C read
     # stage: on its own port; no enable button
@@ -162,8 +164,9 @@ def test_sem_window_with_microscope(qtbot, bundle, tmp_path):
         qtbot.waitUntil(lambda: bundle.sem.magnification() == 1200, timeout=5000)
         qtbot.waitUntil(lambda: abs(eng.calibration.field_size_um - 100.0 / 1.2) < 1e-6, timeout=3000)
         assert be.params.field_size_um == pytest.approx(100.0 / 1.2)  # the simulated SEM zooms too
+        f0 = bundle.sem.state["focus_fine"]
         bundle.sem.focus(+1)
-        qtbot.waitUntil(lambda: bundle.sem.state["focus_fine"] == 2048 + bundle.sem.focus_step, timeout=3000)
+        qtbot.waitUntil(lambda: bundle.sem.state["focus_fine"] == f0 + bundle.sem.focus_step, timeout=3000)
         # a capture saves the microscope state with the image
         w.scan.b_run.click()
         qtbot.waitUntil(lambda: w.view.frame() is not None, timeout=15000)

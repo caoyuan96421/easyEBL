@@ -381,15 +381,14 @@ class AutoTuner:
 
     # ------------------------------------------------------------------ step size
     def counts_per_mm(self) -> float:
-        """Coarse focus counts per mm of WD at the present focus (the focus table's slope)."""
-        from ..microscope.s3000.focus_wd import effective_focus, focus_for_wd, wd_from_focus
+        """Coarse focus counts per mm of WD at the present focus and accelerating voltage (the focus
+        table's slope)."""
+        from ..microscope.s3000.focus_wd import counts_per_mm, focus_kv, wd_from_focus
 
+        kv = focus_kv(self.sem)
         c, f = self.sem.state.get("focus_coarse"), self.sem.state.get("focus_fine")
-        wd = wd_from_focus(c, f) if isinstance(c, int) and isinstance(f, int) else 15.0
-        wd = min(max(wd, 4.05), 59.95)
-        e1 = effective_focus(*focus_for_wd(wd - 0.05))
-        e2 = effective_focus(*focus_for_wd(wd + 0.05))
-        return abs(e1 - e2) / 0.1
+        wd = wd_from_focus(c, f, kv) if isinstance(c, int) and isinstance(f, int) else 15.0
+        return counts_per_mm(wd, kv)
 
     def focus_step_counts(self) -> float:
         """Focus step (coarse counts) that blurs a test image by ≈ blur_px pixels at this field."""
@@ -475,7 +474,8 @@ class _nullcontext:
         return False
 
 
-_LIMITS = {"focus_coarse": (5174, 16383), "focus_fine": (0, 4095), "stig_x": (0, 4095), "stig_y": (0, 4095)}
+#: (the coarse focus' lowest value goes with the accelerating voltage: _Ctx.limits)
+_LIMITS = {"focus_coarse": (0, 16383), "focus_fine": (0, 4095), "stig_x": (0, 4095), "stig_y": (0, 4095)}
 
 
 class _Ctx:
@@ -493,6 +493,9 @@ class _Ctx:
         self.coarse_step = tuner.coarse_step_counts() if "focus_coarse" in start else 1
         self._score: tuple | None = None  # (image, sharpness) at the present settings
         self.focus_tol = 1.0  # FOCUS F counts: the depth of focus (AutoTuner.focus_tolerance_counts)
+        from ..microscope.s3000.focus_wd import coarse_min, focus_kv
+
+        self.limits = dict(_LIMITS, focus_coarse=(coarse_min(focus_kv(tuner.sem)), _LIMITS["focus_coarse"][1]))
 
     @property
     def score_now(self) -> float | None:
@@ -516,7 +519,7 @@ class _Ctx:
         moves at most one coarse step (0.1 mm of WD) per setting: a larger change is walked."""
         if check:
             self.check()
-        lo, hi = _LIMITS[key]
+        lo, hi = self.limits[key]
         v = int(min(hi, max(lo, round(value))))
         if key == "focus_coarse":
             step = self.coarse_step
@@ -603,7 +606,7 @@ class _Ctx:
         value set, or None (no peak or trend: the caller searches the whole range; the start value
         is set again)."""
         o = self.t.options
-        lo, hi = _LIMITS[key]
+        lo, hi = self.limits[key]
         x0 = self.cur[key]
         pts: dict[int, float] = {}
 
@@ -729,7 +732,7 @@ class _Ctx:
         n = max(1, int(round(o.coarse_range_mm / o.coarse_step_mm)))
         x0 = self.start[key]
         self.set(key, x0)
-        lo, hi = _LIMITS[key]
+        lo, hi = self.limits[key]
         pts = self.sweep(key, step, max(lo, x0 - n * step), min(hi, x0 + n * step),
                          f"the ±{o.coarse_range_mm:g} mm range")
         best = max(pts, key=pts.get)
@@ -747,7 +750,7 @@ class _Ctx:
         magnification: at most 4 steps *h*), then halving the step around the sharpest value down to
         1 count (two new values per halving); the sharpest value measured is kept."""
         key = "focus_fine"
-        lo, hi = _LIMITS[key]
+        lo, hi = self.limits[key]
         o = self.t.options
         pts: dict[int, float] = {}
 
@@ -787,7 +790,7 @@ class _Ctx:
 
     def golden(self, label: str, key: str) -> int:
         """Full-range golden-section search of one stigmator axis, then a parabola."""
-        lo, hi = _LIMITS[key]
+        lo, hi = self.limits[key]
         q = 16  # the stigmator's step
         minstep = self.t.options.stig_min_step
         pts: dict[int, float] = {}

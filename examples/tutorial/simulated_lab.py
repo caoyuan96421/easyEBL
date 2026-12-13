@@ -167,7 +167,8 @@ class Lab:
         """(σ along the astigmatism's axis, σ across it (µm), the axis' angle)."""
         from easyebl.microscope.s3000.focus_wd import wd_from_focus
 
-        dz = (wd_from_focus(self._sem("FOCUS C", 10670), self._sem("FOCUS F", 2048)) - best_wd_mm) * 1000.0
+        dz = (wd_from_focus(self._sem("FOCUS C", 10670), self._sem("FOCUS F", 2048), self._sem("HV_SET", 30.0))
+              - best_wd_mm) * 1000.0
         ex, ey = self._sem("STG X", 2048) - BEST_STIG[0], self._sem("STG Y", 2048) - BEST_STIG[1]
         a = math.hypot(ex, ey) * 0.5
         s0 = 0.03
@@ -427,7 +428,7 @@ def start_app(folder: Path, gds: Path | None = None, confirm=None, delay_s: floa
     for key, um, per in (((0, 0), CHIP_XY[0], XY_PULSES_PER_UM), ((0, 1), CHIP_XY[1], XY_PULSES_PER_UM),
                          ((2, 0), Z_CAL, Z_PULSES_PER_UM)):
         stage.axes[key].position = int(round(um * per))
-    sim.sem["HV_SET"] = sim.sem["HV"] = "30.0"
+    mic.sem.set_hv(30).result(30)
     mic.sem.set_magnification(250).result(30)
     mic.sem.apply_preset(PRESETS[0]).result(30)
     mic.sem.set_working_distance(27.0).result(30)

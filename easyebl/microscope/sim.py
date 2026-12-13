@@ -40,7 +40,7 @@ def simulated_session(command_delay_s: float = 0.25, stage_speed_pulses_s: float
         stage_delay_s = min(float(command_delay_s), 0.15)
     sim = SlowSimulatedInstrument(SimOptions(command_delay=float(command_delay_s), stage_speed=stage_speed_pulses_s,
                                              auto_delay=max(0.3, 4 * command_delay_s)))
-    sim.sem["HV_SET"] = hv_kv
+    sim.set_kv(hv_kv)  # (the focus for WD 15 mm at this voltage)
     sim.sem["HV_ON"] = bool(hv_on)
     sim.sem["HV"] = hv_kv if hv_on else "OFF"
     sim.sem["MAG"] = mag

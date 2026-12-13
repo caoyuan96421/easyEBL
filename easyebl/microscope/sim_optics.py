@@ -37,7 +37,8 @@ class SimOptics:
 
     def defocus_um(self) -> float:
         c, f = self._get("FOCUS C", 10670), self._get("FOCUS F", 2048)
-        return (wd_from_focus(c, f) - wd_from_focus(*self.best_focus)) * 1000.0
+        kv = self.instrument.sem.get("HV_SET")
+        return (wd_from_focus(c, f, kv) - wd_from_focus(*self.best_focus)) * 1000.0
 
     def blur(self) -> tuple:
         dz = self.defocus_um()
