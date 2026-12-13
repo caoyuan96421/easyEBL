@@ -691,9 +691,12 @@ and a pan / zoom step about 20 ms (it was about 0.3 s).  Lines are 1 px wide (th
 and the alignment markers; the gray GDS around them (dose 0, outside the fields) and the stage
 positions are left out (nothing written and no marker: Zoom to all).
 
-Right click on the plot (or *Stage → Move stage…*): **Move stage…** to the clicked position, to a
-Global / Local marker of a chosen chip, or to a stage position – in X / Y only: Z and the focus
-stay.
+**Move stage…** (right click on the plot, the toolbar, or the *Stage* menu) moves in X / Y only: Z and the
+focus stay.  Choose *To the clicked position* (the default after a right click), *To* typed coordinates, *By* a typed
+distance (the default otherwise), *To a marker of the chip* (Global / Local), or *To a stage position*.
+*To* and *By* take **chip coordinates** (the axes of the chip's GDS, with its alignment when it has one) or
+**stage coordinates** (on the S-3000 the stage's X runs against the chip's).  *To* starts at the present position.
+*By* in chip coordinates follows the directions on the plot and works without a chip too.
 
 The status bar is one line: the chip and field size of the step selected in the schedule (⚠ when
 its field size or calibrations need attention), its fields and the polygons / lines / dots they

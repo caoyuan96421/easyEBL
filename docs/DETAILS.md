@@ -796,7 +796,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | Schedule panel | Add ▾, Dup, Del, ▲, ▼, Schedule settings…, Clear Measured Current, Run, Run from selected, Pause, Abort |
 
 - New chip: origin = present stage position, no WD (shown as 0.0000 mm): a run that exposes it is refused until one is set.
-- *Move stage…* moves X / Y only. *Go to* (height map point) and *Go to the selected step's first field* also set Z = Z_cal and the WD.
+- *Move stage…* moves X / Y only: to the click, *To* / *By* typed chip or stage coordinates, to a marker, to a stage position. Opened by right click it starts at *To the clicked position*, else at *By*. Chip coordinates use the map in force of the chip chosen at the top (`ChipTransform`: nominal or Global Align); *By* uses its linear part only, so chip +X is stage −X with mirror X on; without a chip it uses the stage axes' mirror, and *To* offers stage coordinates only. *Go to* (height map point) and *Go to the selected step's first field* also set Z = Z_cal and the WD.
 - Plot: green FoV solid = field calibration valid at the present magnification; dashed "FoV (inferred)" = rotation from the calibration of the closest magnification, or the stage axes only; red = SEM window's scan area; gray = GDS content; magenta = Global, cyan = Local markers.
 - Simulate write sends nothing to the hardware.
 

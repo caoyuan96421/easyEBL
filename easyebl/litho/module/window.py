@@ -315,8 +315,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                                   self.view.zoom_pattern)
         self.a_move_pattern = act("move_pattern", "Move pattern", "move the selected chip's pattern (its CCS) on "
                                   "the stage (Ctrl+M)", lambda: self.move_chip_dialog())
-        self.a_move_stage = act("move_stage", "Move stage", "move the stage to a position, a marker or a stage "
-                                "position", lambda: self.move_stage_dialog())
+        self.a_move_stage = act("move_stage", "Move stage", "move the stage by a distance, to a position, a marker "
+                                "or a stage position", lambda: self.move_stage_dialog())
         self.a_show_stage = act("sample_stage", "Show Stage", "outline a sample stage (mount) in grey: click to "
                                 "choose it (or No stage); display only")
         self.a_show_stage.setCheckable(True)  # checked: a stage is shown (the menu sets it)
@@ -1191,12 +1191,14 @@ class LithoWindow(QtWidgets.QMainWindow):
         return click_t, markers, positions
 
     def move_stage_dialog(self, click=None, exec_: bool = True):
-        """Move stage…: to the clicked position, a marker of a chip or a stage position – X / Y only
-        (Z and the focus stay)."""
+        """Move stage…: to the clicked position (*click*: the plot's context menu), to or by typed chip or
+        stage coordinates, to a marker of a chip or a stage position – X / Y only (Z and the focus stay)."""
         if self._running():
             return None
         c, markers, positions = self.stage_targets(click)
-        d = MoveStageDialog(c, markers, positions, chip=self._selected_chip(), parent=self)
+        d = MoveStageDialog(c, markers, positions, chip=self._selected_chip(), parent=self,
+                            maps={n: self._chip_map(n) for n in markers}, stage=self.hw.stage_position,
+                            axes=self.axes)
         self._move_stage_dialog = d
         if not exec_:
             return d

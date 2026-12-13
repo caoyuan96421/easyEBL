@@ -11,6 +11,7 @@
   `%APPDATA%\easyEBL\easyebl.log`.
 - SEM images are saved in your Pictures folder (before: `captures` in the folder easyEBL was started from); EDS and
   Lithography file dialogs start in Documents until you choose a folder.
+- Lithography, *Move stage…*: *To* and *By* typed chip or stage coordinates.
 - Fixed: below 30 kV the auto focus could not go to the coarse focus values needed there.
 
 ## 0.9.5 (2026-12-12)

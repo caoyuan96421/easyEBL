@@ -16,7 +16,7 @@ from PySide6 import QtCore, QtWidgets  # noqa: E402
 
 from easyebl.app.config import SystemConfig  # noqa: E402
 from easyebl.litho.beamcal import BeamCalConfig, BeamCalibration  # noqa: E402
-from easyebl.litho.coords import S3000_AXES  # noqa: E402
+from easyebl.litho.coords import S3000_AXES, ChipTransform  # noqa: E402
 from easyebl.litho.fieldcal import Condition  # noqa: E402
 from easyebl.litho.height import ChipHeight  # noqa: E402
 from easyebl.litho.runner import MarkRequest, SimulatedHardware  # noqa: E402
@@ -1535,6 +1535,43 @@ def test_move_stage_dialog(win, demo, qtbot, monkeypatch):
     assert d.b_marker.isChecked() and d.value() == (pytest.approx(ms[1][1][0]), pytest.approx(ms[1][1][1]))
     d.position.setCurrentIndex(1)
     assert d.b_position.isChecked() and d.value() == (4700.0, 5000.0)
+    # typed coordinates, of the chip (origin (5000, 5000), X mirrored) or of the stage
+    ok = d.bb.button(QtWidgets.QDialogButtonBox.Ok)
+    assert d.to_coord.currentText() == d.by_coord.currentText() == "Chip coordinate"
+    sx, sy = win.hw.stage_position()
+    assert (d.to_x.value(), d.to_y.value()) == pytest.approx((5000.0 - sx, sy - 5000.0))  # To: where it is
+    d.to_x.setValue(30.0)
+    d.to_y.setValue(-20.0)
+    assert d.b_to.isChecked() and d.value() == pytest.approx((4970.0, 4980.0))
+    d.to_coord.setCurrentIndex(1)  # the typed numbers stay
+    assert d.to_coord.currentText() == "Stage coordinate" and d.value() == (30.0, -20.0)
+    d.by_x.setValue(100.0)
+    d.by_y.setValue(7.0)
+    assert d.b_by.isChecked() and d.value() == pytest.approx((sx - 100.0, sy + 7.0)) and ok.isEnabled()
+    d.by_coord.setCurrentIndex(1)
+    assert d.value() == pytest.approx((sx + 100.0, sy + 7.0))
+    # an aligned chip: To with its rotation and shift, By with the rotation only
+    a = 0.01
+    rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) @ win.axes.matrix
+    win.chips["Demo chip"] = ChipTransform(rot, (5003.0, 4998.0), measured=True)
+    d = win.move_stage_dialog(exec_=False)  # from the toolbar: By, nothing typed yet
+    qtbot.addWidget(d)
+    ok = d.bb.button(QtWidgets.QDialogButtonBox.Ok)
+    assert d.b_by.isChecked() and not d.b_click.isEnabled() and d.value() is None and not ok.isEnabled()
+    d.by_x.setValue(1000.0)
+    assert d.value() == pytest.approx((sx - 1000.0 * np.cos(a), sy - 1000.0 * np.sin(a)))
+    d.to_x.setValue(0.0)
+    d.to_y.setValue(0.0)
+    assert d.value() == pytest.approx((5003.0, 4998.0))
+    win.chips.pop("Demo chip")
+    # no chip: By still has the plot's directions (X mirrored), To only the stage's coordinates
+    d = MoveStageDialog(stage=win.hw.stage_position, axes=win.axes)
+    qtbot.addWidget(d)
+    assert d.b_by.isChecked() and d.by_coord.currentText() == "Chip coordinate" and not d.chip.isEnabled()
+    assert [d.to_coord.itemText(i) for i in range(d.to_coord.count())] == ["Stage coordinate"]
+    d.by_x.setValue(100.0)
+    d.by_y.setValue(7.0)
+    assert d.value() == pytest.approx((sx - 100.0, sy + 7.0))
     # from the plot's context menu: the stage goes there
     picked = {}
 

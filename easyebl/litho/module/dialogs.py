@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..coords import StageAxes
+from ..coords import S3000_AXES, StageAxes
 from .tabs import _selected_row, _spin, _table
 
 __all__ = ["SampleStagesDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
@@ -302,29 +302,48 @@ class MoveFieldsDialog(QtWidgets.QDialog):
 
 
 class MoveStageDialog(QtWidgets.QDialog):
-    """Move the stage to the clicked position, a marker of a chip, or a named stage position – in X / Y
-    only (Z and the focus stay).
+    """Move the stage in X / Y only (Z and the focus stay): to the clicked position, to or by typed
+    coordinates (of the chip or of the stage), to a marker of the chip, or to a named stage position.
 
     Every target is ``(label, (x, y))`` in SCS µm.  *click*: a target or None; *markers*: {chip name:
-    [targets]}; *positions*: [targets]; *chip*: the chip shown first."""
+    [targets]}; *positions*: [targets]; *chip*: the chip shown first; *maps*: {chip name:
+    :class:`~easyebl.litho.coords.ChipTransform`} for the chip coordinates; *stage*: a function giving the
+    stage position (x, y) now, or None; *axes*: the stage axes – *By* in chip coordinates needs only
+    directions (as shown on the plot), so it works without a chip too.
 
-    def __init__(self, click=None, markers=None, positions=(), chip: str = "", parent=None):
+    Shown first: the clicked position when there is one (the plot's context menu), else *By*."""
+
+    CHIP, STAGE = "chip", "stage"
+
+    def __init__(self, click=None, markers=None, positions=(), chip: str = "", parent=None, maps=None, stage=None,
+                 axes: StageAxes = S3000_AXES):
         super().__init__(parent)
         self.setWindowTitle("Move stage")
         self.click = click
         self.markers = dict(markers or {})
         self.positions = list(positions)
+        self.maps = dict(maps or {})
+        self.axes = axes
+        self._stage = stage or (lambda: None)
+        self._to_typed = False  # To: the present position is shown until a number is typed
         self.group = QtWidgets.QButtonGroup(self)
         self.b_click = QtWidgets.QRadioButton("To the clicked position")
+        self.b_to = QtWidgets.QRadioButton("To")
+        self.b_by = QtWidgets.QRadioButton("By")
         self.b_marker = QtWidgets.QRadioButton("To a marker of the chip")
         self.b_position = QtWidgets.QRadioButton("To a stage position")
-        for b in (self.b_click, self.b_marker, self.b_position):
+        self._options = (self.b_click, self.b_to, self.b_by, self.b_marker, self.b_position)
+        for b in self._options:
             self.group.addButton(b)
         self.l_click = QtWidgets.QLabel(self._text(click) if click is not None else "(no click)")
         self.chip = QtWidgets.QComboBox()
+        self.chip.setToolTip("the chip of the chip coordinates and the markers below")
         for n in self.markers:
             self.chip.addItem(n, n)
         self.chip.setCurrentIndex(max(0, self.chip.findData(chip)))
+        self.chip.setEnabled(self.chip.count() > 0)
+        self.to_coord, self.to_x, self.to_y = self._xy_row("a position: the stage goes there", chip=bool(self.maps))
+        self.by_coord, self.by_x, self.by_y = self._xy_row("a distance from where the stage is now")
         self.marker = QtWidgets.QComboBox()
         self.position = QtWidgets.QComboBox()
         for k, t in enumerate(self.positions):
@@ -332,14 +351,20 @@ class MoveStageDialog(QtWidgets.QDialog):
         self.info = QtWidgets.QLabel()
         self.info.setWordWrap(True)
         f = QtWidgets.QGridLayout()
-        f.addWidget(self.b_click, 0, 0)
-        f.addWidget(self.l_click, 0, 1, 1, 2)
-        f.addWidget(self.b_marker, 1, 0)
-        f.addWidget(self.chip, 1, 1)
-        f.addWidget(self.marker, 1, 2)
-        f.addWidget(self.b_position, 2, 0)
-        f.addWidget(self.position, 2, 1, 1, 2)
-        f.setColumnStretch(2, 1)
+        f.addWidget(QtWidgets.QLabel("Chip"), 0, 0)
+        f.addWidget(self.chip, 0, 1)
+        f.addWidget(self.b_click, 1, 0)
+        f.addWidget(self.l_click, 1, 1, 1, 5)
+        for row, (b, coord, x, y) in enumerate(((self.b_to, self.to_coord, self.to_x, self.to_y),
+                                                (self.b_by, self.by_coord, self.by_x, self.by_y)), 2):
+            for col, w in enumerate((b, coord, QtWidgets.QLabel("X:"), x, QtWidgets.QLabel("Y:"), y)):
+                f.addWidget(w, row, col)
+        f.addWidget(self.b_marker, 4, 0)
+        f.addWidget(self.marker, 4, 1, 1, 5)
+        f.addWidget(self.b_position, 5, 0)
+        f.addWidget(self.position, 5, 1, 1, 5)
+        f.setColumnStretch(3, 1)
+        f.setColumnStretch(5, 1)
         self.b_click.setEnabled(click is not None)
         self.b_marker.setEnabled(any(self.markers.values()))
         self.b_position.setEnabled(bool(self.positions))
@@ -352,19 +377,43 @@ class MoveStageDialog(QtWidgets.QDialog):
         lay.addWidget(self.info)
         lay.addWidget(self.bb)
         self.chip.currentIndexChanged.connect(self._fill_markers)
-        for w in (self.b_click, self.b_marker, self.b_position):
+        for w in self._options:
             w.toggled.connect(self._update)
         self.marker.currentIndexChanged.connect(lambda *_: self._select(self.b_marker))
         self.position.currentIndexChanged.connect(lambda *_: self._select(self.b_position))
         self.marker.activated.connect(lambda *_: self._select(self.b_marker))  # the same item picked again
         self.position.activated.connect(lambda *_: self._select(self.b_position))
+        self.to_coord.activated.connect(lambda *_: self._select(self.b_to))
+        self.by_coord.activated.connect(lambda *_: self._select(self.b_by))
+        self.to_coord.currentIndexChanged.connect(self._update)
+        self.by_coord.currentIndexChanged.connect(self._update)
+        for s in (self.to_x, self.to_y):
+            s.valueChanged.connect(self._to_changed)
+        for s in (self.by_x, self.by_y):
+            s.valueChanged.connect(lambda *_: self._select(self.b_by))
         self._fill_markers()
-        for b in (self.b_click, self.b_marker, self.b_position):
-            if b.isEnabled():
-                b.setChecked(True)
-                break
+        (self.b_click if click is not None else self.b_by).setChecked(True)
         self._update()
-        self.resize(560, 220)
+        self._timer = QtCore.QTimer(self)  # the stage may move meanwhile (trackball, Stage panel)
+        self._timer.timeout.connect(self._update)
+        self._timer.start(300)
+        self.resize(620, 280)
+
+    def _xy_row(self, tip: str, chip: bool = True) -> tuple:
+        coord = QtWidgets.QComboBox()
+        if chip:
+            coord.addItem("Chip coordinate", self.CHIP)
+        coord.addItem("Stage coordinate", self.STAGE)
+        coord.setToolTip("Chip coordinate: the directions on the plot (the chip's axes, with its alignment when it has "
+                         "one).\nStage coordinate: the stage's own X / Y"
+                         + (" (mirrored against the plot)" if self.axes.mirror_x or self.axes.mirror_y else ""))
+        out = [coord]
+        for a in "XY":
+            s = _spin(0.0, -1e6, 1e6, 3, " µm", 10.0)
+            s.setKeyboardTracking(True)  # (the target below follows the typing)
+            s.setToolTip(f"{a} of {tip}")
+            out.append(s)
+        return tuple(out)
 
     @staticmethod
     def _text(t) -> str:
@@ -376,6 +425,10 @@ class MoveStageDialog(QtWidgets.QDialog):
             b.setChecked(True)
         self._update()
 
+    def _to_changed(self, *_):
+        self._to_typed = True
+        self._select(self.b_to)
+
     def _fill_markers(self, *_):
         self.marker.blockSignals(True)
         self.marker.clear()
@@ -384,10 +437,25 @@ class MoveStageDialog(QtWidgets.QDialog):
         self.marker.blockSignals(False)
         self._update()
 
+    def _map(self, coord):
+        """The chip's map when *coord* (a combo) says chip coordinates, else None (stage coordinates)."""
+        return self.maps.get(self.chip.currentData()) if coord.currentData() == self.CHIP else None
+
     def target(self):
         """The chosen ``(label, (x, y))`` or None."""
         if self.b_click.isChecked():
             return self.click
+        if self.b_to.isChecked():
+            m, xy = self._map(self.to_coord), (self.to_x.value(), self.to_y.value())
+            return "typed position", tuple(xy if m is None else m.to_scs(xy))
+        if self.b_by.isChecked():
+            pos, d = self._stage(), (self.by_x.value(), self.by_y.value())
+            if pos is None or d == (0.0, 0.0):
+                return None
+            if self.by_coord.currentData() == self.CHIP:  # turned and mirrored like the chip, not shifted
+                m = self._map(self.by_coord)
+                d = (m.linear if m is not None else self.axes.matrix) @ d
+            return "typed distance", (pos[0] + d[0], pos[1] + d[1])
         if self.b_marker.isChecked():
             ts = self.markers.get(self.chip.currentData(), [])
             k = self.marker.currentData()
@@ -406,12 +474,22 @@ class MoveStageDialog(QtWidgets.QDialog):
         return float(x), float(y)
 
     def _update(self, *_):
+        pos = self._stage()
+        editing = self.to_x.hasFocus() or self.to_y.hasFocus()
+        if not (self._to_typed or editing) and pos is not None:  # To starts from where the stage is
+            m = self._map(self.to_coord)
+            for s, v in zip((self.to_x, self.to_y), pos if m is None else m.to_ccs(pos)):
+                s.blockSignals(True)
+                s.setValue(float(v))
+                s.blockSignals(False)
         v = self.value()
         self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(v is not None)
-        if v is None:
-            self.info.setText("Nothing to move to")
-        else:
+        if v is not None:
             self.info.setText(f"Stage → ({v[0]:.2f}, {v[1]:.2f}) µm; Z and the focus stay")
+        elif self.b_by.isChecked():
+            self.info.setText("The stage position is not known" if pos is None else "Type the distance to move")
+        else:
+            self.info.setText("Nothing to move to")
 
 
 def _num(text: str) -> float:
