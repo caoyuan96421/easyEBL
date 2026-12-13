@@ -1036,7 +1036,7 @@ USB-6363 preset:
 |---|---|---|
 | X deflection | AO0 | ±10 V = full field |
 | Y deflection | AO1 | ±10 V = full field |
-| Blanker | P0.23 | LOW = blanked, HIGH = beam on; wire fail-safe (undriven = blanked) |
+| Blanker | P0.23 | LOW = blanked, HIGH = beam on; wired so that undriven = **beam on**: the blanker is an accessory for EBL, and the SEM must work normally while the EBL hardware is off |
 | External scan relays | PFI6 and PFI7 | both HIGH = the SEM takes X/Y from the DAQ, both LOW = SEM internal scan |
 | Video | AI0 | RSE (signal against AI GND), ±10 V |
 | aux0 / aux1 | AO2 / AO3 | static, 0 V unless claimed |
@@ -1238,7 +1238,7 @@ End of a stream:
 | any code whose text has "no longer present", "cannot be accessed", "not present", "device has been removed", "device not found", "disconnected" | `DeviceLostError` | same |
 | others | unchanged; `probe()` decides lost or not | – |
 
-Hazard: at an underflow AO stops and the blanker line **stays at its last level** until the error surfaces and the safe state is written. Fit a hardware blanker watchdog.
+Hazard: at an underflow AO stops and the blanker line **stays at its last level** until the error surfaces and the safe state is written.
 
 ### Underflow recovery
 
