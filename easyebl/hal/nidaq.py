@@ -34,7 +34,7 @@ Timing model
 
 Remaining hardware risk: a buffer underflow (host too slow) stops AO with
 the blank line frozen in its last state until the error surfaces.  Keep
-callbacks light; a hardware watchdog on the blanker is recommended.
+callbacks light.
 
 Port0 is driven as a whole by the DO task (bit *n* = ``port0/line n``), so
 reserve port0 for hardware-timed lines; put relays etc. on port1/port2/PFI.

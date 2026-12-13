@@ -14,8 +14,8 @@ The first numbered version of easyEBL (source code only): electron-beam lithogra
 program, for a Hitachi S-3000 with an NI USB-6363, an Amptek DP5 and a Keithley 486 picoammeter. Everything
 also runs on simulators.
 
-**Before you use it on an instrument:** easyEBL drives real hardware. Check every signal with the beam off
-and wire the blanker fail-safe. The newest features, marked * below, have only been tested on the simulators.
+**Before you use it on an instrument:** easyEBL drives real hardware. Check every signal with the beam off.
+The newest features, marked * below, have only been tested on the simulators.
 
 ### What it does
 

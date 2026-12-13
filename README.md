@@ -32,7 +32,7 @@ Each device is optional: what is not connected is greyed out. The hardware sits 
 layer (HAL)**, so another microscope or card can be added there.
 
 > ⚠️ **easyEBL drives real hardware.** Before the first run on a new or rewired setup, check every signal on an
-> oscilloscope with the beam off, and make sure the blanker is wired **fail-safe** (undriven = blanked).
+> oscilloscope with the beam off.
 
 ## Documentation
 
@@ -1213,8 +1213,6 @@ EASYEBL_HW_DRY_RUN=1 pytest tests/hardware    # check the tests on the mock DP5 
   config validation rejects static lines placed there.
 * Choose sample rates that divide 100 MHz (e.g. 400 k or 500 kS/s). Other rates are coerced by
   the device, and easyEBL warns when that happens.
-* Fit a hardware **blanker watchdog** (blank unless a heartbeat is present). Software cannot
-  guarantee blanking if the host stalls mid‑stream.
 * The S‑3000N DBC input is scaled by the SEM magnification.  easyEBL assumes field = K / magnification
   with one `K`; check the calibration at the magnifications you write at (the SEM's own magnification
   steps may not be exactly proportional), and match the voltage range to the SEM's X‑OUT/Y‑OUT signals.

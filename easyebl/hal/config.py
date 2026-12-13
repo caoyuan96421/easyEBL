@@ -25,8 +25,9 @@ class DAQConfig:
     * Deflection: two AO channels (``ao_x``, ``ao_y``).
     * Blanker: one hardware-timed DO line clocked with the AO sample clock.
       ``blank_active_high`` describes the electrical level that *blanks* the
-      beam.  The wiring should be fail-safe (undriven = blanked); this flag only
-      tells software which level to drive.
+      beam.  The blanker is an accessory for EBL: wire it so that undriven = beam
+      on, and the SEM works normally while the EBL hardware is off.  This flag
+      only tells software which level to drive.
     * ``timed_lines``: additional hardware-timed DO lines (same port as the
       blanker, port0 on X-series), e.g. ``{"line_sync": "port0/line1"}`` for
       EDS pulse-processor synchronisation.
@@ -165,8 +166,8 @@ class DAQConfig:
         * ``ao0``/``ao1`` = X/Y deflection (DBC X-IN / Y-IN).  Full scale is set by
           ``ao_limit_v``; check it against the SEM's external-scan level before use.
         * Blanker on ``port0/line23`` (P0.23), clocked by the AO sample clock.  The
-          blanker input is active LOW: a low level blanks the beam, and an
-          undriven input must also blank (fail-safe wiring).
+          blanker input is active LOW: a low level blanks the beam; an
+          undriven input leaves the beam on (the SEM works without the EBL hardware).
         * PFI6 + PFI7 = external-control (relay-enable) lines, both HIGH = the SEM
           takes X/Y from the DAQ.  They are the HAL's ``external control``
           function; they are written from software between streams.

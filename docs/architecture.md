@@ -33,8 +33,7 @@ optional marker lines, one value per tick of a single sample clock. The NI backe
    simulator models this latency too.
 
 Remaining hardware risk: if the host falls behind (buffer underflow), AO stops and the blank
-line freezes in its last state until the error surfaces. Keep streaming callbacks light. A
-hardware watchdog on the blanker (blank unless a heartbeat is present) is strongly recommended.
+line freezes in its last state until the error surfaces. Keep streaming callbacks light.
 
 ## 3. HAL: sharing one device
 
