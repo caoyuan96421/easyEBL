@@ -121,7 +121,9 @@ Press **Run**. The stage goes to the calibration grid, the magnification changes
 
 ### It asks again. Is something wrong?
 
-No. Having learned the grid's height, easyEBL sets the WD to *your chip's* 27.08 mm and moves the stage so that the grid is in focus there ([why?](1-basics.md#focus-and-working-distance)). You only need a fine adjustment:
+No. Having learned the grid's height, easyEBL sets the WD to *your chip's* 27.08 mm and moves the stage so that the grid is in focus there ([why?](1-basics.md#focus-and-working-distance)). Only a fine adjustment is left, and **easyEBL normally makes it by itself** with auto focus and auto stigmation. A window with a plot of the sharpness shows what it does. It asks you only if it finds no best focus nearby.
+
+To make these adjustments yourself, as in the example below, clear **Use autofocus and auto stigmation** in the beam calibration's settings. Then it asks again:
 
 ![The second focus prompt, nearly in focus](images/focus-prompt-2.png)
 
@@ -134,7 +136,7 @@ In our run it asked four times:
 | 3 | 26663.7 | 27.0847 | 3.9 µm |
 | 4 | 26659.8 | 27.0806 | 0.2 µm: accepted |
 
-It stops asking once you are within the tolerance, shown in Messages (2 µm here). After 6 tries the step fails. Two habits help: **never touch Z**, and always come to focus the same way.
+It stops asking once you are within the tolerance, shown in Messages (2 µm here). After 6 tries without success it asks you to focus by hand, then goes on. Two habits help: **never touch Z**, and always come to focus the same way.
 
 ## Step 7. Check the beam calibration
 
@@ -227,7 +229,7 @@ We use **300 µC/cm²** in the next examples. If the size of the 2 µm line were
 ## What you learned
 
 - The chip's focus must be **saved** with **Set**.
-- Focusing on the grid takes several rounds, and that is normal.
+- Focusing on the grid takes several rounds, and that is normal. You do the first one, easyEBL the others.
 - Focus and stigmate with the knobs, then wait for the WD readout.
 - Check the fit rms and the residual before accepting a calibration.
 - The measured current sets the dose.

@@ -2052,6 +2052,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.log(f"beam current {self.measured_map.describe()}: the following Exposures' dwell is corrected by it"
                      + (f"; saved for field size {fs}" if fs else ""))
             self.replan()
+        elif kind == "auto_focus":
+            self._run_msg = "auto focus and stigmation on the calibration sample"
+            self._update_status()
         elif kind == "focus_request":
             self._run_msg = f"focus and stigmate by hand at ×{data['magnification']:,}"
             self._update_status()

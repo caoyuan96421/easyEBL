@@ -98,8 +98,7 @@ window of the program, which runs in the foreground:
 
 * **Centre – tabs SEM, EDS, Lithography**: the SEM image, the EDS electron image and spectrum,
   the lithography stage plot – each with its tools at the top (icon, text under it):
-  - *SEM*: Run / Stop, Single, Capture, Record, Full FoV, **A. F.** (Autofocus: fine / coarse / with
-    stigmation in its menu), **A. Stig** (Auto stigmation), **A. G. A.** (Auto gun alignment, the SEM's AGA;
+  - *SEM*: Run / Stop, Single, Capture, Record, Full FoV, **A. F.** (Autofocus), **A. Stig** (Auto stigmation), **A. G. A.** (Auto gun alignment, the SEM's AGA;
     the full names in the tool tips), **Auto C/B** (the SEM's ABC), **Align R** (Align Rotation), Crosshair,
     Scan line, Field inset,
     **Corrected View**, Advanced…;
@@ -308,7 +307,8 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   when one is selected, else the stage mirror).  Steps and result in the message log; locked while a
   lithography schedule runs.
 * **Auto C/B, Auto gun align, Autofocus, Auto stigmation and Align Rotation wait in a modal window**: the program is blocked
-  until they end, the window shows the progress and closes by itself.  Our autofocus / stigmation have
+  until they end, the window shows the progress and closes by itself.  Our autofocus / stigmation show a live plot of the
+  sharpness against the setting (focus, stigmator X and Y in one plot; FOCUS C as FOCUS F counts) and have
   *Cancel* (also Esc: the start values are set again), Align Rotation too (the stage stops); the SEM's own routines (ABC, AGA) cannot be
   interrupted.
 * **Field of view** group: **size** (the swept range, down to 0.1 % of the full field: ×1000), **position** (beam shift) and **rotation**.  The
@@ -337,7 +337,7 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
 * **Magnification, focus/WD, stigmation, gun alignment** go to the SEM over RS-232 (the side bar's Column group); the
   field follows the column magnification (see *Field calibration* below).  The data bar shows the SEM's kV and WD, and captures
   store the column and stage readbacks in their metadata.
-* **A. F.** (auto focus; fine / coarse / with stigmation in its menu) and **A. Stig** (SEM toolbar) are easyEBL's own searches
+* **A. F.** (auto focus) and **A. Stig** (SEM toolbar) are easyEBL's own searches
   (`easyebl/imaging/autotune.py`; the SEM's AFC / ASF are not used).  They use small test images
   of the scan field as it is (by default Slow 1 at 256², ≈ 0.35 s; speed and size for each search
   in *Advanced… → Auto focus / stigma*) and a gradient-based sharpness measure.  It is Tenengrad
@@ -348,39 +348,32 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   one `SEMControl` setting confirmed by its readback (≈ 0.5 s on the S-3000) plus one image, and
   background reads are held meanwhile.  The SEM is switched to external scan once for the whole
   run (`ImagingEngine.hold_external_scan()`), not at every test image.
-  - **Near the present value first** (focus and stigmator): the start value and two steps either side
-    (focus: one focus step, see below; stigmator: 64 counts).  A **peak** there (the sharpest not at an
-    end of the five) is refined; a **clear trend** (the sharpest at an end, best / worst ≥ 1.10) is
-    followed that way with doubling steps until the sharpness falls – the peak bracketed – at most 16
-    steps from the start, then refined.  Refining halves the step around the sharpest value down to
-    the **depth of focus** (stigmator: 16 counts, its step), then a parabola through the best three.
-    With no peak or trend nearby the whole range is searched as below.  On the simulators the focus
-    takes ≈ 14–19 images, the stigmation ≈ 9 per axis.
+  - **Focus**: one procedure, in WD from where it starts.  First **± 0.1 mm** with FOCUS F: evenly spaced images,
+    at most 2 focus steps apart (one blurs the test image by ≈ 2 pixels; 5 – 25 images).  A clear peak there (best / worst
+    ≥ 1.30, not at an end) is refined: the spacing around the sharpest halved down to the depth of focus,
+    then a parabola.  Otherwise **± 1 mm** in 0.1 mm steps with FOCUS C (21 images), then the first search again around the
+    sharpest.  At a low magnification, where 0.1 mm changes nothing, the sweep's own peak is taken.  No
+    peak within ± 1 mm: it fails.  FOCUS C changes by at most ≈ 0.1 mm of WD per setting, and when FOCUS F is too close
+    to an end of its range it is centred first, at the same WD.
+  - **Stigmation**, near the present value first: the start value and two steps of 64 counts either side.  A
+    **peak** there (the sharpest not at an end of the five) is refined; a **clear trend** (the sharpest at an end,
+    best / worst ≥ 1.10) is followed that way with doubling steps until the sharpness falls – the peak bracketed –
+    at most 16 steps from the start, then refined: the step halved down to 16 counts, its step, then a parabola.
+    ≈ 9 images per axis on the simulators.
   - **Depth of focus**: the largest defocus whose blur 2·α·Δz stays below the larger of the live image's
     pixel and the diffraction-limited probe (0.61 λ / α, λ from the accelerating voltage; α the beam
     convergence, 5 mrad), turned into FOCUS F counts with the focus table (the WD calibration) – e.g.
     ≈ 48 counts for a 640-pixel image of a 100 µm field.  FOCUS F is not refined beyond it.
-  - **Focus** moves one knob at a time.
-    - **Fine** (FOCUS F), the whole range 0–4095: first a grid at 512 counts, then halves the step
-      around the sharpest value, two images per halving, down to the depth of focus.  At high magnification the first grid is finer, so it cannot
-      step over the focus: at most 4 focus steps, where one step blurs the test image by
-      ≈ 2 pixels (e.g. 128 counts at ×10k).  It takes ≈ 27 images, ≈ 23 s up to ≈ ×5k.
-    - **Coarse** (FOCUS C) is only for when the fine focus cannot find the focus, and has no time
-      limit.  It moves at most 0.1 mm of WD per setting (also on the way back and when restoring)
-      and never beyond ±1 mm of WD from its start.  It sweeps one way until the sharpness has
-      clearly fallen past its peak, the other way if needed, then fits the peak.
-    - **Auto** searches near the present FOCUS F first, then the whole range; if that shows no clear
-      optimum, or its peak is at an end, it sets FOCUS F back, runs the coarse sweep, then fine again.
   - **Stigmation**, when nothing is found near the present value: a full-range golden-section search on
     X, then on Y, ending with a parabola.
     It takes ≈ 9–10 steps per axis, ≈ 16 s for both with the default images.
-  - **Falling back to the start values:** a result is kept only when it is sharper than the
-    start.  Otherwise the start values are set again, as they are on cancel, on an error, on a
+  - **Falling back to the start values:** a focus is kept when a peak was found, a stigmation only when it is
+    sharper than the start.  Otherwise the start values are set again, as they are on cancel, on an error, on a
     readback that disagrees, with no clear optimum (no structure), or with a peak at the end of
     the range.
   - **Progress** shows under the buttons, with *Cancel*, and the result goes to Messages.
   - **Hooks for other subsystems:** the backend's `AutoTuner` (`bundle.autotune`, shared with
-    the SEM window), `SEMWindow.auto_focus()` / `auto_stigmate()` / `focus_and_stigmate()`, and
+    the SEM window), `SEMWindow.auto_focus()` / `auto_stigmate()`, and
     the lithography hardware's `auto_focus()` / `auto_stigmate()`.  Each returns an
     `AutoTuneResult`, or a future of one.
   - **Simulators:** the simulated image blurs with the simulated focus and stigmator
@@ -830,16 +823,20 @@ new one).
   at 3 prompts in a row fails the step (the stage drifting?).
   **At the chips' WD**: when the schedule's chips (its enabled Exposures) have heights, the beam
   is calibrated in focus at their WD `T` (the mean of each chip's WD2 / WD2x, averaged over the
-  chips).  The stage cannot reach it at Z_cal, so it is found by hand in turns: the focus set to
-  `T` and Z moved to Z' = Z_cal + (T − WD0) (1 mm of WD = 1000 µm of Z), focused by hand again
+  chips).  The stage cannot reach it at Z_cal, so it is found in turns: the focus set to
+  `T` and Z moved to Z' = Z_cal + (T − WD0) (1 mm of WD = 1000 µm of Z), focused again
   (WD'), then Z'' = Z' + (T − WD'), … until the focus found is within the tolerance of `T` – a
   quarter of the depth of focus, at least 4 fine-focus steps.  After *focus tries at the chips' WD*
-  (default 6) without that the step fails.  A WD0 already within the tolerance needs no Z move;
+  (default 6) without that you are asked to focus by hand, and it goes on from there.
+  **Use autofocus and auto stigmation** (on by default): these later focuses are made by auto focus
+  within ± 0.1 mm of WD only, then auto stigmation near the present values only – a flat sharpness is probed with
+  wider steps, at most 16 steps away.  When one finds no peak there, you are asked to focus by hand, with the reason, and the
+  next one is automatic again.  *Focus by hand* in their window does the same.  Off: every focus by hand.  A WD0 already within the tolerance needs no Z move;
   no chip height: the calibration stays at WD0 and Z_cal.  After the image the stage goes back to
   Z_cal and the focus stays at `T`.  Back at the step's magnification one image of the calibration grid (1 µm
   square) is taken over the whole field at ≤ 0.1 µm pixels (5000 × 5000 for 500 µm), at the step's
-  *scan speed* (Fast 1 / 2, Slow 1 / 2 / 3; default Slow 1 – the editor shows about how long the
-  image takes: ≈ 2 min for 5000 × 5000 at Slow 1, ≈ 8 min at Slow 3).  The grid's
+  *scan speed* (Fast 1 / 2, Slow 1 / 2 / 3; default Fast 2 – the editor shows about how long the
+  image takes: ≈ 1 min for 5000 × 5000 at Fast 2, ≈ 2 min at Slow 1, ≈ 8 min at Slow 3).  The grid's
   two lattice frequencies are demodulated and their phases fitted for the X / Y scale, shear and
   **every third-order distortion term**, on equal footing: with `z = x + iy`,
   `C(z) = c₁·z·∣z∣² + c₂·z̄·∣z∣² + c₃·z³ + c₄·z̄³` (8 numbers) – `Re c₁` radial (pincushion /
@@ -1082,7 +1079,7 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
   column is locked** in the Microscope panel and the SEM tab: HV, magnification, WD /
   focus, stigmator, beam current, presets, AGA, Auto focus / Auto stigma and the alignments; only
   brightness / contrast, ABC (Auto C/B, Auto levels) and zoom by beam (the scan width, Shift +
-  wheel) stay free.  While the run asks for a focus by hand, focus and stigmation are free.
+  wheel) stay free.  While the run asks for a focus by hand, focus and stigmation are free, *A. F.* and *A. Stig* too.
   **Run from selected**: from a Field setting – all of it; from a chip or an Exposure – its Field
   setting's steps skipped (the column set to its field size), only when a beam calibration of the
   field size is stored; otherwise it is refused with the reason.
@@ -1132,8 +1129,8 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
   Exposure of layer 1 with Global Align in the first field and a Local marker in every other) and
   `dummy_demo.ebls.json` (the GDS without alignment, then an alignment-only Exposure).
 
-Not implemented yet: automatic marker finding (markers are clicked), autofocus
-(focused by hand) and a measured beam current.  On the simulators the SEM image follows
+Not implemented yet: automatic marker finding (markers are clicked) and autofocus on the
+chips (focused by hand).  On the simulators the SEM image follows
 the simulated stage through a hidden stage → beam map (0.35° and +0.6 %), so a field calibration has something to find.
 
 ## Architecture

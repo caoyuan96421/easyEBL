@@ -260,17 +260,9 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.a_full = act("full_fov", "Full FoV", lambda: self.fov._do(self.engine.full_field),
                           "the whole field of view, no shift or rotation (Ctrl+0)")
         tb.addSeparator()
-        self.a_af = act("focus", "A. F.", lambda: self.auto_focus("auto"),
-                        "Autofocus – our auto focus: test images of this scan field (coarse focus only when "
-                        "needed); the arrow: fine / coarse only, focus + stigmation")
-        b = tb.widgetForAction(self.a_af)
-        if isinstance(b, QtWidgets.QToolButton):
-            m = QtWidgets.QMenu(b)
-            m.addAction("Fine focus only (FOCUS F)", lambda: self.auto_focus("fine"))
-            m.addAction("Coarse focus only (FOCUS C)", lambda: self.auto_focus("coarse"))
-            m.addAction("Focus + stigmation", self.focus_and_stigmate)
-            b.setMenu(m)
-            b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        self.a_af = act("focus", "A. F.", self.auto_focus,
+                        "Autofocus – our auto focus: test images of this scan field within ±0.1 mm of WD; without a "
+                        "clear peak there within ±1 mm")
         self.a_as = act("stig", "A. Stig", self.auto_stigmate,
                         "Auto stigmation – our auto stigmation: stigmator X, then Y")
         self.a_aga = act("gun", "A. G. A.", self.auto_gun_alignment,
@@ -311,13 +303,14 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.tune_actions = (self.a_af, self.a_as)
         self.run_lock = ""  # set_run_lock
 
-    def _busy(self, title: str, text: str, **kw):
+    def _busy(self, title: str, text: str, cls=None, **kw):
         """The modal window of an automatic function (the program waits until it closes)."""
         from ...gui.busy import BusyDialog
 
+        cls = cls or BusyDialog
         if self.busy is not None and not self.busy.is_done:
             self.busy.finish(False)
-        self.busy = BusyDialog(title, text, self, **kw).show_busy()
+        self.busy = cls(title, text, self, **kw).show_busy()
         return self.busy
 
     def _end_busy(self, ok: bool = True) -> None:
@@ -359,24 +352,28 @@ class SEMWindow(QtWidgets.QMainWindow):
                 self._acb_pending = True  # Auto levels (the Image group) on the next image
 
     def set_run_lock(self, mode: str) -> None:
-        """A lithography schedule runs (*mode* "run" / "focus"): auto focus, auto stigmation and AGA
-        locked; ABC, brightness / contrast and the scan zoom stay free."""
+        """A lithography schedule runs (*mode* "run"; "focus": it waits for a focus by hand): AGA locked, auto
+        focus and auto stigmation too except while it waits for the focus; ABC, brightness / contrast and the scan zoom stay free."""
         self.run_lock = mode or ""
         try:
             self._sync_tools(self.engine.state)
         except Exception:  # noqa: BLE001
-            for x in self.tune_actions + (self.a_aga,):
-                x.setEnabled(not self.run_lock)
+            for x in self.tune_actions:
+                x.setEnabled(self.run_lock != "run")
+            self.a_aga.setEnabled(not self.run_lock)
 
     def _tune_busy(self, ev: dict) -> None:
         """Our auto focus / stigmation: progress in the modal window; it closes at the end."""
         if ev.get("type") == "done" and ev.get("text"):
             self.notify(ev["text"])
         b = self.busy
+        if ev.get("type") == "start" and (b is None or b.is_done):  # started elsewhere: a schedule's beam calibration
+            b = self._tune_dialog("Auto focus + stigmation",
+                                  "Focus by hand" if self.run_lock == "run" else "Cancel")
         if b is None or getattr(b, "kind", "") != "tune":
             return
-        if ev.get("type") == "progress":
-            b.set_progress(ev.get("text", ""))
+        if ev.get("type") in ("start", "progress"):
+            b.on_event(ev)
         elif ev.get("type") == "done":
             r = ev.get("result")
             self._end_busy(bool(getattr(r, "ok", True)))
@@ -390,7 +387,7 @@ class SEMWindow(QtWidgets.QMainWindow):
             a.setText("Stop" if live else "Run")
             a.setIcon(icon("stop" if live else "run"))
         t = self.autotune
-        ok = t is not None and t.available and not t.busy and not self.run_lock
+        ok = t is not None and t.available and not t.busy and self.run_lock != "run"
         for x in self.tune_actions:
             x.setEnabled(ok)
         self.a_aga.setEnabled(self.abc_available and not self.run_lock)
@@ -1267,17 +1264,13 @@ class SEMWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ close
     # ------------------------------------------------------------- auto focus / stigmation
     def start_tune(self, what: str):
-        """*what*: "auto" / "fine" / "coarse" focus, "stig", or "both".  Returns the future (or None)."""
+        """*what*: "focus" or "stig".  Returns the future (or None)."""
         t = self.autotune
         if t is None:
             self.notify("auto focus / stigmation needs the microscope (remote control) and the imaging engine")
             return None
         try:
-            if what == "stig":
-                return t.auto_stigmate()
-            if what == "both":
-                return t.focus_and_stigmate()
-            return t.auto_focus(what)
+            return t.auto_stigmate() if what == "stig" else t.auto_focus()
         except Exception as e:  # noqa: BLE001
             self.notify(f"auto focus / stigmation: {e}")
             return None
@@ -1286,28 +1279,29 @@ class SEMWindow(QtWidgets.QMainWindow):
         if self.autotune is not None:
             self.autotune.cancel()
 
+    def _tune_dialog(self, title: str, cancel_text: str = "Cancel"):
+        """The modal window of our auto focus / stigmation, with the plot of the sharpness."""
+        from .tune_dialog import TuneDialog
+
+        return self._busy(title, f"{title}: test images of this scan field – easyEBL waits until it has finished.  "
+                                 f"{cancel_text} (Esc) sets the start values again.",
+                          cls=TuneDialog, cancel=self.cancel_tune, cancel_text=cancel_text)
+
     def _tune(self, what: str, title: str):
         fut = self.start_tune(what)
         if fut is not None:
-            b = self._busy(title, f"{title}: test images of this scan field – easyEBL waits until it has "
-                                  f"finished.  Cancel (Esc) sets the start values again.",
-                           cancel=self.cancel_tune)
-            b.kind = "tune"
+            self._tune_dialog(title)
             if fut.done():  # (ended before the window was there)
                 self._end_busy(fut.exception() is None and bool(getattr(fut.result(), "ok", True)))
         return fut
 
-    def auto_focus(self, mode: str = "auto"):
-        """Our auto focus (``"auto"``, ``"fine"``, ``"coarse"``) in a modal window with progress and
-        Cancel; returns a future of :class:`~easyebl.imaging.autotune.AutoTuneResult` (None if not
-        started)."""
-        return self._tune(mode, "Auto focus" + ("" if mode == "auto" else f" ({mode})"))
+    def auto_focus(self):
+        """Our auto focus in a modal window with progress and Cancel; returns a future of
+        :class:`~easyebl.imaging.autotune.AutoTuneResult` (None if not started)."""
+        return self._tune("focus", "Auto focus")
 
     def auto_stigmate(self):
         return self._tune("stig", "Auto stigmation")
-
-    def focus_and_stigmate(self):
-        return self._tune("both", "Auto focus + stigmation")
 
     # ---------------------------------------------------------------- Align Rotation
     def align_rotation(self):

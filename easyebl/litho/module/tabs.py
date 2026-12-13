@@ -824,7 +824,7 @@ class OpEditor(QtWidgets.QWidget):
             f, "Beam calibration", BEAMCAL_MODES, op.mode,
             "Off (identity): the nominal beam – scale 1, no shear, no distortion.\n"
             "Measure: on the calibration sample (Stage positions; the stage at Z_cal), focused by hand, then – "
-            "when the chips have heights – Z moved and focused by hand again until the beam is in focus at their "
+            "when the chips have heights – Z moved and focused again until the beam is in focus at their "
             "WD (the mean of their WDs); the stage goes back to Z_cal afterwards.  One image of its square grid "
             "over the whole field of view, at ≤ 0.1 µm pixels (5000 × 5000 for a 500 µm field).  The fit gives "
             "the beam's X / Y scale, shear and every third-order distortion term (radial, spiral, 2-fold, "
@@ -873,9 +873,18 @@ class OpEditor(QtWidgets.QWidget):
         self.focus_mag = mm
         f.addRow("Focus by hand at", mm)
         it = self._int_spin(f, "Focus tries at the chips' WD", "focus_iterations", 1, 20)
-        it.setToolTip("Z moved and focused by hand at most this many times to bring the focus to the chips' WD "
-                      "(within depth of focus / 4, at least 4 fine-focus steps); more: the step fails")
+        it.setToolTip("Z moved and focused again this many times to bring the focus to the chips' WD (within depth "
+                      "of focus / 4, at least 4 fine-focus steps); more: you are asked to focus by hand, then it "
+                      "goes on")
         self.focus_tries = it
+        af = QtWidgets.QCheckBox("Use autofocus and auto stigmation")
+        af.setToolTip("the first focus is always by hand; each later one (at the chips' WD) by auto focus, then "
+                      "auto stigmation, only near the present settings.  When one finds no peak there you focus "
+                      "by hand.  Off: every focus by hand")
+        af.setChecked(bool(op.config.auto_focus))
+        af.toggled.connect(lambda on: self._cfg("auto_focus", bool(on)))
+        self.auto_focus = af
+        f.addRow(af)
         sk = self._cfg_spin(f, "Skip the left edge", "skip_left_um", lo=0, hi=1000, decimals=1, suffix=" µm", step=5)
         sk.setToolTip("the strip at the image's left edge left out of the fit and of the residuals: every line "
                       "starts there right after the flyback, while the deflection is still settling")

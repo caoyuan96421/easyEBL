@@ -165,13 +165,29 @@ class BackendHardware(LithoHardware):
             raise RuntimeError("auto focus / stigmation needs the microscope and the imaging engine")
         return t
 
-    def auto_focus(self, mode: str = "auto"):
-        self.status(f"auto focus ({mode})")
-        return self._autotune().run_focus(mode)
+    def auto_focus(self):
+        self.status("auto focus")
+        return self._autotune().run_focus()
 
     def auto_stigmate(self):
         self.status("auto stigmation")
         return self._autotune().run_stigmate()
+
+    def focus_near(self):
+        """Over the full scan field; the SEM window shows it (the plot of the sharpness)."""
+        t = self._autotune()
+        self.status("auto focus and stigmation near the present settings")
+
+        def show(fut):
+            try:
+                if self.open_sem is not None:
+                    self.open_sem()
+                self.engine.full_field()
+            finally:
+                fut.done() or fut.set_result(None)
+
+        self.bridge.call(show)
+        return t.run_near()
 
     # ---------------------------------------------------------------- stage
     @property
@@ -707,6 +723,9 @@ class BackendHardware(LithoHardware):
 
     def abort(self):
         self.bridge.cancelled.set()
+        t = getattr(self.bundle, "autotune", None) if self.bundle is not None else None
+        if t is not None:
+            t.cancel()
         if self.handle is not None:
             self.handle.abort()
 

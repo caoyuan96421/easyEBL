@@ -749,7 +749,7 @@ def test_beam_calibration_on_the_calibration_sample():
     assert r.run(stop=2) == "failed" and any("no calibration sample" in m for m in log), log
 
 
-def _height_schedule(wds, mode="constant"):
+def _height_schedule(wds, mode="constant", auto=False):
     """Column setting, Beam calibration (1000 px) and an Exposure of chip A whose height is *wds*
     (constant: one WD2; map: WD2x at three points), recorded at Z_cal."""
     if mode == "constant":
@@ -757,8 +757,47 @@ def _height_schedule(wds, mode="constant"):
     else:
         h = ChipHeight("map", points=[(0, 0, wds[0]), (100, 0, wds[1]), (0, 100, wds[2])], z_um=Z_CAL)
     s = _schedule(Exposure(chip="A", path="x.gds"), chips=[Chip("A", ORIGIN, height=h)])
-    s[1].config = BeamCalConfig(pixels=1000)
+    s[1].config = BeamCalConfig(pixels=1000, auto_focus=auto)
     return s
+
+
+def test_the_later_focuses_are_automatic_and_by_hand_when_that_fails():
+    """Use autofocus and auto stigmation (on by default): the first focus by hand, the ones at the chips' WD by
+    auto focus – by hand, with the reason, when it fails; the next one automatic again."""
+    assert BeamCalConfig().auto_focus and BeamCalConfig.from_dict({"speed": "Slow 1"}).auto_focus
+    assert BeamCalConfig().speed == "Fast 2"
+
+    def run(answers=(), **kw):
+        s = _height_schedule([15.3], auto=True)
+        hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+        hw.focus_model = (15000.0, 15.0)
+        hw.focus_gain = 1.1
+        hw.auto_answers = list(answers)
+        log = []
+        r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, **kw,
+                           on_event=lambda k, d: log.append(d["text"]) if k == "log" else None)
+        assert r.run(stop=2) == "done", log
+        assert {c[1] for c in hw.calls if c[0] in ("focus", "autofocus")} == {10000} and hw.mag == 1000
+        return hw, [c[0] for c in hw.calls if c[0] in ("focus", "autofocus")], log, r
+
+    hw, how, log, r = run()
+    assert how[0] == "focus" and set(how[1:]) == {"autofocus"} and len(how) >= 3
+    assert r.grid_focus["wd_mm"] == pytest.approx(15.3, abs=0.002)
+    for bad in ("focus: no peak near FOCUS F 2048", RuntimeError("no microscope")):
+        hw, how, log, _ = run([bad])
+        assert how[:4] == ["focus", "autofocus", "focus", "autofocus"]
+        assert "Auto focus / stigmation failed: " in hw.prompts[1] and str(bad) in hw.prompts[1]
+        assert any("WARNING auto focus / stigmation failed" in t for t in log)
+
+
+def test_abort_during_the_auto_focus_ends_the_run():
+    s = _height_schedule([15.3], auto=True)
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    hw.focus_model = (15000.0, 15.0)
+    r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES)
+    near = hw.focus_near
+    hw.focus_near = lambda: (r.abort(), near())[1]
+    assert r.run(stop=2) == "aborted" and len(hw.prompts) == 1
 
 
 def test_the_beam_is_calibrated_at_the_chips_wd():
@@ -782,7 +821,7 @@ def test_the_beam_is_calibrated_at_the_chips_wd():
     assert bc.position[2] == pytest.approx(15000.0 + 280.0 / 1.1 * 1.0, abs=2.0)
     back = [k for k, c in enumerate(hw.calls) if c[0] == "move" and len(c) == 4][-2]  # the last is the park
     assert hw.calls[back][3] == 15000.0 and hw.calls[back + 1] == ("wd", 15.3)  # back at Z_cal, the focus at T
-    assert hw.captures == [(100.0, 1000, "Slow 1")]  # the grid image: full field, at the step's scan speed
+    assert hw.captures == [(100.0, 1000, "Fast 2")]  # the grid image: full field, at the step's scan speed
     # one WD2 within the tolerance of the grid's focus: calibrated at Z_cal, no second focus on the grid
     s = _height_schedule([15.0011])
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
@@ -823,17 +862,34 @@ def test_the_focus_by_hand_starts_at_the_last_wd_on_the_sample():
     assert not [c for c in hw.calls[: [c[0] for c in hw.calls].index("focus")] if c[0] == "wd"]
 
 
-def test_the_wd_search_fails_when_it_does_not_converge():
-    s = _height_schedule([15.3])
+@pytest.mark.parametrize("auto", [False, True])
+def test_the_wd_search_asks_when_it_does_not_converge(auto):
+    """Not within the tries: the next focus is by hand, saying so; it goes on from there."""
+    s = _height_schedule([15.3], auto=auto)
     s[1].config.focus_iterations = 4
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
     hw.focus_model = (15000.0, 15.0)
     hw.focus_gain = 0.0  # the focus does not follow Z (wrong sample / stage)
     log = []
     r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, on_event=lambda k, d: log.append(str(d)))
-    assert r.run(stop=2) == "failed" and hw.images == 0
-    assert any("did not reach the chips' WD 15.3000 mm within 4 tries" in t for t in log)
-    assert len([c for c in hw.calls if c[0] == "focus"]) == 5  # the grid, 4 tries
+    ask = hw.ask_focus
+
+    def ask_focus(text):
+        if "did not reach" in text:
+            hw.focus_gain = 1.0  # the user finds what was wrong
+        return ask(text)
+
+    hw.ask_focus = ask_focus
+    assert r.run(stop=2) == "done", log[-3:]
+    assert "The focus did not reach the chips' WD 15.3000 mm within 4 tries" in [p for p in hw.prompts if "did not" in p][0]
+    how = [c[0] for c in hw.calls if c[0] in ("focus", "autofocus")]
+    assert how[:6] == ["focus"] + (["autofocus"] if auto else ["focus"]) * 4 + ["focus"]
+    # never: the Z it has moved ends it (here at the schedule's largest Z move)
+    s.settings.max_z_change_um = 1000.0
+    hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
+    hw.focus_model, hw.focus_gain = (15000.0, 15.0), 0.0
+    r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, on_event=lambda k, d: log.append(str(d)))
+    assert r.run(stop=2) == "failed" and any("does the focus follow the stage Z" in t for t in log)
     # the tolerance: DoF / 4 when larger than 4 fine steps
     hw.dof_mm = 0.02
     assert r.focus_tolerance_mm() == pytest.approx(0.005)

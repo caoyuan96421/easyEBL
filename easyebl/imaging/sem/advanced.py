@@ -274,8 +274,8 @@ class AdvancedDialog(QtWidgets.QDialog):
             self.tune[which] = (speed, px, info)
             lay.addWidget(g)
         note = QtWidgets.QLabel("Each search step is one setting confirmed by the SEM (≈ 0.5 s on the S-3000) "
-                                "plus one test image of the present scan field.  Auto focus takes ≈ 8–9 steps "
-                                "per focus knob, auto stigma ≈ 9–10 steps per axis.")
+                                "plus one test image of the present scan field.  Auto focus takes ≈ 10–20 "
+                                "steps, ≈ 25 more when it has to sweep ±1 mm of WD; auto stigma ≈ 9–10 steps per axis.")
         note.setWordWrap(True)
         note.setStyleSheet("color:#9aa")
         lay.addWidget(note)
@@ -292,9 +292,9 @@ class AdvancedDialog(QtWidgets.QDialog):
         for which, (speed, px, info) in getattr(self, "tune", {}).items():
             try:
                 t = image_time_s(speed.currentData(), px.value(), float(self.engine.rate))
-                steps = 9 if which == "focus" else 20
+                steps = 15 if which == "focus" else 20
                 info.setText(f"{t:.2f} s per image · ≈ {steps * (0.5 + t):.0f} s per "
-                             + ("focus knob" if which == "focus" else "auto stigma (X and Y)"))
+                             + ("auto focus" if which == "focus" else "auto stigma (X and Y)"))
             except Exception as e:  # noqa: BLE001
                 info.setText(str(e))
 

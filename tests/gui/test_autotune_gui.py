@@ -28,12 +28,64 @@ def test_sem_window_auto_focus_button_shows_progress_and_result(qtbot, system):
     assert w.autotune is system.microscope.autotune  # the backend's, shared with lithography
     assert not hasattr(w, "column")
     # the searches themselves are verified on the instrument; here: the wiring of the progress events
-    b = w._busy("Auto focus", "test", cancel=w.cancel_tune)
-    b.kind = "tune"
+    b = w._tune_dialog("Auto focus")
     w.tuneEvent.emit({"type": "progress", "text": "focus (auto): focus fine 2560 → 0.3"})
     w.tuneEvent.emit({"type": "done", "text": "focus (auto): done – sharper than before"})
     assert w.busy is None
     assert "focus (auto): done" in w.log.toPlainText()
+    w.close()
+
+
+def test_the_sharpness_plot_follows_the_search(qtbot, system):
+    """One plot of the sharpness against FOCUS F, stigmator X and Y – also for a search started elsewhere (a
+    schedule); A. F. / A. Stig stay free while a schedule waits for a focus by hand, locked while it runs."""
+    from easyebl.imaging.sem.tune_dialog import SharpnessPlot
+    from easyebl.imaging.sem.window import SEMWindow
+
+    w = SEMWindow(system.engine, owns_engine=False, simulated=True, microscope_bundle=system.microscope)
+    qtbot.addWidget(w)
+    w.show()
+    for mode, free in (("run", False), ("focus", True), ("", True)):
+        w.set_run_lock(mode)
+        assert w.a_af.isEnabled() is free and w.a_as.isEnabled() is free
+        assert not (mode and w.a_aga.isEnabled())
+    w.set_run_lock("run")
+    sem = system.microscope.sem
+    sem.set_magnification(500).result(5)  # (the simulated sample has detail at this scale)
+    sem.set_hv(30).result(5)
+    sem.set_focus("C", 10670).result(5)
+    for k, v in (("X", 2448), ("Y", 1728)):
+        sem.set_stigmator(k, v).result(5)
+    sem.set_focus("F", 2450).result(5)
+    kept = []
+    real = w._end_busy
+    w._end_busy = lambda ok=True: (kept.append((w.busy, w.busy.plot.grab().toImage())), real(ok))
+    fut = system.microscope.autotune._submit(system.microscope.autotune.run_near)
+    qtbot.waitUntil(lambda: w.busy is not None, timeout=10000)
+    d = w.busy
+    assert d.b_cancel.text() == "Focus by hand" and d.isModal()
+    qtbot.waitUntil(lambda: bool(kept), timeout=60000)
+    assert w.busy is None and kept[0][0] is d
+    r = fut.result(1)
+    assert r.ok, r.message
+    assert {k: set(v) for k, v in d.plot.points.items()} == {
+        k: {float(x) for q, x, _ in r.samples if q == k} for k in ("focus_fine", "stig_x", "stig_y")}
+    assert w.tools.widgetForAction(w.a_af).menu() is None  # one auto focus, no modes
+    x0, x1, y0, y1 = d.plot.ranges()
+    assert x0 < 1728 and x1 > 2450 and y0 == 0 and y1 > max(s for *_, s in r.samples)
+    # the coarse focus is on the same curve (the tuner gives its place on the axis)
+    p = SharpnessPlot()
+    qtbot.addWidget(p)
+    p.grab()  # (nothing measured yet)
+    p.add("focus_coarse", 2098.1, 0.5)
+    p.add("focus_fine", 2000, 0.4)
+    assert p.points == {"focus_fine": {2098.1: 0.5, 2000.0: 0.4}}
+    p.grab()
+    import os
+
+    if os.environ.get("TUNE_SHOT"):
+        kept[0][1].save(os.environ["TUNE_SHOT"])
+    w.set_run_lock("")
     w.close()
 
 

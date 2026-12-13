@@ -354,14 +354,17 @@ class BeamCalConfig:
     pitch_um: float = 1.0
     pixels: int = 5000  # image: pixels × pixels over the current full field
     frames: int = 1
-    speed: str = "Slow 1"  # the image's scan speed (easyEBL's presets: BEAMCAL_SPEEDS)
+    speed: str = "Fast 2"  # the image's scan speed (easyEBL's presets: BEAMCAL_SPEEDS)
     max_rms_um: float = 0.05  # a fit worse than this (rms) is refused
     position: str = ""  # named stage position of the calibration grid
     filter_periods: float = 3.0  # low-pass sigma, in grid periods
     #: before the image: zoom to *focus_magnification* at the grid and wait for the user to focus and
-    #: stigmate by hand (always); at most *focus_iterations* tries to bring the focus to the chips' WD
+    #: stigmate by hand (always); then Z moved until the focus is at the chips' WD, focused again at every
+    #: try – by auto focus and auto stigmation near the present settings (*auto_focus*; by hand when they
+    #: fail), else by hand; after *focus_iterations* tries the user is asked
     focus_magnification: int = 10000
     focus_iterations: int = 6
+    auto_focus: bool = True
     #: the strip at the image's left edge left out of the fit (each line starts there, the deflection
     #: still settling after the flyback)
     skip_left_um: float = 20.0

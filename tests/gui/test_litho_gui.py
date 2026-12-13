@@ -270,7 +270,11 @@ def test_editor_types_chips_and_warnings(win, demo):
     assert win.schedule[1].config.skip_left_um == 30.0
     sc = ed.speed_combo
     assert [sc.itemData(k) for k in range(sc.count())] == ["Fast 1", "Fast 2", "Slow 1", "Slow 2", "Slow 3"]
-    assert sc.currentData() == "Slow 1" and ed.image_time.text() == "≈ 5 s"  # 1000 px at 5 µs
+    assert sc.currentData() == "Fast 2" and ed.image_time.text() == "≈ 2 s"  # 1000 px at 2 µs
+    assert ed.auto_focus.isChecked() and ed.auto_focus.text() == "Use autofocus and auto stigmation"
+    ed.auto_focus.click()
+    assert ed.op.config.auto_focus is False
+    ed.auto_focus.click()
     t0 = ed.image_time.text()
     sc.setCurrentIndex(sc.findData("Slow 3"))
     assert win.schedule[1].config.speed == "Slow 3" and ed.image_time.text() != t0
@@ -2023,6 +2027,38 @@ def test_focus_prompt_in_the_program(ui, qtbot):
     n = len(sim.received)
     w.hw.prepare_run()
     assert not [x for x in sim.received[n:] if x.startswith(("#RUN", "#SCAN", "RUN ", "SCAN "))], sim.received[n:]
+
+
+def test_auto_focus_at_and_after_the_focus_prompt_in_the_program(ui, qtbot):
+    """While the run waits for a focus by hand A. F. works (the whole search); focus_near() from the run's
+    thread shows the same window over the full field, and Abort cancels it."""
+    w, sem = ui.open("litho"), ui.open("sem")
+    w.ask_on_close = False
+    b = ui.backend.microscope
+    b.sem.set_magnification(500).result(10)  # (the simulated sample has detail at this scale)
+    b.sem.set_hv(30).result(5)
+    b.sem.set_focus("C", 10670).result(5)
+    b.sem.set_focus("F", 2450).result(5)
+    b.sem.set_stigmator("X", 2400).result(5)
+    b.sem.set_stigmator("Y", 1808).result(5)
+    w._set_running_ui(True)
+    assert not sem.a_af.isEnabled()
+    out = {}
+    threading.Thread(target=lambda: out.setdefault("ok", w.hw.ask_focus("focus here")), daemon=True).start()
+    qtbot.waitUntil(lambda: w.hw.focus_prompt is not None and w.hw.focus_prompt.isVisible(), timeout=10000)
+    qtbot.waitUntil(lambda: ui.backend.engine.is_scanning and sem.a_af.isEnabled(), timeout=10000)
+    sem.a_af.trigger()
+    qtbot.waitUntil(lambda: b.autotune.last_result is not None and sem.busy is None, timeout=90000)
+    assert b.autotune.last_result.ok and b.autotune.last_result.kind == "focus"
+    w.hw.focus_prompt.b_continue.click()
+    qtbot.waitUntil(lambda: "ok" in out, timeout=10000)
+    assert out["ok"] and w.run_lock == "run" and not sem.a_af.isEnabled()
+    threading.Thread(target=lambda: out.setdefault("r", w.hw.focus_near()), daemon=True).start()
+    qtbot.waitUntil(lambda: sem.busy is not None and sem.busy.kind == "tune" and bool(sem.busy.plot.points), timeout=20000)
+    w.hw.abort()
+    qtbot.waitUntil(lambda: "r" in out and sem.busy is None, timeout=30000)
+    assert not out["r"].ok and "cancelled" in out["r"].message
+    w._set_running_ui(False)
 
 
 def test_the_alignment_prompt_in_the_program(ui, qtbot):

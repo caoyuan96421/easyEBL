@@ -396,14 +396,18 @@ class LithoHardware:
         """One FOCUS F count in mm of WD at the present focus (None: not known)."""
         return None
 
-    def auto_focus(self, mode: str = "auto"):
-        """Auto focus at the present scan field (:mod:`easyebl.imaging.autotune`; ``mode`` auto /
-        fine / coarse).  Returns its :class:`~easyebl.imaging.autotune.AutoTuneResult` (``ok`` False:
+    def auto_focus(self):
+        """Auto focus at the present scan field (:mod:`easyebl.imaging.autotune`).  Returns its :class:`~easyebl.imaging.autotune.AutoTuneResult` (``ok`` False:
         the start values were set again)."""
         raise NotImplementedError
 
     def auto_stigmate(self):
         """Auto stigmation at the present scan field (see :meth:`auto_focus`)."""
+        raise NotImplementedError
+
+    def focus_near(self):
+        """Auto focus, then auto stigmation, close to the present settings only
+        (:meth:`~easyebl.imaging.autotune.AutoTuner.run_near`); its result (``ok``, ``message``)."""
         raise NotImplementedError
 
     def expose(self, pattern, params: ExposureParameters, transform, settings: VectorScanSettings) -> object:
@@ -496,6 +500,10 @@ class SimulatedHardware(LithoHardware):
         self.images = 0
         self.answer = False  # what ask() answers
         self.focus_answer = True  # what ask_focus() answers
+        #: what focus_near() does, in turn: None finds the focus (as ask_focus), a text: fails with it, an
+        #: exception: raised; then it finds it
+        self.auto_answers: list = []
+        self.prompts: list = []  # the text of each ask_focus
         self.refocus_wd = None  # the WD "the user" focuses to in ask_focus (None: unchanged)
         #: (Z µm, WD mm) where the calibration sample is in focus: ask_focus then focuses to
         #: WD + focus_gain · (Z now − Z) / 1000 (the sample farther with a higher Z); None: refocus_wd
@@ -704,12 +712,27 @@ class SimulatedHardware(LithoHardware):
 
     def ask_focus(self, text):
         self.calls.append(("focus", self.mag))
+        self.prompts.append(text)
+        self._focus_found()
+        return self.focus_answer
+
+    def focus_near(self):
+        from ..imaging.autotune import AutoTuneResult
+
+        self.calls.append(("autofocus", self.mag))
+        ans = self.auto_answers.pop(0) if self.auto_answers else None
+        if isinstance(ans, BaseException):
+            raise ans
+        if ans is None:
+            self._focus_found()
+        return AutoTuneResult("focus + stigmation (near)", ans is None, ans or "sharper than before", {}, {})
+
+    def _focus_found(self):
         if self.focus_model is not None:
             z0, wd0 = self.focus_model
             self.wd = float(wd0) + self.focus_gain * (self.z - float(z0)) / 1000.0
         elif self.refocus_wd is not None:
             self.wd = float(self.refocus_wd)
-        return self.focus_answer
 
     def depth_of_focus_mm(self):
         return self.dof_mm
@@ -1628,8 +1651,10 @@ class ScheduleRunner:
 
     def _focus_at_target(self, i: int, cfg, p, target: float, found: float) -> float:
         """Bring the focus on the calibration sample to *target* (mm) from *found* (focused at Z_cal):
-        the focus set to it, Z moved by the WD still missing, focused by hand – until the focus found
-        is within :meth:`focus_tolerance_mm` of it.  Returns the stage Z there (µm)."""
+        the focus set to it, Z moved by the WD still missing, focused again – by auto focus and stigmation
+        near there (*cfg.auto_focus*; by hand when they fail), else by hand – until the focus found is
+        within :meth:`focus_tolerance_mm` of it.  Not within *cfg.focus_iterations* tries: the next one is
+        by hand, saying so, and it goes on.  Returns the stage Z there (µm)."""
         zc = self.z_cal
         tol = self.focus_tolerance_mm()
         if abs(target - found) < tol:
@@ -1637,17 +1662,31 @@ class ScheduleRunner:
                      f"chips' WD {target:.4f} mm: calibrated at Z_cal")
             return zc
         n = max(1, int(getattr(cfg, "focus_iterations", 6)))
-        z = zc + (target - found) * 1000.0
+        auto = bool(getattr(cfg, "auto_focus", True))
+        z = z1 = zc + (target - found) * 1000.0
+        z_max = float(self.schedule.settings.max_z_change_um)
         self.log(f"step {i + 1}: the chips' WD {target:.4f} mm (the grid in focus at {found:.4f} mm): Z moves to bring the "
                  f"calibration sample into focus there (tolerance {tol * 1e3:.2f} µm)")
-        for k in range(1, n + 1):
+        k = 0
+        while True:
+            k += 1
             self._check()
+            if abs(z - z1) > z_max:  # (the tries do not end by themselves)
+                raise ScheduleError(f"the search for the chips' WD {target:.4f} mm has moved the stage Z by "
+                                    f"{z - z1:+.0f} µm, more than the schedule allows ({z_max:g} µm): does the focus "
+                                    "follow the stage Z?")
             self.move_stage(p.x, p.y, z)
             self.hw.set_working_distance(round(target, 4))
-            found = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on the calibration grid again "
-                                            f"({p.name}, Z {z:.1f} µm, try {k} of {n}) – the focus is at the chips' "
-                                            f"WD {target:.4f} mm and should be close – then Continue.\n\nDo not "
-                                            "move the stage Z.", z)
+            late = k % (n + 1) == 0  # tried n times since the user was asked last
+            text = (f"Step {i + 1}: focus and stigmate on the calibration grid again ({p.name}, Z {z:.1f} µm, "
+                    f"try {k}) – the focus is at the chips' WD {target:.4f} mm and should be close – then "
+                    "Continue.\n\nDo not move the stage Z.")
+            if late:
+                why = (f"the focus did not reach the chips' WD {target:.4f} mm within {n} tries (last {found:.4f} mm, "
+                       f"tolerance {tol * 1e3:.2f} µm)")
+                self.log(f"step {i + 1}: WARNING {why}: asking for a focus by hand")
+                text = f"{why[0].upper() + why[1:]}.  Continue goes on trying from this focus.\n\n{text}"
+            found = self._ask_focus(i, cfg, text, z, auto=auto and not late)
             err = target - found
             self.log(f"step {i + 1}: try {k}: Z {z:.1f} µm, in focus at WD {found:.4f} mm "
                      f"({err * 1e3:+.2f} µm from {target:.4f} mm)")
@@ -1656,11 +1695,26 @@ class ScheduleRunner:
                          f"(Z_cal {zc:+.1f} → {z - zc:+.1f} µm)")
                 return z
             z += err * 1000.0
-        raise ScheduleError(f"the focus did not reach the chips' WD {target:.4f} mm within {n} tries (last "
-                            f"{found:.4f} mm, tolerance {tol * 1e3:.2f} µm): check the stage Z")
 
-    def _ask_focus(self, i: int, cfg, text: str, z_expected: float) -> float:
-        """Zoom in (*cfg.focus_magnification*), wait while the user focuses and stigmates by hand,
+    def _auto_focus(self, i: int) -> str | None:
+        """Auto focus and stigmation near the present settings; None: done, else why not."""
+        self._emit("auto_focus", index=i)
+        try:
+            r = self.hw.focus_near()
+            why = None if r.ok else r.message
+        except Exception as e:  # noqa: BLE001 - the user focuses by hand
+            why = f"{type(e).__name__}: {e}"
+        self._check()  # Abort cancels it
+        if why is None:
+            self.log(f"step {i + 1}: {r.summary()}")
+            return None
+        self._need_link()
+        self.log(f"step {i + 1}: WARNING auto focus / stigmation failed ({why}): asking for a focus by hand")
+        return why
+
+    def _ask_focus(self, i: int, cfg, text: str, z_expected: float, auto: bool = False) -> float:
+        """Zoom in (*cfg.focus_magnification*), wait while the user focuses and stigmates by hand (*auto*:
+        :meth:`_auto_focus` instead, the user only when it fails),
         back to the step's magnification; returns the WD in focus.  The stage Z should still be
         *z_expected*: moved (a nudge) – Z back there, a notice, and the focus asked again (at most
         :data:`Z_NUDGE_TRIES` prompts, then the step fails)."""
@@ -1668,10 +1722,13 @@ class ScheduleRunner:
         prompt = text
         for k in range(1, Z_NUDGE_TRIES + 1):
             back = self.magnification
-            self._emit("focus_request", index=i, position=self.cal_position.name, magnification=mag)
             self.hw.set_magnification(mag)
             try:
-                ok = self.hw.ask_focus(prompt)
+                why = self._auto_focus(i) if auto else ""
+                ok = why is None
+                if not ok:
+                    self._emit("focus_request", index=i, position=self.cal_position.name, magnification=mag)
+                    ok = self.hw.ask_focus((f"Auto focus / stigmation failed: {why}.\n\n" if why else "") + prompt)
             finally:
                 if back is not None:
                     self.field = float(self.hw.set_magnification(back))
@@ -1715,7 +1772,8 @@ class ScheduleRunner:
         self.log(f"step {i + 1}: ×{int(cfg.focus_magnification):g} on {p.name!r}: focus and stigmate by hand")
         wd = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on the calibration grid ({p.name}, "
                                      f"×{int(cfg.focus_magnification):,}) – then Continue.\n\nDo not move the "
-                                     "stage Z: the chip heights are WDs at this Z.", self.z_cal)
+                                     "stage Z: the chip heights are WDs at this Z.  (A. F. and A. Stig in the SEM window "
+                                     "work meanwhile.)", self.z_cal)
         self.log(f"step {i + 1}: the grid in focus at WD {wd:g} mm")
         return wd
 

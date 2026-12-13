@@ -387,7 +387,7 @@ def test_auto_gun_alignment_and_auto_focus_wait_in_a_modal_window(ui, qtbot):
     eng.stop()
     # our auto focus: progress, Cancel (the start values again)
     qtbot.waitUntil(lambda: sem.autotune is not None and sem.autotune.available, timeout=10000)
-    fut = sem.auto_focus("fine")
+    fut = sem.auto_focus()
     dlg = sem.busy
     assert fut is not None and dlg.b_cancel is not None and dlg.isModal()
     qtbot.keyClick(dlg, QtCore.Qt.Key_Escape)  # Esc = Cancel

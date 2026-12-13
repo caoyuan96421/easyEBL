@@ -68,7 +68,7 @@ def test_options_and_test_image_time():
     t = AutoTuner(_Eng(), StubMicroscope())
     o = t.options
     assert (o.focus_speed, o.focus_px, o.stig_speed, o.stig_px) == ("Slow 1", 256, "Slow 1", 256)
-    assert (o.coarse_step_mm, o.coarse_range_mm, o.fine_initial_step) == (0.1, 1.0, 512)
+    assert (o.near_mm, o.sweep_mm, o.sweep_step_mm) == (0.1, 1.0, 0.1)
     with pytest.raises(ValueError):
         t.set_options(focus_speed="Warp 9")
     with pytest.raises(ValueError):
@@ -159,34 +159,86 @@ def test_the_depth_of_focus_sets_the_last_focus_step(sim_tuner):
     assert t.focus_tolerance_counts() < tol
 
 
-@pytest.mark.parametrize("start", [2450, 1900, 600])
-def test_auto_focus_searches_near_the_present_value_first(sim_tuner, start):
-    b, sem, t, events = sim_tuner
-    sem.set_focus("F", start).result(5)
-    r = t.run_focus("auto")
-    assert r.ok, r.message
-    assert abs(r.final["focus_fine"] - 2300) <= max(2 * t.focus_tolerance_counts(), 30)
-    assert not any("whole range" in e for e in events)  # a peak or a trend near the start
-    assert r.steps <= 22  # the full-range grid alone is 9 images, then the halvings to 1 count
+def _wd(sem):
+    return sem.working_distance_mm()
 
 
-def test_auto_focus_at_a_low_voltage(sim_tuner):
-    """5 kV: the coarse focus lies below its 30 kV minimum (5174) and the steps are smaller in counts."""
+def _best(sem):
+    """The WD in focus on the simulator (FOCUS C 10670, F 2300 at 30 kV)."""
     from easyebl.microscope.s3000.focus_wd import wd_from_focus
 
+    return wd_from_focus(10670, 2300)
+
+
+def _watch(t):
+    """The scores of a search: [(WD, score)] of each focus image."""
+    seen = []
+    t.add_listener(lambda e: seen.append(float(e["text"].split("WD ")[1].split(" mm")[0]))
+                   if e.get("key", "").startswith("focus") else None)
+    return seen
+
+
+@pytest.mark.parametrize("off", [0.0, 0.06, -0.07])
+def test_auto_focus_within_a_tenth_of_a_millimetre(sim_tuner, off):
+    """A clear peak within ±0.1 mm of WD: refined there, FOCUS C not moved."""
+    b, sem, t, events = sim_tuner
+    b.microscope.sem.set_magnification(5000).result(5)
+    sem.set_working_distance(_best(sem) + off).result(5)
+    c, wds = sem.state["focus_coarse"], _watch(t)
+    r = t.run_focus()
+    assert r.ok and r.kind == "focus", r.message
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.012)
+    assert sem.state["focus_coarse"] == c and not any("sweeping" in e for e in events)
+    assert max(abs(w - _best(sem) - off) for w in wds) <= 0.101 and len(wds) <= 25
+
+
+@pytest.mark.parametrize("kv", [30, 5])
+@pytest.mark.parametrize("off", [0.4, -0.75])
+def test_auto_focus_sweeps_a_millimetre_when_nothing_is_near(sim_tuner, off, kv):
+    """No clear peak within ±0.1 mm: ±1 mm in 0.1 mm steps, then refined around the sharpest."""
+    b, sem, t, events = sim_tuner
+    sem.set_magnification(5000).result(5)
+    sem.set_hv(kv).result(5)
+    sem.set_working_distance(_best(sem) + off).result(5)
+    wds = _watch(t)
+    r = t.run_focus()
+    assert r.ok, r.message
+    assert any("sweeping ±1 mm" in e for e in events)
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.012)
+    assert max(wds) - _best(sem) - off == pytest.approx(1.0, abs=0.02)
+    assert min(wds) - _best(sem) - off == pytest.approx(-1.0, abs=0.02)
+
+
+def test_the_focus_farther_than_the_sweep_is_not_found(sim_tuner):
     b, sem, t, _ = sim_tuner
-    per_mm = t.counts_per_mm()
-    sem.set_hv(5).result(5)
-    assert sem.state["focus_coarse"] < 5174 and 0.35 < t.counts_per_mm() / per_mm < 0.5
-    best = wd_from_focus(10670, 2300)  # (at 30 kV)
-    sem.set_working_distance(best + 0.02).result(5)
-    r = t.run_focus("auto")
+    sem.set_magnification(5000).result(5)
+    sem.set_working_distance(_best(sem) + 1.6).result(5)
+    start = sem.state["focus_coarse"], sem.state["focus_fine"]
+    r = t.run_focus()
+    assert not r.ok and "±1 mm" in r.message
+    assert (sem.state["focus_coarse"], sem.state["focus_fine"]) == start
+
+
+def test_at_a_low_magnification_the_sweep_gives_the_focus(sim_tuner):
+    """0.1 mm of WD does not change the image: the sweep's own peak."""
+    b, sem, t, _ = sim_tuner
+    sem.set_magnification(300).result(5)
+    sem.set_working_distance(_best(sem) + 0.35).result(5)
+    r = t.run_focus()
     assert r.ok, r.message
-    assert sem.working_distance_mm() == pytest.approx(best, abs=0.01)
-    sem.set_working_distance(best + 0.6).result(5)  # too far for FOCUS F near the start: coarse steps
-    r = t.run_focus("coarse")
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.1)
+
+
+def test_a_fine_focus_near_its_end_is_centred_first(sim_tuner):
+    """FOCUS F has no room for ±0.1 mm: the same WD with FOCUS F in the middle, then the search."""
+    b, sem, t, _ = sim_tuner
+    sem.set_magnification(5000).result(5)
+    sem.set_focus("F", 60).result(5)
+    sem.set_focus("C", round(10670 + (2300 - 60) * 0.08155)).result(5)
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.01)
+    r = t.run_focus()
     assert r.ok, r.message
-    assert r.final["focus_coarse"] < 5174 and sem.working_distance_mm() == pytest.approx(best, abs=0.1)
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.012) and 1500 < sem.state["focus_fine"] < 2600
 
 
 def test_auto_stigmation_searches_near_the_present_value_first(sim_tuner):
@@ -201,11 +253,53 @@ def test_auto_stigmation_searches_near_the_present_value_first(sim_tuner):
     assert not any("whole range" in e for e in events)
 
 
-def test_no_trend_near_the_start_falls_back_to_the_whole_range(sim_tuner):
-    """Far out of focus (flat sharpness near the start): the whole FOCUS F range is searched."""
+def test_the_touch_up_near_the_present_settings(sim_tuner):
+    """run_near(): the focus within ±0.1 mm of WD only, then the stigmator by the local search only.  In focus
+    already: a success; the peak farther: a failure without a sweep."""
     b, sem, t, events = sim_tuner
-    t.set_options(local_contrast=50.0)  # nothing counts as a clear trend
-    sem.set_focus("F", 2450).result(5)
-    r = t.run_focus("fine")
-    assert r.ok and any("whole range" in e for e in events)
-    assert abs(r.final["focus_fine"] - 2300) <= max(2 * t.focus_tolerance_counts(), 30)
+    sem.set_magnification(5000).result(5)
+    seen = []
+    t.add_listener(seen.append)
+
+    def at(off, x=2400, y=1808):
+        sem.set_working_distance(_best(sem) + off).result(5)
+        sem.set_stigmator("X", x).result(5)
+        sem.set_stigmator("Y", y).result(5)
+        events.clear()
+        seen.clear()
+        return t.run_near()
+
+    r = at(0.05, 2448, 1728)
+    assert r.ok, r.message
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.012)
+    assert abs(r.final["stig_x"] - 2400) <= 64 and abs(r.final["stig_y"] - 1808) <= 64
+    # what the plot gets: every point measured, the first one included
+    pts = [(e["key"], e["value"], e["score"]) for e in seen if "key" in e]
+    assert pts == r.samples and {p[0] for p in pts} == {"focus_fine", "stig_x", "stig_y"}
+    for _ in range(2):  # (noise alone must not make it a failure)
+        r = t.run_near()
+        assert r.ok, r.message
+    r = at(0.4)
+    assert not r.ok and "within ±0.1 mm" in r.message
+    assert _wd(sem) == pytest.approx(_best(sem) + 0.4, abs=0.005) and not any("sweeping" in e for e in events)
+
+
+def test_the_touch_up_keeps_the_focus_when_the_stigmation_fails(sim_tuner, monkeypatch):
+    b, sem, t, _ = sim_tuner
+    from easyebl.imaging import autotune
+
+    real = autotune._Ctx.local
+
+    def local(self, key, *a):
+        if key == "stig_y":
+            self.why = "no peak"
+            return None
+        return real(self, key, *a)
+
+    monkeypatch.setattr(autotune._Ctx, "local", local)
+    sem.set_magnification(5000).result(5)
+    sem.set_working_distance(_best(sem) + 0.05).result(5)
+    sem.set_stigmator("X", 2448).result(5)
+    r = t.run_near()
+    assert not r.ok and "stigmation: no peak near stig y" in r.message
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.012) and sem.state["stig_x"] == 2448

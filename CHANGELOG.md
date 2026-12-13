@@ -2,6 +2,15 @@
 
 ## After 0.9.5
 
+- Lithography, beam calibration: only the first focus on the grid is by hand. The later ones, at the chips' WD, use
+  auto focus and auto stigmation near the present settings; you are asked when they fail, or after *Focus tries*
+  rounds without success (before: the step failed). Switch: *Use autofocus and auto stigmation* in the step's
+  settings, on by default, also in schedules saved before.
+- The grid image's scan speed is *Fast 2* in new schedules (before: *Slow 1*; saved schedules keep theirs).
+- *A. F.* and *A. Stig* work while a run waits for you to focus by hand, and show a live plot of the sharpness
+  against the focus and stigmator settings.
+- *A. F.* is one procedure now, without a menu: ±0.1 mm of WD around the present focus, and only without a clear peak
+  there ±1 mm in 0.1 mm steps. *Fine only*, *Coarse only* and *Focus + stigmation* are gone.
 - **The working distance is now right at every accelerating voltage** (0.5–30 kV; before, only at 30 kV: 10 mm
   at 20 kV was shown as 18 mm). Reading and setting the WD, the auto focus steps and the focus tolerance of the
   beam calibration use the voltage. Nothing changes at 30 kV.
