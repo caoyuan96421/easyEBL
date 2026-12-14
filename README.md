@@ -335,8 +335,8 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
     beam calibration and stage ↔ beam rotation of the field size at (or closest to) the column's magnification, else through the
     stage mirror of Hardware → Configure… – behind the modal stage dialog; the log says how far it really
     moved: it ends within 1 µm, and an axis less than 1 µm from its target does not move).  Both first
-    read the magnification, the scan rotation and the stage's X / Y: changed since the last completed scan (the
-    stage by more than 1.5 µm), nothing moves (scan again).  A scan rotation other than the field size's is
+    read the magnification, the scan rotation and the stage's X / Y.  They then always move, by the
+    clicked share of the field at the magnification just read.  A scan rotation other than the field size's is
     corrected for: +1° turns the field rotation by −1°, *Clear measurement*, *Reset to Full FoV* (the full
     beam field and no digital zoom).
 * **Data bar** with the scale bar, the image magnification (the column's magnification is that of the

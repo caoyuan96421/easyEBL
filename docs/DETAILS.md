@@ -20,7 +20,7 @@ The sections below describe `d706144`. Newer than that:
 - **Beam delay** (*Calibration → Beam delay…*, `litho/beamdelay.py`): `litho.json:beam_delay_measured`; schedule settings `beam_delay` and `image_lag` = `off` / `calibrated` (default) / `typed`, with `beam_delay_us` / `image_lag_us`. Exposures: the blanker is sent later by whole samples; each line gets a blanked run-in (3 delays, out of the settle) and run-out (1 delay, out of the hold), shortened at the DAC range. `blanker_delay_s` is now `beam_delay_s`. Never calibrated: nothing is corrected and the log warns.
 - **Magnification**: read from the SEM before every step, field and marking and right before the beam writes; set back with a log warning when it changed. A measurement during which it changed is refused, markers are asked for again.
 - **Focus on the calibration sample**: the WD and Z are noted while the stage is within 3 mm of it (`litho.json:grid_focus`); a measured beam calibration starts at that WD, corrected for Z.
-- **Center with stage / beam** (SEM): refused when the magnification, scan rotation or stage (> 1.5 µm) changed since the last completed scan. Uses the field size at or closest to the magnification.
+- **Center with stage / beam** (SEM): read the magnification, scan rotation and stage X / Y, then always move; the clicked point is scaled by field now / field of the clicked image (its label lags after a change on the SEM). Refused only when the reading fails. The stage move uses the field size at or closest to the magnification.
 - **Garbage collection** runs on the Qt main thread only (`gui/maingc.py`): on a worker it could freeze the program.
 - **S-3000 simulator**: the stage never stops farther from its target than it started.
 

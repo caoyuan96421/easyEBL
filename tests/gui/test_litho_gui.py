@@ -1904,14 +1904,16 @@ def test_sem_center_with_stage_in_the_program(ui, qtbot):
     assert st.positions["Y"] == pytest.approx(y0 - 3.0, abs=1.0)
 
 
-def test_a_click_on_an_image_of_another_magnification_does_not_move(ui, qtbot):
-    """The magnification turned on the SEM itself and not polled yet: Center with stage / beam read it before
-    they move – the image's µm are not those of the sample."""
+def test_a_click_right_after_the_magnification_was_turned(ui, qtbot):
+    """The magnification turned on the SEM itself and not polled yet: Center with stage / beam read it and
+    move by the clicked share of the field now."""
     sem, b = ui.open("sem"), ui.backend.microscope
     b.sem.set_polling(False)
     b.sem.refresh(("MAG", "ROTATION")).result(30)
+    sem.engine.update(width_um=0.5 * sem.engine.calibration.field_size_um)  # room for a beam shift
+    last = sem._last_seq
     sem.engine.single()
-    qtbot.waitUntil(lambda: sem.view.frame() is not None and sem.view.frame().complete, timeout=30000)
+    qtbot.waitUntil(lambda: sem._last_seq != last and sem.view.frame().complete, timeout=30000)
     said = []
     sem.notify = said.append
     b.stage.refresh(("X", "Y")).result(30)
@@ -1919,23 +1921,28 @@ def test_a_click_on_an_image_of_another_magnification_does_not_move(ui, qtbot):
     dev = ui.backend.microscope.link.session.sem
     dev.set_magnification(800 if mag != 800 else 1200)  # past easyEBL's own reading
     assert b.sem.magnification() == mag
-    c = sem.engine.config.center_um
-    sem.center_with_stage(c[0] + 4.0, c[1] - 3.0)
-    assert b.stage.positions == before and "magnification is ×800, it has changed" in said[-1]
-    c = sem.engine.config.center_um
-    sem._center_at(c[0] + 4.0, c[1])
-    assert sem.engine.config.center_um == c and "not moved" in said[-1]
-    sem.view.clear()
-    sem.engine.single()  # scanned again: it moves, and says by how much
-    qtbot.waitUntil(lambda: sem.view.frame() is not None and sem.view.frame().complete, timeout=30000)
-    sem.center_with_stage(c[0] + 4.0, c[1] - 3.0)
-    assert "asked for" in said[-1] and b.stage.positions["X"] != before["X"]
+    new = 800 if mag != 800 else 1200
+    c, field = sem.engine.config.center_um, sem.view.frame().calibration.field_size_um
+    dx, dy = 0.2 * field, -0.15 * field
+    sem.center_with_stage(c[0] + dx, c[1] + dy)
+    assert b.sem.magnification() == new and "asked for" in said[-1]
+    r = mag / new  # the field now / the field the image is labelled with
+    assert abs(dx * r - dx) > 2.5  # (more than the stage's tolerance)
+    assert b.stage.positions["X"] == pytest.approx(before["X"] - dx * r, abs=1.0)
+    assert b.stage.positions["Y"] == pytest.approx(before["Y"] + dy * r, abs=1.0)
+    # Center with beam: turned once more, the image still labelled with the field it was scanned at
+    dev.set_magnification(mag * 2)
+    assert b.sem.magnification() == new
+    sem._center_at(0.1 * field, -0.05 * field)
+    assert b.sem.magnification() == mag * 2
+    assert sem.engine.config.center_um == pytest.approx((0.05 * field, -0.025 * field), rel=1e-3)
     b.sem.set_polling(True)
 
 
 @pytest.mark.parametrize("what", ["stage", "rotation"])
-def test_a_click_on_an_image_taken_elsewhere_does_not_move(ui, qtbot, what):
-    """The stage moved, or the scan rotation turned on the SEM, since the last completed scan."""
+def test_a_click_after_the_stage_or_the_rotation_changed_moves(ui, qtbot, what):
+    """The stage moved, or the scan rotation turned on the SEM, since the last completed scan: Center with
+    stage / beam move all the same."""
     sem, b = ui.open("sem"), ui.backend.microscope
     b.sem.refresh(("MAG", "ROTATION")).result(30)
     b.stage.refresh(("X", "Y")).result(30)
@@ -1955,12 +1962,8 @@ def test_a_click_on_an_image_taken_elsewhere_does_not_move(ui, qtbot, what):
         b.link.session.sem.command("ROTATION 5")
         b.link.session.sem.command("ROTATION ON")
     c, before = sem.engine.config.center_um, dict(b.stage.positions)
-    for click in (sem.center_with_stage, sem._center_at):
-        click(c[0] + 4.0, c[1] - 3.0)
-        assert {"stage": "the stage has moved by (+", "rotation": "the scan rotation has changed"}[what] in said[-1]
-    assert sem.engine.config.center_um == c
-    assert b.stage.positions["X"] == pytest.approx(before["X"], abs=0.5)
-    scan()
+    sem.center_with_stage(c[0] + 10.0, c[1])
+    assert "asked for" in said[-1] and abs(b.stage.positions["X"] - before["X"]) > 5.0
     sem._center_at(c[0] + 4.0, c[1] - 3.0)
     assert sem.engine.config.center_um == pytest.approx((c[0] + 4.0, c[1] - 3.0))
 
