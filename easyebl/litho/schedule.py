@@ -528,7 +528,7 @@ class BeamCurrentStep(Operation):
 
 #: where a field lies on its cell (Exposure.field_placement) -> the editor's text
 FIELD_PLACEMENTS = {
-    "lower_left": "Cell origin as lower left",
+    "lower_left": "Cell origin as lower left (BEAMER export)",
     "centre": "Cell origin as center",
     "bbox": "Bounding-box center as center",
 }

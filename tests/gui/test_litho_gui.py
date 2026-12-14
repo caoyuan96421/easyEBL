@@ -745,7 +745,7 @@ def test_the_field_placement_combo_box(win, tmp_path):
     win.tab_schedule.select(3)
     fp = win.tab_schedule.editor.field_placement
     assert [fp.itemText(k) for k in range(fp.count())] == [
-        "Cell origin as lower left", "Cell origin as center", "Bounding-box center as center"]
+        "Cell origin as lower left (BEAMER export)", "Cell origin as center", "Bounding-box center as center"]
     want = {"lower_left": (125.0, 125.0), "centre": (0.0, 0.0), "bbox": (50.0, 70.0)}
     for mode in ("lower_left", "centre", "bbox", "lower_left"):
         fp.setCurrentIndex(fp.findData(mode))
