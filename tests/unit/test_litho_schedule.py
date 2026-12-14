@@ -733,7 +733,7 @@ def test_the_field_calibration_outside_a_schedule():
 
 # ====================================================================== beam calibration
 def test_beam_calibration_on_the_calibration_sample():
-    """The Beam calibration step: on the calibration sample at Z_cal, focused by hand."""
+    """The Beam calibration step: on the calibration sample at Z_cal, focused there."""
     hw = SimulatedHardware(grid_at=((2000.0, 2000.0), 50.0), start_z=8100.0, wd_mm=14.0, **TRUE_BEAM)
     s = _schedule()
     s[1].config = BeamCalConfig(pixels=1000)
@@ -747,9 +747,9 @@ def test_beam_calibration_on_the_calibration_sample():
     assert bc is seen[0] and bc.condition == Condition(1000.0, None, 8.0, "100 µm")
     assert bc.position == (2000.0, 2000.0, 8000.0)
     # step 1: the field size's ×, its Z (X / Y stay), the WD (14 mm: more than 2 mm from the nominal 8 mm);
-    # then the calibration sample, focused by hand at ×10k
+    # then the calibration sample, auto focus and stigmation at ×10k
     assert hw.calls[:7] == [("prepare",), ("move", 0.0, 0.0, 8000.0), ("wd", 8.0),
-                            ("move", 2000.0, 2000.0, 8000.0), ("mag", 10000), ("focus", 10000),
+                            ("move", 2000.0, 2000.0, 8000.0), ("mag", 10000), ("autofocus far", 10000),
                             ("mag", 1000)]  # (at ×1000 already: the magnification stays)
     assert bc.sx == pytest.approx(1.003, abs=2e-5) and bc.sy == pytest.approx(0.998, abs=2e-5)
     assert bc.shear == pytest.approx(0.001, abs=5e-5) and bc.k == pytest.approx(2e-7, rel=0.05)
@@ -763,14 +763,14 @@ def test_beam_calibration_on_the_calibration_sample():
     images = hw.images
     r = ScheduleRunner(s, hw, positions=cal, field_sizes=sizes, beamcals=[bc])
     assert r.run(stop=2) == "done" and r.beamcals == [bc]
-    assert not [c for c in hw.calls if c[0] == "focus"] and ("move", 2000.0, 2000.0, 8000.0) not in hw.calls
+    assert not [c for c in hw.calls if "focus" in c[0]] and ("move", 2000.0, 2000.0, 8000.0) not in hw.calls
     assert hw.images == images
     # Off: the identity in force (not stored), nothing done at the sample
     s[1].mode = "off"
     hw.calls.clear()
     r = ScheduleRunner(s, hw, positions=cal, field_sizes=sizes, beamcals=[bc])
     assert r.run(stop=2) == "done" and len(r.beamcals) == 1 and r.beamcals[0].is_identity
-    assert not [c for c in hw.calls if c[0] in ("focus", "move")] and hw.images == images
+    assert not [c for c in hw.calls if "focus" in c[0] or c[0] == "move"] and hw.images == images
     s[1].mode = "measure"
     # Discard; and a refused fit (no grid there) is shown, then fails
     r = ScheduleRunner(s, hw, positions=cal, field_sizes=sizes, review_beam=lambda res: False)
@@ -805,9 +805,9 @@ def _height_schedule(wds, mode="constant", auto=False):
     return s
 
 
-def test_the_later_focuses_are_automatic_and_by_hand_when_that_fails():
-    """Use autofocus and auto stigmation (on by default): the first focus by hand, the ones at the chips' WD by
-    auto focus – by hand, with the reason, when it fails; the next one automatic again."""
+def test_the_focuses_are_automatic_and_by_hand_when_that_fails():
+    """Use autofocus and auto stigmation (on by default): the first focus from far, with the stigmation; the ones
+    at the chips' WD by auto focus only – by hand, with the reason, when it fails; the next one automatic again."""
     assert BeamCalConfig().auto_focus and BeamCalConfig.from_dict({"speed": "Slow 1"}).auto_focus
     assert BeamCalConfig().speed == "Fast 2"
 
@@ -821,27 +821,34 @@ def test_the_later_focuses_are_automatic_and_by_hand_when_that_fails():
         r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, **kw,
                            on_event=lambda k, d: log.append(d["text"]) if k == "log" else None)
         assert r.run(stop=2) == "done", log
-        assert {c[1] for c in hw.calls if c[0] in ("focus", "autofocus")} == {10000} and hw.mag == 1000
-        return hw, [c[0] for c in hw.calls if c[0] in ("focus", "autofocus")], log, r
+        assert {c[1] for c in hw.calls if "focus" in c[0]} == {10000} and hw.mag == 1000
+        return hw, [c[0] for c in hw.calls if "focus" in c[0]], log, r
 
     hw, how, log, r = run()
-    assert how[0] == "focus" and set(how[1:]) == {"autofocus"} and len(how) >= 3
+    assert how[0] == "autofocus far" and set(how[1:]) == {"autofocus"} and len(how) >= 3 and not hw.prompts
     assert r.grid_focus["wd_mm"] == pytest.approx(15.3, abs=0.002)
+    assert hw.references and set(hw.references) == {1.0}  # the later ones compare with the first one's sharpness
     for bad in ("focus: no peak near FOCUS F 2048", RuntimeError("no microscope")):
-        hw, how, log, _ = run([bad])
-        assert how[:4] == ["focus", "autofocus", "focus", "autofocus"]
-        assert "Auto focus / stigmation failed: " in hw.prompts[1] and str(bad) in hw.prompts[1]
+        hw, how, log, _ = run([bad])  # the first
+        assert how[:3] == ["autofocus far", "focus", "autofocus"] and len(hw.prompts) == 1
+        assert hw.references[:2] == [None, 1.0]  # by hand: the next auto focus is the reference
+        assert hw.prompts[0].startswith("Auto focus / stigmation failed: ") and str(bad) in hw.prompts[0]
         assert any("WARNING auto focus / stigmation failed" in t for t in log)
+        hw, how, log, _ = run([None, bad])  # a later one
+        assert how[:4] == ["autofocus far", "autofocus", "focus", "autofocus"] and len(hw.prompts) == 1
+        assert hw.prompts[0].startswith("Auto focus failed: ") and str(bad) in hw.prompts[0]
+        assert any("WARNING auto focus failed" in t for t in log)
 
 
-def test_abort_during_the_auto_focus_ends_the_run():
+@pytest.mark.parametrize("which", ["focus_far", "focus_near"])
+def test_abort_during_the_auto_focus_ends_the_run(which):
     s = _height_schedule([15.3], auto=True)
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
     hw.focus_model = (15000.0, 15.0)
     r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES)
-    near = hw.focus_near
-    hw.focus_near = lambda: (r.abort(), near())[1]
-    assert r.run(stop=2) == "aborted" and len(hw.prompts) == 1
+    real = getattr(hw, which)
+    setattr(hw, which, lambda *a: (r.abort(), real(*a))[1])
+    assert r.run(stop=2) == "aborted" and not hw.prompts and hw.mag == 1000
 
 
 def test_the_beam_is_calibrated_at_the_chips_wd():
@@ -926,8 +933,8 @@ def test_the_wd_search_asks_when_it_does_not_converge(auto):
     hw.ask_focus = ask_focus
     assert r.run(stop=2) == "done", log[-3:]
     assert "The focus did not reach the chips' WD 15.3000 mm within 4 tries" in [p for p in hw.prompts if "did not" in p][0]
-    how = [c[0] for c in hw.calls if c[0] in ("focus", "autofocus")]
-    assert how[:6] == ["focus"] + (["autofocus"] if auto else ["focus"]) * 4 + ["focus"]
+    how = [c[0] for c in hw.calls if "focus" in c[0]]
+    assert how[:6] == (["autofocus far"] + ["autofocus"] * 4 if auto else ["focus"] * 5) + ["focus"]
     # never: the Z it has moved ends it (here at the schedule's largest Z move)
     s.settings.max_z_change_um = 1000.0
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
@@ -945,7 +952,7 @@ def test_the_wd_search_asks_when_it_does_not_converge(auto):
 def test_the_focus_confirmed_by_hand_and_the_z_must_stay():
     hw = SimulatedHardware(grid_at=((1000.0, 1000.0), 50.0), **TRUE_BEAM)
     s = _schedule()
-    s[1].config = BeamCalConfig(pixels=1000)
+    s[1].config = BeamCalConfig(pixels=1000, auto_focus=False)
     hw.refocus_wd = 15.21  # "the user" focuses at 15.21 mm
     events = []
     r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, on_event=lambda k, d: events.append((k, d)))
@@ -976,7 +983,7 @@ def test_the_focus_confirmed_by_hand_and_the_z_must_stay():
     events = []
     r = ScheduleRunner(s, hw, positions=POS, field_sizes=SIZES, on_event=lambda k, d: events.append((k, d)))
     hw.z = Z_CAL + 40.0
-    assert r._manual_focus(1, s[1].config) > 0  # (the focus step on its own)
+    assert r._first_focus(1, s[1].config) > 0  # (the focus step on its own)
     notes = [d["text"] for k, d in events if k == "notice"]
     assert hw.stage_z() == pytest.approx(Z_CAL) and len(notes) == 1 and "before the focus" in notes[0]
     # Z moving at every focus (drifting): the step fails after Z_NUDGE_TRIES prompts

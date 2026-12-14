@@ -419,7 +419,7 @@ class SEMWindow(QtWidgets.QMainWindow):
             self.notify(ev["text"])
         b = self.busy
         if ev.get("type") == "start" and (b is None or b.is_done):  # started elsewhere: a schedule's beam calibration
-            b = self._tune_dialog("Auto focus + stigmation",
+            b = self._tune_dialog("Auto focus + stigmation" if "stigmation" in ev.get("kind", "") else "Auto focus",
                                   "Focus by hand" if self.run_lock == "run" else "Cancel")
         if b is None or getattr(b, "kind", "") != "tune":
             return

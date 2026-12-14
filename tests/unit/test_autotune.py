@@ -312,28 +312,29 @@ def test_auto_stigmation_searches_near_the_present_value_first(sim_tuner):
 
 
 def test_the_touch_up_near_the_present_settings(sim_tuner):
-    """run_near(): the focus within ±0.3 mm of WD only, then the stigmator near its values.  In focus
-    already: a success; the peak farther: a failure."""
+    """run_near(): the focus within ±0.3 mm of WD only, the stigmator untouched.  In focus already: a
+    success; the peak farther: a failure."""
     b, sem, t, events = sim_tuner
     sem.set_magnification(5000).result(5)
     seen = []
     t.add_listener(seen.append)
 
-    def at(off, x=2400, y=1808):
+    sem.set_stigmator("X", 2448).result(5)
+    sem.set_stigmator("Y", 1728).result(5)
+
+    def at(off):
         sem.set_working_distance(_best(sem) + off).result(5)
-        sem.set_stigmator("X", x).result(5)
-        sem.set_stigmator("Y", y).result(5)
         events.clear()
         seen.clear()
         return t.run_near()
 
-    r = at(0.05, 2448, 1728)
+    r = at(0.05)
     assert r.ok, r.message
     assert _wd(sem) == pytest.approx(_best(sem), abs=0.012)
-    assert abs(r.final["stig_x"] - 2400) <= 64 and abs(r.final["stig_y"] - 1808) <= 64
+    assert (sem.state["stig_x"], sem.state["stig_y"]) == (2448, 1728)
     # what the plot gets: every point measured, the first one included
     pts = [(e["key"], e["value"], e["score"]) for e in seen if "key" in e]
-    assert pts == r.samples and {p[0] for p in pts} == {"focus_fine", "stig_x", "stig_y"}
+    assert pts == r.samples and {p[0] for p in pts} == {"focus_fine"}
     for _ in range(2):  # (noise alone must not make it a failure)
         r = t.run_near()
         assert r.ok, r.message
@@ -345,7 +346,96 @@ def test_the_touch_up_near_the_present_settings(sim_tuner):
     assert _wd(sem) == pytest.approx(_best(sem) + 0.6, abs=0.005) and max(abs(w - _best(sem) - 0.6) for w in wds) < 0.305
 
 
-def test_the_touch_up_keeps_the_focus_when_the_stigmation_fails(sim_tuner, monkeypatch):
+def test_the_touch_up_stigmates_when_less_sharp_than_the_first_focus(sim_tuner):
+    b, sem, t, _ = sim_tuner
+    sem.set_magnification(5000).result(5)
+    sem.set_working_distance(_best(sem) + 0.05).result(5)
+    first = t.run_near()
+    assert first.ok and first.sharpness == max(s for _, _, s in first.samples)
+    r = t.run_near(first.sharpness)  # as sharp: the focus only
+    assert r.ok and {k for k, *_ in r.samples} == {"focus_fine"} and r.message == "peak found"
+    sem.set_stigmator("X", 2400 + 160).result(5)
+    r = t.run_near(first.sharpness)
+    assert r.ok and "stigmated" in r.message, r.message
+    assert {k for k, *_ in r.samples} == {"focus_fine", "stig_x", "stig_y"} and r.samples[-1][0] == "focus_fine"
+    assert abs(sem.state["stig_x"] - 2400) <= 64 and r.sharpness > 0.9 * first.sharpness
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.012)
+
+
+@pytest.mark.parametrize("off, x, y, mag", [(0.0, 2400, 1808, 5000), (0.6, 2000, 2200, 5000),
+                                            (0.6, 2000, 2200, 10000), (-0.7, 2700, 1500, 10000)])
+def test_focus_and_stigmation_from_far(sim_tuner, off, x, y, mag):
+    """run_far(): the focus within ±1 mm, the stigmator over its whole range, the focus again – repeated while
+    the stigmator moves."""
+    b, sem, t, _ = sim_tuner
+    sem.set_magnification(mag).result(5)
+    sem.set_stigmator("X", x).result(5)
+    sem.set_stigmator("Y", y).result(5)
+    sem.set_working_distance(_best(sem) + off).result(5)
+    r = t.run_far()
+    assert r.ok and r.kind == "focus + stigmation", r.message
+    assert _wd(sem) == pytest.approx(_best(sem), abs=0.012)
+    assert abs(r.final["stig_x"] - 2400) <= 64 and abs(r.final["stig_y"] - 1808) <= 64
+    keys = [k for i, (k, *_) in enumerate(r.samples) if i == 0 or k != r.samples[i - 1][0]]
+    rounds = (len(keys) - 1) // 3
+    assert keys == ["focus_fine"] + ["stig_x", "stig_y", "focus_fine"] * rounds
+    assert rounds == 1 if off == 0.0 else 1 < rounds <= 6
+
+
+def test_the_noise_does_not_keep_the_stigmation_going(sim_tuner):
+    """×500: the sharpness hardly changes with the stigmator, its best setting wanders from round to round."""
+    b, sem, t, _ = sim_tuner
+    sem.set_magnification(500).result(5)
+    sem.set_stigmator("X", 2448).result(5)
+    sem.set_stigmator("Y", 1728).result(5)
+    sem.set_focus("F", 2450).result(5)
+    r = t.run_far()
+    assert r.ok and r.steps < 120, r.message
+
+
+def test_a_stigmation_that_does_not_settle_fails_and_keeps_the_best(sim_tuner):
+    b, sem, t, _ = sim_tuner
+    t.set_options(stig_rounds=1)
+    sem.set_magnification(5000).result(5)
+    sem.set_stigmator("X", 2100).result(5)
+    sem.set_working_distance(_best(sem) + 0.1).result(5)
+    r = t.run_far()
+    assert not r.ok and "not settled after 1 rounds" in r.message
+    assert abs(sem.state["stig_x"] - 2400) < 300 and abs(_wd(sem) - _best(sem)) < 0.1
+
+
+def test_too_far_from_the_focus_sets_everything_back(sim_tuner):
+    b, sem, t, _ = sim_tuner
+    sem.set_magnification(10000).result(5)
+    sem.set_working_distance(_best(sem) + 1.6).result(5)
+    start = {k: sem.state[k] for k in ("focus_coarse", "focus_fine", "stig_x", "stig_y")}
+    r = t.run_far()
+    assert not r.ok and "within ±1 mm of WD" in r.message
+    assert {k: sem.state[k] for k in start} == start
+
+
+def test_what_was_found_is_kept_when_the_second_focus_fails(sim_tuner, monkeypatch):
+    from easyebl.imaging import autotune
+
+    b, sem, t, _ = sim_tuner
+    real = autotune.AutoTuner._focus
+
+    def focus(self, ctx, near=False):
+        if near:
+            ctx.focus_at(ctx.focus_x() + 200)
+            raise autotune.AutoTuneFailed("focus: no peak")
+        return real(self, ctx)
+
+    monkeypatch.setattr(autotune.AutoTuner, "_focus", focus)
+    sem.set_magnification(5000).result(5)
+    sem.set_working_distance(_best(sem) + 0.3).result(5)
+    sem.set_stigmator("X", 2100).result(5)
+    r = t.run_far()
+    assert not r.ok and _wd(sem) == pytest.approx(_best(sem), abs=0.03)
+    assert abs(sem.state["stig_x"] - 2400) <= 64
+
+
+def test_the_focus_is_kept_when_the_stigmation_fails(sim_tuner, monkeypatch):
     b, sem, t, _ = sim_tuner
     from easyebl.imaging import autotune
 
@@ -359,6 +449,6 @@ def test_the_touch_up_keeps_the_focus_when_the_stigmation_fails(sim_tuner, monke
     sem.set_magnification(5000).result(5)
     sem.set_working_distance(_best(sem) + 0.05).result(5)
     sem.set_stigmator("X", 2448).result(5)
-    r = t.run_near()
-    assert not r.ok and "stigmation Y: the sharpness does not change clearly within ±1024 counts" in r.message
+    r = t.run_far()
+    assert not r.ok and "stigmation Y: the sharpness does not change clearly over the whole range" in r.message
     assert _wd(sem) == pytest.approx(_best(sem), abs=0.012) and sem.state["stig_x"] == 2448

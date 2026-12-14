@@ -43,6 +43,14 @@ class SharpnessPlot(QtWidgets.QWidget):
         self.points, self.last = {}, None
         self.update()
 
+    def clear(self, keys) -> None:
+        """Drop the curves of *keys* (searched again, with the other knobs changed)."""
+        for key in keys:
+            self.points.pop(key, None)
+        if self.last is not None and self.last[0] in keys:
+            self.last = None
+        self.update()
+
     def add(self, key: str, x: float, score: float) -> None:
         key, x = ("focus_fine" if key == "focus_coarse" else key), float(x)
         if key not in CURVES:
@@ -123,5 +131,7 @@ class TuneDialog(BusyDialog):
             self.plot.start()
         elif ev.get("type") == "progress":
             self.set_progress(ev.get("text", ""))
+            if ev.get("clear"):
+                self.plot.clear(ev["clear"])
             if ev.get("key") is not None:
                 self.plot.add(ev["key"], ev.get("x", ev["value"]), ev["score"])

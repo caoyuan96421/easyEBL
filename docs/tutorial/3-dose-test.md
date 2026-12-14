@@ -82,7 +82,9 @@ Press **F7** (*Schedule → Validate*) to check for problems, and **Ctrl+S** to 
 
 ## Step 6. Run, and focus on the calibration grid
 
-Press **Run**. The stage goes to the calibration grid, the magnification changes to ×10,000, and easyEBL waits for you:
+Press **Run**. The stage goes to the calibration grid, the magnification changes to ×10,000, and **easyEBL normally focuses and stigmates by itself**. A window with a plot of the sharpness shows what it does. It searches up to 1 mm of WD either way, and asks you only if it finds no best focus.
+
+It is worth doing once by hand, as in the example below: clear **Use autofocus and auto stigmation** in the beam calibration's settings before you press Run. Then easyEBL waits for you:
 
 ![The focus prompt with the grid out of focus](images/focus-prompt.png)
 
@@ -121,9 +123,7 @@ Press **Run**. The stage goes to the calibration grid, the magnification changes
 
 ### It asks again. Is something wrong?
 
-No. Having learned the grid's height, easyEBL sets the WD to *your chip's* 27.08 mm and moves the stage so that the grid is in focus there ([why?](1-basics.md#focus-and-working-distance)). Only a fine adjustment is left, and **easyEBL normally makes it by itself** with auto focus and auto stigmation. A window with a plot of the sharpness shows what it does. It asks you only if it finds no best focus nearby.
-
-To make these adjustments yourself, as in the example below, clear **Use autofocus and auto stigmation** in the beam calibration's settings. Then it asks again:
+No. Having learned the grid's height, easyEBL sets the WD to *your chip's* 27.08 mm and moves the stage so that the grid is in focus there ([why?](1-basics.md#focus-and-working-distance)). Only a fine adjustment is left. With **Use autofocus and auto stigmation** on, easyEBL makes it by itself: it focuses, and stigmates again only if the image is clearly less sharp than the first time. With it off, as in this example, it asks again:
 
 ![The second focus prompt, nearly in focus](images/focus-prompt-2.png)
 

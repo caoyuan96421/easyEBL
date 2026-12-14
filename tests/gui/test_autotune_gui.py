@@ -60,7 +60,7 @@ def test_the_sharpness_plot_follows_the_search(qtbot, system):
     kept = []
     real = w._end_busy
     w._end_busy = lambda ok=True: (kept.append((w.busy, w.busy.plot.grab().toImage())), real(ok))
-    fut = system.microscope.autotune._submit(system.microscope.autotune.run_near)
+    fut = system.microscope.autotune._submit(system.microscope.autotune.run_far)
     qtbot.waitUntil(lambda: w.busy is not None, timeout=10000)
     d = w.busy
     assert d.b_cancel.text() == "Focus by hand" and d.isModal()
@@ -68,11 +68,18 @@ def test_the_sharpness_plot_follows_the_search(qtbot, system):
     assert w.busy is None and kept[0][0] is d
     r = fut.result(1)
     assert r.ok, r.message
+    samples, knobs = [], []  # a knob searched again: its curve starts anew, so the last X, Y and focus searches
+    for s in reversed(r.samples):
+        if not knobs or knobs[-1] != s[0]:
+            knobs.append(s[0])
+        if len(knobs) > 3:
+            break
+        samples.append(s)
     assert {k: set(v) for k, v in d.plot.points.items()} == {
-        k: {float(x) for q, x, _ in r.samples if q == k} for k in ("focus_fine", "stig_x", "stig_y")}
+        k: {float(x) for q, x, _ in samples if q == k} for k in ("focus_fine", "stig_x", "stig_y")}
     assert w.tools.widgetForAction(w.a_af).menu() is None  # one auto focus, no modes
     x0, x1, y0, y1 = d.plot.ranges()
-    assert x0 < 1728 and x1 > 2450 and y0 == 0 and y1 > max(s for *_, s in r.samples)
+    assert x0 < 1728 and x1 > 2448 and y0 == 0 and y1 > max(s for *_, s in samples)
     # the coarse focus is on the same curve (the tuner gives its place on the axis)
     p = SharpnessPlot()
     qtbot.addWidget(p)

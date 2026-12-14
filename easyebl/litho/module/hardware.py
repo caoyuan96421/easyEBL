@@ -173,10 +173,17 @@ class BackendHardware(LithoHardware):
         self.status("auto stigmation")
         return self._autotune().run_stigmate()
 
-    def focus_near(self):
+    def focus_far(self):
+        self.status("auto focus and stigmation")
+        return self._tune_full_field("run_far")
+
+    def focus_near(self, reference=None):
+        self.status("auto focus near the present WD")
+        return self._tune_full_field("run_near", reference)
+
+    def _tune_full_field(self, run: str, *args):
         """Over the full scan field; the SEM window shows it (the plot of the sharpness)."""
         t = self._autotune()
-        self.status("auto focus and stigmation near the present settings")
 
         def show(fut):
             try:
@@ -187,7 +194,7 @@ class BackendHardware(LithoHardware):
                 fut.done() or fut.set_result(None)
 
         self.bridge.call(show)
-        return t.run_near()
+        return getattr(t, run)(*args)
 
     # ---------------------------------------------------------------- stage
     @property

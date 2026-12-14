@@ -522,7 +522,7 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     assert "Spiral" in bw.numbers.text() and "4-fold" in bw.numbers.text()  # every third-order term
     assert bw.maps.isTabEnabled(1) and bw.maps.residual_max_um is not None  # the fit residual map
     assert win.hw.z == ZC and win.beamcal() is None  # on the calibration sample; not before Accept
-    assert ("move", 2000.0, 2000.0, ZC) in win.hw.calls and ("focus", 10000) in win.hw.calls
+    assert ("move", 2000.0, 2000.0, ZC) in win.hw.calls and ("autofocus far", 10000) in win.hw.calls
     bw.b_accept.click()
     assert not bw.isVisible()  # decided: the window closes by itself
     assert win.wait(30)
@@ -569,7 +569,7 @@ def test_the_focus_by_hand_is_not_kept(win, qtbot):
 
 def test_a_run_sets_the_schedules_field_size(win, demo, monkeypatch):
     """No field size is selected anywhere: Run asks when the magnification or Z will change, then step 1 sets
-    the schedule's (×, Z; the WD only when more than 2 mm off) and asks for a focus by hand; declined: it does not
+    the schedule's (×, Z; the WD only when more than 2 mm off), then focuses (or asks for it); declined: it does not
     run.  A chip height recorded at another Z is no run problem (the Height dialog warns)."""
     assert win.open_schedule(demo["schedule"])  # field size 250 µm: ×500, Z_cal 11000 µm
     assert not any("Microscope window" in p or "selected" in p for p in win.run_problems())
@@ -585,7 +585,11 @@ def test_a_run_sets_the_schedules_field_size(win, demo, monkeypatch):
     assert win._confirm_column(True) and not asked  # at ×500 and Z_cal already: not asked
     win.hw.mag, win.hw.z = 1200, ZC + 300.0
     assert not win._confirm_column(True)
-    assert "250 µm" in asked[0] and "×500" in asked[0] and f"{ZC:.0f} µm" in asked[0] and "focus by hand" in asked[0]
+    assert "250 µm" in asked[0] and "×500" in asked[0] and f"{ZC:.0f} µm" in asked[0] and "then focuses" in asked[0]
+    win.schedule.fields[0].beamcal.config.auto_focus = False
+    assert not win._confirm_column(True) and "asks you to focus by hand" in asked.pop()
+    win.schedule.fields[0].beamcal.mode = "stored"
+    assert not win._confirm_column(True) and "focus" not in asked.pop().split("µm")[-1]
     monkeypatch.setattr(QtWidgets.QMessageBox, "question", answer(True))
     assert win._confirm_column(True) and len(asked) == 2
     # a chip height recorded at another Z than Z_cal: no run problem

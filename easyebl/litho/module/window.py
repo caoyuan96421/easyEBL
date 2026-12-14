@@ -1851,8 +1851,8 @@ class LithoWindow(QtWidgets.QMainWindow):
 
     def _confirm_column(self, ask: bool, start: int = 0) -> bool:
         """Before a run: the run sets the column to the field size of the Field setting it starts in – the
-        magnification and the stage Z (the WD only when more than 2 mm from the nominal), then asks for a
-        focus by hand.  Asked first (*ask*) when the magnification or the stage Z changes.  False: declined."""
+        magnification and the stage Z (the WD only when more than 2 mm from the nominal), then focuses on
+        the calibration sample when it measures the beam calibration.  Asked first (*ask*) when the magnification or the stage Z changes.  False: declined."""
         f = self.schedule.field_of(self.schedule.run_start(start))
         fs = field_size_of(f.field_size, self.settings.field_sizes) if f is not None else None
         if fs is None:
@@ -1872,8 +1872,12 @@ class LithoWindow(QtWidgets.QMainWindow):
             return True
         changes = [f"magnification ×{mag:g} → ×{fs.magnification:g}" if mag else f"magnification ×{fs.magnification:g}",
                    f"stage Z {'?' if z is None else f'{z:.0f}'} → {zc:.0f} µm"]
+        then = ""
+        if self.schedule.run_start(start) == self.schedule.field_start(f) and f.beamcal.mode == "measure":
+            then = ("then focuses and stigmates on the calibration sample (you are asked if that fails).  "
+                    if f.beamcal.config.auto_focus else "then asks you to focus by hand.  ")
         if QtWidgets.QMessageBox.question(self, "Run schedule", f"The run sets field size {fs.describe()}:\n\n"
-                                          + "\n".join(changes) + "\n\nthen asks you to focus by hand.  Run?") \
+                                          + "\n".join(changes) + "\n\n" + then + "Run?") \
                 != QtWidgets.QMessageBox.Yes:
             self.log(f"run cancelled: field size {fs.name} not set")
             return False
@@ -2055,7 +2059,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                      + (f"; saved for field size {fs}" if fs else ""))
             self.replan()
         elif kind == "auto_focus":
-            self._run_msg = "auto focus and stigmation on the calibration sample"
+            self._run_msg = f"auto focus{' and stigmation' if data['far'] else ''} on the calibration sample"
             self._update_status()
         elif kind == "focus_request":
             self._run_msg = f"focus and stigmate by hand at ×{data['magnification']:,}"

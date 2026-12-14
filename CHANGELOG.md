@@ -9,8 +9,9 @@
   magnification from the SEM and always move (before: refused until a new scan).
 - SEM: *Tool → Analyze vibration pattern…* shows the spectrum of the vibration along X in the latest image, in nm, with
   mains multiples named, to look for interference and mechanical vibration.
-- Lithography, beam calibration: only the first focus on the grid is by hand. The later ones, at the chips' WD, use
-  auto focus and auto stigmation near the present settings; you are asked when they fail, or after *Focus tries*
+- Lithography, beam calibration: the focus on the grid is automatic. The first one is an auto focus (±1 mm of WD)
+  with auto stigmation; the later ones, at the chips' WD, an auto focus (±0.3 mm), with auto stigmation only when the
+  image is more than 10 % less sharp than at the first one. You are asked when they fail, or after *Focus tries*
   rounds without success (before: the step failed). Switch: *Use autofocus and auto stigmation* in the step's
   settings, on by default, also in schedules saved before.
 - The grid image's scan speed is *Fast 2* in new schedules (before: *Slow 1*; saved schedules keep theirs).

@@ -21,12 +21,16 @@ tolerance, and a parabola through the best three.  Nothing bracketed within the 
   :meth:`AutoTuner.run_near`.  Peak: ``focus_contrast`` × sharper than each side.  Tolerance: the depth of focus
   (:meth:`AutoTuner.focus_tolerance_counts`).  FOCUS F does it as far as it reaches; beyond, FOCUS C is moved,
   by ≈ 0.1 mm of WD per setting (the image is very sensitive to it), and the sides are no longer alternated.
-* **Stigmation**: X, then Y (Y, X fixed), first step ``stig_step`` counts, at most ``stig_step_max`` apart, over the whole range –
-  ± ``stig_near`` counts in :meth:`AutoTuner.run_near`.  Peak: ``stig_contrast`` × sharper (close to the best setting the
+* **Stigmation**: X, then Y (Y, X fixed), first step ``stig_step`` counts, at most ``stig_step_max`` apart, over the whole range.
+  Peak: ``stig_contrast`` × sharper (close to the best setting the
   sharpness hardly changes).  Tolerance: 16 counts, its step.
 
 A result is kept when a peak was found; otherwise – and on any error, a readback that does not match, an image
 without structure, and on cancel – the starting values are set again.
+
+:meth:`AutoTuner.run_far` does both: the focus, then the stigmation and the focus near there, again until the
+stigmator stays (with a strong astigmatism the sharpest focus is first close to a line focus, and the stigmator's
+best value there is only part of the way).
 
 Hooks: :class:`AutoTuner` is shared by the backend (``bundle.autotune``), the SEM window and the
 lithography hardware layer; :meth:`AutoTuner.auto_focus` / :meth:`auto_stigmate` return
@@ -65,15 +69,18 @@ class AutoTuneOptions:
     focus_contrast: float = 1.5  # a peak: this × sharper than a setting on each side of it
     stig_step: int = 64  # stigmator counts of the first step (multiples of 16, its step)
     stig_step_max: int = 512  # … and the largest
-    stig_near: int = 1024  # run_near: ± this from the start
     stig_contrast: float = 1.10
+    stig_settled: int = 32  # run_far: the stigmator moved by no more than this – done
+    stig_gain: float = 1.02  # … or the image no more than this × sharper (its noise moves the stigmator): done
+    stig_rounds: int = 6  # … at most this many stigmations
+    sharpness_drop: float = 0.10  # run_near: this much less sharp than the reference – stigmated too
     min_sharpness: float = 0.0  # best sharpness at or below this: no visible detail (all blurred / noise)
     timeout_s: float = 10.0  # per setting / per image
 
 
 @dataclass
 class AutoTuneResult:
-    kind: str  # "focus", "stigmation" or "focus + stigmation (near)"
+    kind: str  # "focus", "stigmation", "focus (near)" or "focus + stigmation"
     ok: bool
     message: str
     start: dict  # values before
@@ -83,6 +90,7 @@ class AutoTuneResult:
     samples: list = field(default_factory=list)  # (knob, value, score) in the order measured
     steps: int = 0
     elapsed_s: float = 0.0
+    sharpness: float | None = None  # the best of the last focus search
 
     def summary(self) -> str:
         gain = (f", sharpness ×{self.score_final / self.score_start:.2f}"
@@ -273,16 +281,49 @@ class AutoTuner:
     def run_stigmate(self) -> AutoTuneResult:
         return self._procedure("stigmation", ("stig_x", "stig_y"), self._stigmate)
 
-    def run_near(self) -> AutoTuneResult:
-        """A touch-up close to the present settings: the focus within ± ``near_mm`` of WD only, then the
-        stigmator X and Y within ± ``stig_near`` counts.
-        ``ok`` False when one finds no peak there – the settings it had found before that one are kept."""
+    def run_near(self, reference: float | None = None) -> AutoTuneResult:
+        """The focus only, within ± ``near_mm`` of WD.  *reference*: the best sharpness of an earlier focus on the
+        same sample at the same magnification (its result's ``sharpness``); more than ``sharpness_drop`` below it, the
+        stigmator X and Y too, then the focus again.  What was found before a failure is kept."""
         def body(ctx):
             self._focus(ctx, near=True)
-            for k in ("focus_coarse", "focus_fine"):
-                ctx.back[k] = ctx.cur[k]  # found: kept when the stigmation then fails
-            self._stigmate(ctx, near=True)
-        return self._procedure("focus + stigmation (near)", ("focus_coarse", "focus_fine", "stig_x", "stig_y"), body)
+            if not reference or ctx.best >= (1.0 - self.options.sharpness_drop) * reference:
+                return
+            was = ctx.best
+            ctx.back.update(ctx.cur)
+            self._emit(type="progress", text=f"{ctx.kind}: sharpness {was / reference:.0%} of the first focus: "
+                                             "the stigmation")
+            self._stigmate(ctx)
+            ctx.back.update(ctx.cur)
+            self._emit(type="progress", text=f"{ctx.kind}: the focus again", clear=("focus_fine",))
+            self._focus(ctx, near=True)
+            ctx.message = (f"peak found; the sharpness was {was / reference:.0%} of the first focus: stigmated, now "
+                           f"{ctx.best / reference:.0%}")
+        return self._procedure("focus (near)", ("focus_coarse", "focus_fine", "stig_x", "stig_y"), body)
+
+    def run_far(self) -> AutoTuneResult:
+        """The focus within ± ``range_mm`` of WD, the stigmator X and Y over their whole range, then the focus
+        again within ± ``near_mm``; the last two repeated until the stigmator moves by ``stig_settled`` counts
+        or less, or the sharpness no longer rises (``stig_gain``).  ``ok`` False when one finds no peak, or not settled in ``stig_rounds``: what was found
+        before (the focus, the stigmation) is kept."""
+        sx, sy, o = "stig_x", "stig_y", self.options
+
+        def body(ctx):
+            self._focus(ctx)
+            for k in range(o.stig_rounds):
+                ctx.back.update(ctx.cur)
+                if k:
+                    self._emit(type="progress", text=f"{ctx.kind}: the stigmation again", clear=(sx, sy))
+                x, y, was = ctx.cur[sx], ctx.cur[sy], ctx.best
+                self._stigmate(ctx)
+                ctx.back.update(ctx.cur)
+                self._emit(type="progress", text=f"{ctx.kind}: the focus again", clear=("focus_fine",))
+                self._focus(ctx, near=True)
+                if max(abs(ctx.cur[sx] - x), abs(ctx.cur[sy] - y)) <= o.stig_settled or ctx.best <= o.stig_gain * was:
+                    return
+            ctx.back.update(ctx.cur)
+            raise AutoTuneFailed(f"stigmation: not settled after {o.stig_rounds} rounds")
+        return self._procedure("focus + stigmation", ("focus_coarse", "focus_fine", "stig_x", "stig_y"), body)
 
     # ------------------------------------------------------------------ plumbing
     def _submit(self, fn) -> concurrent.futures.Future:
@@ -333,7 +374,7 @@ class AutoTuner:
                     body(ctx)
                     ctx.use(first_image)
                     final_score = ctx.score_now if ctx.score_now is not None else ctx.measure()
-                    res = ctx.result(True, "peak found", final_score, t0)
+                    res = ctx.result(True, ctx.message, final_score, t0)
                 except Exception as e:  # noqa: BLE001 - restore the start values, then report
                     restore_err = ctx.restore()
                     if isinstance(e, AutoTuneCancelled):
@@ -428,15 +469,14 @@ class AutoTuner:
         if pts is None:
             raise AutoTuneFailed(f"focus: {ctx.why} within ±{bound:g} mm of WD")
         ctx.refine(ctx.focus_at, pts, max(1.0, self.focus_tolerance_counts()))
+        ctx.best = max(pts.values())
 
-    def _stigmate(self, ctx: "_Ctx", near: bool = False) -> None:
+    def _stigmate(self, ctx: "_Ctx") -> None:
         o, q = self.options, 16  # the stigmator's step
         ctx.use("stig")
         for key in ("stig_x", "stig_y"):
             lo, hi = ctx.limits[key]
             x0 = ctx.cur[key]
-            if near:
-                lo, hi = max(lo, x0 - o.stig_near), min(hi, x0 + o.stig_near)
             offsets = [o.stig_step]
             while offsets[-1] < hi - lo:
                 offsets.append(offsets[-1] + min(offsets[-1], o.stig_step_max))
@@ -448,8 +488,7 @@ class AutoTuner:
 
             pts = ctx.seek(at, x0, side(-1), side(+1), o.stig_contrast)
             if pts is None:
-                raise AutoTuneFailed(f"stigmation {key[-1].upper()}: {ctx.why} "
-                                     + (f"within ±{o.stig_near} counts" if near else "over the whole range"))
+                raise AutoTuneFailed(f"stigmation {key[-1].upper()}: {ctx.why} over the whole range")
             ctx.refine(at, pts, q)
 
 
@@ -480,6 +519,8 @@ class _Ctx:
         self.image = "focus"  # which test images: "focus" or "stig" (AutoTuneOptions)
         self.coarse_step = tuner.coarse_step_counts() if "focus_coarse" in start else 1
         self._score: tuple | None = None  # (image, sharpness) at the present settings
+        self.best: float | None = None  # the best sharpness of the last focus search
+        self.message = "peak found"
         self.why = ""  # why the last search found nothing
         from ..microscope.s3000.focus_wd import coarse_min, focus_kv
 
@@ -590,7 +631,7 @@ class _Ctx:
 
     def result(self, ok: bool, msg: str, final_score, t0) -> AutoTuneResult:
         return AutoTuneResult(self.kind, ok, msg, dict(self.start), dict(self.cur), self.score_start, final_score,
-                              list(self.samples), self.steps, time.perf_counter() - t0)
+                              list(self.samples), self.steps, time.perf_counter() - t0, self.best)
 
     # -------------------------------------------------------------- searches
     def fine_reaches(self, x: float) -> bool:

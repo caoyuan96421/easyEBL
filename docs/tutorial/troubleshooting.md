@@ -12,7 +12,7 @@ Look at the **Messages** box first. It usually names the problem. For an unusual
 | Grey image at ×10k | Out of focus | Turn the **FOCUS** knob slowly while watching the WD, up to about 0.5 mm either way. Use dust to see which way is better |
 | Focus was good before the run, bad at the prompt | The run moved Z to the field size's height, and recalled the preset's stigmator values | Refocus. Before the next run, focus at the right Z and press **Update from SEM** for the preset |
 | Dust is sharp but there is no grid | You are beside the patterned area | Press **Abort**, find the grid, and save it with **Set** beside *Calibration Position* |
-| It keeps asking me to focus | Auto focus found no peak nearby (the prompt says why), or *Use autofocus and auto stigmation* is off: then 2 to 4 rounds are normal. More means that the focus found varies too much | Use fine steps, correct the stigmator in the first round, and do not touch Z |
+| It keeps asking me to focus | Auto focus or stigmation found no peak (the prompt says why; often no detail in view, or more than 1 mm out of focus), or *Use autofocus and auto stigmation* is off: then 2 to 4 rounds are normal. More means that the focus found varies too much | Use fine steps, correct the stigmator in the first round, and do not touch Z |
 | Lines look sharp in one direction only | Astigmatism | Focus halfway between the two directions, then turn **STIGMATOR X** and **Y** |
 | The stigmator knobs do not change the sharpness, or the image moves sideways | The knobs are set to alignment | Switch the microscope from alignment to stigmator |
 | The focus saved is not the one I found | *Set* or *Continue* was pressed before easyEBL had read the knob | Wait until *Focus (WD)* stops changing, then press it again |

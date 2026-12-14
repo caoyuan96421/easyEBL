@@ -727,9 +727,10 @@ the **focus** does the rest:
    **Z_cal = 1000 × the nominal WD** (µm; X / Y stay; not limited by
    *largest Z move*).  The WD is kept when it is within **2 mm** of the nominal WD, else set to the
    nominal.  Then the Beam calibration step, when it measures, takes the stage to the **calibration
-   sample** and waits while you **focus and stigmate by hand** (*Continue* / *Abort*; do not move Z).
+   sample**, where it **focuses and stigmates by itself** and asks you to do it by hand when that fails
+   (*Continue* / *Abort*; do not move Z).
    It starts at the **WD last used on the calibration sample**: easyEBL notes the WD (as polled, with the
-   stage Z) all the time while the stage is within 3 mm of its position, and after each focus by hand there
+   stage Z) all the time while the stage is within 3 mm of its position, and after each focus there
    in a run; a different stage Z is allowed for.
    When the magnification or Z will change, *Run* asks first.  A run from an
    Exposure sets the column the same way (no focus prompt) before it skips its Field setting's steps.
@@ -817,10 +818,12 @@ new one).
   - **Measure** (default): below.  A failure – no grid found, a fit refused for its residual and
     discarded – asks: *Retry*, **Use Off (identity) and continue** (this run only), or *Abort the run*.
 
-  Measure: the stage goes to the calibration sample (its X, Y, Z_cal); the focus stays.  The focus
-  is confirmed by hand: the column zooms to ×10k (*focus by hand at*), the
+  Measure: the stage goes to the calibration sample (its X, Y, Z_cal); the focus stays.  The column
+  zooms to ×10k (*focus by hand at*) and focuses: auto focus within ± 1 mm of WD, auto stigmation over the whole range,
+  the focus again within ± 0.3 mm – the last two repeated while the stigmator still moves (by more than 32 counts) and the
+  image gets sharper, at most 6 times.  When that fails, or with **Use autofocus and auto stigmation** off, by hand: the
   SEM window scans live, and a prompt waits – it does not block the other windows: focus and
-  stigmate (it should be close), then *Continue* (or *Abort*); the WD read back (WD0) is where
+  stigmate, then *Continue* (or *Abort*).  The WD read back (WD0) is where
   the grid is in focus at Z_cal; the stage Z must not change.  A Z nudged by accident is moved
   back (an information box says so): off before the prompt – to Z_cal first; moved while you
   focused – back where it was and the prompt again (that focus was at the wrong height); Z moving
@@ -833,7 +836,8 @@ new one).
   quarter of the depth of focus, at least 4 fine-focus steps.  After *focus tries at the chips' WD*
   (default 6) without that you are asked to focus by hand, and it goes on from there.
   **Use autofocus and auto stigmation** (on by default): these later focuses are made by auto focus
-  within ± 0.3 mm of WD, then auto stigmation within ± 1024 counts.  When one finds no peak there, you are asked to focus by hand, with the reason, and the
+  within ± 0.3 mm of WD.  When its best sharpness is more than 10 % below that of the first focus, auto stigmation
+  and the focus again follow (after a focus by hand, the next auto focus is the one compared with).  When one finds no peak, you are asked to focus by hand, with the reason, and the
   next one is automatic again.  *Focus by hand* in their window does the same.  Off: every focus by hand.  A WD0 already within the tolerance needs no Z move;
   no chip height: the calibration stays at WD0 and Z_cal.  After the image the stage goes back to
   Z_cal and the focus stays at `T`.  Back at the step's magnification one image of the calibration grid (1 µm

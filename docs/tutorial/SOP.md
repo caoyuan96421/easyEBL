@@ -58,7 +58,7 @@ This starts **after the sample is loaded and the chamber is under vacuum**. Samp
 ## 5. Run
 
 - [ ] Press **Run** and read the confirmation.
-- [ ] **Focus prompt:** focus and stigmate on the grid with the knobs, wait for the WD readout, then **Continue**. easyEBL makes the next rounds with auto focus and auto stigmation, and asks you again only if they fail. *Do not move Z.*
+- [ ] **Focus:** easyEBL focuses and stigmates on the grid by itself. Watch the sharpness plot. If it fails, a prompt asks you: focus and stigmate with the knobs, wait for the WD readout, then **Continue**. *Do not move Z.*
 - [ ] **Beam calibration:** check the fit rms, the residual, and that scale and shear are similar to last time. **Accept**; or **Discard**, which ends the run, fix the cause and start again.
 - [ ] **Beam current:** check **Last measured**. If it is not what you expect, **Abort** and find out why.
 - [ ] **Markers:** **Single** at a slow speed, click, refine, **Confirm**.

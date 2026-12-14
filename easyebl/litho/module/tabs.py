@@ -823,7 +823,7 @@ class OpEditor(QtWidgets.QWidget):
         f = self._step_mode(
             f, "Beam calibration", BEAMCAL_MODES, op.mode,
             "Off (identity): the nominal beam – scale 1, no shear, no distortion.\n"
-            "Measure: on the calibration sample (Stage positions; the stage at Z_cal), focused by hand, then – "
+            "Measure: on the calibration sample (Stage positions; the stage at Z_cal), focused, then – "
             "when the chips have heights – Z moved and focused again until the beam is in focus at their "
             "WD (the mean of their WDs); the stage goes back to Z_cal afterwards.  One image of its square grid "
             "over the whole field of view, at ≤ 0.1 µm pixels (5000 × 5000 for a 500 µm field).  The fit gives "
@@ -868,7 +868,7 @@ class OpEditor(QtWidgets.QWidget):
             w.valueChanged.connect(show_time)
         show_time()
         mm = mag_combo(op.config.focus_magnification, lambda m: self._cfg("focus_magnification", int(m)))
-        mm.setToolTip("each focus by hand: zoomed in on the grid at this magnification (then at the chips' WD – it "
+        mm.setToolTip("each focus, automatic or by hand: zoomed in on the grid at this magnification (then at the chips' WD – it "
                       "should be close); the WD found is the one the beam is calibrated at")
         self.focus_mag = mm
         f.addRow("Focus by hand at", mm)
@@ -878,9 +878,10 @@ class OpEditor(QtWidgets.QWidget):
                       "goes on")
         self.focus_tries = it
         af = QtWidgets.QCheckBox("Use autofocus and auto stigmation")
-        af.setToolTip("the first focus is always by hand; each later one (at the chips' WD) by auto focus, then "
-                      "auto stigmation, only near the present settings.  When one finds no peak there you focus "
-                      "by hand.  Off: every focus by hand")
+        af.setToolTip("the first focus: auto focus within ±1 mm of WD, auto stigmation over the whole range, the "
+                      "focus again.  Each later one (at the chips' WD): auto focus within ±0.3 mm, and auto "
+                      "stigmation only when the sharpness is more than 10 % below the first one's.  When one "
+                      "finds no peak you focus by hand.  Off: every focus by hand")
         af.setChecked(bool(op.config.auto_focus))
         af.toggled.connect(lambda on: self._cfg("auto_focus", bool(on)))
         self.auto_focus = af

@@ -10,7 +10,7 @@ Dense implementation reference for agents answering users' questions. People: st
 
 ## Changes since 0.9.5
 
-- **Beam calibration focus**: prompt 1 by hand; the iteration at the chips' WD by auto focus + auto stigmation near the present settings (`auto_focus`, default on, also for older files). It no longer fails after *Focus tries*: the user is asked. Default scan speed `Fast 2`. A. F. / A. Stig are free during the focus prompt and plot the sharpness. See [Focus by hand](#focus-by-hand).
+- **Beam calibration focus**: the first focus by auto focus (±1 mm) + auto stigmation; the iteration at the chips' WD by auto focus (±0.3 mm), with auto stigmation only when > 10 % less sharp than the first; by hand when they fail (`auto_focus`, default on, also for older files). It no longer fails after *Focus tries*: the user is asked. Default scan speed `Fast 2`. A. F. / A. Stig are free during the focus prompt and plot the sharpness. See [Focus by hand](#focus-by-hand).
 - **Working distance and accelerating voltage**: the WD ↔ focus conversion now uses the voltage (before: right at 30 kV only; a WD of 10 mm at 20 kV was shown as 18 mm). See [Focus and working distance](#focus-and-working-distance-s3000focus_wdpy). **Chip focus values (WD) and the calibration sample's focus recorded below 30 kV by an older version are wrong: focus and *Set* them again.**
 
 ## Changes since `d706144`, in 0.9.5
@@ -171,7 +171,7 @@ Entry: `LithoWindow.run(start, confirm, stop)` on the GUI thread → thread `lit
 GUI checks before the thread starts, in this order:
 
 1. `Schedule.run_start(start)`: one of a Field setting's 3 steps → its first step; an Exposure → itself.
-2. `_confirm_column`: magnification differs or |Z − Z_cal| > 1 µm → box "The run sets field size …: … then asks you to focus by hand.  Run?"; No → log `run cancelled: field size {name} not set`.
+2. `_confirm_column`: magnification differs or |Z − Z_cal| > 1 µm → box "The run sets field size …: … then focuses and stigmates on the calibration sample (you are asked if that fails).  Run?" (`auto_focus` off: `then asks you to focus by hand.`; nothing about the focus when the step does not measure); No → log `run cancelled: field size {name} not set`.
 3. `run_problems`: any blocking reason → log `cannot run from step {n}: {why}`, box "Cannot run from step {n}:".
 4. `validate`: warnings → box "{n} warning(s): … Run anyway?" (first 15 listed).
 
@@ -201,7 +201,7 @@ Per step: pause / abort check → disabled Exposure: state `skipped` ("disabled"
 | `measure` (default) | Measure | below |
 
 1. Stage to the Calibration sample X/Y at `Z_cal`.
-2. Focus by hand at ×`focus_magnification` (10000); back to the step's magnification; WD read back = WD0.
+2. Focus at ×`focus_magnification` (10000): `_first_focus`, automatic or by hand (see *Focus by hand*); back to the step's magnification; WD read back = WD0.
 3. Target `T` = mean over the Field setting's chips (≥ 1 enabled Exposure, usable height) of each chip's mean recorded WD. None → calibrated at WD0, Z_cal.
 4. |T − WD0| ≥ tolerance → Z iteration (see *Focus by hand*).
 5. Full-field grid image, fit, review window.
@@ -244,15 +244,16 @@ Stage move checks (`ScheduleRunner.move_stage`):
 
 ### Focus by hand
 
-Symbols: `ScheduleRunner._ask_focus`, `_manual_focus`, `_focus_at_target`, `focus_tolerance_mm`; `module/hardware.py:FocusPrompt`.
+Symbols: `ScheduleRunner._ask_focus`, `_auto_focus`, `_first_focus`, `_focus_at_target`, `focus_tolerance_mm`; `module/hardware.py:FocusPrompt`.
 
 - Window title *Lithography: focus and stigmate*; not modal, stays on top; Continue / Abort; Esc or closing = Abort → run aborted, "focus cancelled". The SEM window scans the full field live meanwhile; the scan is stopped after the answer.
+- The prompts show only when the automatic focus fails or `auto_focus` is off.
 - Prompt 1: `Step {n}: focus and stigmate on the calibration grid ({name}, ×10,000) – then Continue.` `Do not move the stage Z: the chip heights are WDs at this Z.`
 - Prompt 2 (iteration): `Step {n}: focus and stigmate on the calibration grid again ({name}, Z {z} µm, try {k}) – the focus is at the chips' WD {T} mm and should be close – then Continue.` `Do not move the stage Z.`
 - Z off Z_cal before prompt 1 → moved back + notice. Z moved during a prompt by > max(tolerance, 1 µm) → moved back, focus discarded, asked again: `The stage Z had moved to {a} µm: it is back at {b} µm and that focus is discarded – focus and stigmate again.` After `Z_NUDGE_TRIES = 3` prompts in a row the step fails.
 - WD after the focus must be 4–60 mm; rounded to 4 decimals (mm).
 - Iteration: `Z1 = Z_cal + (T − WD0)·1000`; for k = 1 … `focus_iterations` (6): move Z, set WD = T, focus → WD_k; |T − WD_k| < tol → done; else `Z += (T − WD_k)·1000`. Round `focus_iterations` + 1 is by hand, the prompt starting `The focus did not reach the chips' WD {T} mm within {N} tries (last …, tolerance …).  Continue goes on trying from this focus.`; then up to N more, and so on. Fails only when Z has moved more than *Largest Z move* from Z1 (`does the focus follow the stage Z?`).
-- `auto_focus` (default true): the rounds' focus by `LithoHardware.focus_near` → `AutoTuner.run_near` at ×`focus_magnification` over the full field. Not ok or an exception → log `WARNING auto focus / stigmation failed ({why}): asking for a focus by hand`, the prompt starting `Auto focus / stigmation failed: {why}.` The next round is automatic again. Its window's *Focus by hand* (Esc) cancels it, with the same effect; Abort cancels it and ends the run.
+- `auto_focus` (default true): the first focus by `LithoHardware.focus_far` → `AutoTuner.run_far`, the rounds' by `focus_near` → `AutoTuner.run_near`, at ×`focus_magnification` over the full field. The first one's best sharpness (`AutoTuneResult.sharpness`) is kept (`ScheduleRunner._sharpest`) and passed to `run_near` as *reference*; a focus by hand clears it, and the next automatic focus sets it. Not ok or an exception → log `WARNING auto focus / stigmation failed ({why}): asking for a focus by hand` (rounds: `auto focus failed`), the prompt starting `Auto focus / stigmation failed: {why}.` (`Auto focus failed: …`). The next round is automatic again. Its window's *Focus by hand* (Esc) cancels it, with the same effect; Abort cancels it and ends the run.
 - `tol = max(FOCUS_TOL_FINE_STEPS (4) × fine-focus step, depth of focus / 4)`, at least `FOCUS_TOL_DEFAULT_MM = 0.002` mm (2 µm). It is larger at a long WD and at a low voltage (4 fine steps at WD 11: 0.9 µm at 30 kV, 2.2 µm at 5 kV).
 - The iteration's Z moves obey *Largest Z move*: a chip WD > 2 mm from the grid's WD0 fails with "Z would move by …" at the default limit.
 
@@ -735,7 +736,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | `step {n}: stage Z {a} → {b} µm (field size {fs})` | |
 | `step {n}: WD {a} → {b} mm (more than 2 mm from field size {fs}'s nominal WD)` | |
 | `step {n}: field size {fs} (×{m}), Z {z} µm, WD {w} mm` | column set |
-| `step {n}: ×10000 on '{name}': focus and stigmate by hand` | |
+| `step {n}: ×10000 on '{name}': auto focus and stigmation` (by hand: `…: focus and stigmate by hand`) | |
 | `step {n}: the grid in focus at WD {w} mm` | WD0 |
 | `step {n}: the grid in focus at WD {w} mm, within 2.00 µm of the chips' WD {T} mm: calibrated at Z_cal` | no Z iteration |
 | `step {n}: try {k}: Z {z} µm, in focus at WD {w} mm ({d} µm from {T} mm)` | iteration |
@@ -1463,7 +1464,9 @@ Recording (`sem/recorder.py`):
 | `blur_px` | 2.0 |
 | `near_mm`, `range_mm`, `step_mm` | 0.3, 1.0, 0.1 |
 | `focus_contrast`, `stig_contrast` | 1.5, 1.1 |
-| `stig_step`, `stig_step_max`, `stig_near` | 64, 512, 1024 |
+| `stig_step`, `stig_step_max` | 64, 512 |
+| `stig_settled`, `stig_gain`, `stig_rounds` (`run_far`) | 32, 1.02, 6 |
+| `sharpness_drop` (`run_near`) | 0.10 |
 | `min_sharpness` | 0 |
 | `timeout_s` | 10 s per setting, 15 s per image |
 
@@ -1476,7 +1479,8 @@ One procedure, `_Ctx.seek` then `_Ctx.refine`, also used by the stigmation:
 
 Focus offsets, in mm of WD (kV-aware table): d₁ = 2 focus steps (focus step = the defocus that blurs the test image by 2 px), ≤ `step_mm`; gap ≤ max(4 focus steps, 0.03 mm), beyond `near_mm` ≤ max(4 focus steps, `step_mm`); limit ±`range_mm`. ×10k: 0.03–0.04, 0.06–0.09 … then ≈ 0.1 mm. Tolerance `focus_tolerance_counts`: 2·α·Δz = max(live pixel, 0.61 λ/α), ≥ 1 count. All with FOCUS F while it reaches; else FOCUS C is moved so that FOCUS F is mid-range, and the nearer of the open settings is taken next instead of the other side.
 
-- `run_near()` (the beam calibration's rounds): the focus within ±`near_mm`, then the stigmator X and Y within ±`stig_near` counts. A failure sets the start values again; the focus already found is kept when the stigmation fails.
+- `run_far()` (the beam calibration's first focus): the focus within ±`range_mm`; then stigmator X and Y over the whole range and the focus within ±`near_mm`, repeated until the stigmator moves ≤ `stig_settled` counts or the best sharpness is ≤ `stig_gain` × the round's before. With a strong astigmatism the first focus is close to a line focus, and one stigmation goes only part of the way. Not settled after `stig_rounds` → fails. What was found before a failure is kept.
+- `run_near(reference)` (its rounds): the focus within ±`near_mm`. Best sharpness < (1 − `sharpness_drop`) × *reference* → stigmator X and Y, then the focus again, once. What was found before a failure is kept.
 - FOCUS C never moves more than 0.1 mm of WD per write, also when restoring.
 - A result is kept when a peak was found. Otherwise, on cancel and on any error all start values are set again.
 - A live scan resumes; otherwise the engine stays FROZEN.
@@ -1486,7 +1490,8 @@ Result line: "`focus: done – sharper than before (focus_fine A→B), sharpness
 - "`the microscope is not connected (no focus / stigmator control)`"
 - "`focus / stigmator values not read yet`"
 - "`focus: {no visible detail | the sharpness does not change clearly | the sharpest image is at the end, no peak} within ±1 mm of WD`" (`run_near`: ±0.3 mm)
-- "`stigmation X: … over the whole range`" (`run_near`: `within ±1024 counts`)
+- "`stigmation X: … over the whole range`" 
+- "`stigmation: not settled after 6 rounds`" (`run_far`)
 - "`blank test image`" (constant or incomplete image: beam blanked, no video)
 - "`cancelled`", "`TimeoutError: …`", any SEM error text
 - suffix "`; restoring the start values failed: …`" → check focus and stigmator by hand

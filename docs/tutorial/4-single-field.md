@@ -63,9 +63,9 @@ The **Dose factor** line reads *Layer 3: dose factor 0.726 … 1.442 (16 levels)
 
 ## Step 5. Run
 
-Check the field setting as in Example 1 (**300 pA**, **Measure**, **Measure at centre**), then press **Run**. Focus on the grid, accept the calibration and wait for the current measurement.
+Check the field setting as in Example 1 (**300 pA**, **Measure**, **Measure at centre**), then press **Run**. easyEBL focuses on the grid (or asks you to, if you switched that off); accept the calibration and wait for the current measurement.
 
-This time the grid is nearly sharp at once: easyEBL starts at the focus you used on it before.
+This time the grid is nearly sharp at once, as you see if you focus by hand: easyEBL starts at the focus you used on it before.
 
 ![The first focus prompt of the second run](images/focus-second-run.png)
 
