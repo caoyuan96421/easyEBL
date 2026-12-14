@@ -318,8 +318,8 @@ class SEMWindow(QtWidgets.QMainWindow):
                           "the whole field of view, no shift or rotation (Ctrl+0)")
         tb.addSeparator()
         self.a_af = act("focus", "A. F.", self.auto_focus,
-                        "Autofocus – our auto focus: test images of this scan field within ±0.1 mm of WD; without a "
-                        "clear peak there within ±1 mm")
+                        "Autofocus – our auto focus: test images of this scan field, from the present focus outwards "
+                        "until a peak is found, at most ±1 mm of WD")
         self.a_as = act("stig", "A. Stig", self.auto_stigmate,
                         "Auto stigmation – our auto stigmation: stigmator X, then Y")
         self.a_aga = act("gun", "A. G. A.", self.auto_gun_alignment,

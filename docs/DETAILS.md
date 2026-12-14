@@ -1461,36 +1461,32 @@ Recording (`sem/recorder.py`):
 | `settle_s` | 0 |
 | `convergence_rad` | 5e-3 |
 | `blur_px` | 2.0 |
-| `near_mm`, `sweep_mm`, `sweep_step_mm` | 0.1, 1.0, 0.1 |
-| `stig_rounds`, `stig_min_step`, `stig_local_step` | 6, 32, 64 |
-| `min_contrast`, `min_sharpness`, `keep_margin` | 1.30, 0, 0 |
-| `local_contrast`, `local_range` (stigmator) | 1.10, 16 steps |
+| `near_mm`, `range_mm`, `step_mm` | 0.3, 1.0, 0.1 |
+| `focus_contrast`, `stig_contrast` | 1.5, 1.1 |
+| `stig_step`, `stig_step_max`, `stig_near` | 64, 512, 1024 |
+| `min_sharpness` | 0 |
 | `timeout_s` | 10 s per setting, 15 s per image |
 
 Sharpness: noise σ from the median absolute second difference; Gaussian 1 px; Sobel energy at 0 / 45 / 90 / 135° minus the noise's share; harmonic mean of the four; divided by the variance of the image smoothed with 8 px. 0 when the signal sum ≤ 0.5 × the noise sum.
 
-One procedure, in WD from where it starts (kV-aware focus table):
+One procedure, `_Ctx.seek` then `_Ctx.refine`, also used by the stigmation:
 
-0. FOCUS F closer than 0.22 mm of WD to an end of its range: set to its middle, FOCUS C moved to keep the WD.
-1. ±0.1 mm with FOCUS F: 2·n + 1 evenly spaced images, n = 2…12 so that they are ≤ 2 focus steps apart (focus step = the defocus that blurs the test image by 2 px).
-2. Clear peak = best / worst ≥ 1.30 and the best not at an end. Else step 4.
-3. Refine: halve the spacing around the best down to the depth of focus (`focus_tolerance_counts`: 2·α·Δz = max(live pixel, 0.61 λ/α), ≥ 1 count), then a log-parabola through the best three. Done.
-4. ±1 mm in 0.1 mm steps with FOCUS C (21 images). Needs best / worst ≥ 1.30 and the best not at an end, else it fails. Then 1–3 around the best (once more when the peak is at an end of it). When ±0.1 mm does not change the sharpness there (low magnification): the parabola through the sweep's best three.
+1. `seek`: the start, then both sides in turn at offsets d₁, 2·d₁, 4·d₁ … (gaps capped, see below). Bracketed when on each side of the sharpest so far a point is ≥ `focus_contrast` × less sharp. A side where that holds is not continued while the other has offsets left; when that one ends without a peak, it is.
+2. `refine`: points halfway between the sharpest and both neighbours until the gaps are < 2 × the tolerance, then a log-parabola through the best three.
 
-- `run_near()` (the beam calibration's rounds): steps 1–3, then the stigmator X and Y, never the whole range. Stigmator best / worst < 1.10: probed again with doubled steps, up to 16 first steps from the start. A peak at the start value is a success. A failure sets the start values again; the focus already found is kept when the stigmation fails.
+Focus offsets, in mm of WD (kV-aware table): d₁ = 2 focus steps (focus step = the defocus that blurs the test image by 2 px), ≤ `step_mm`; gap ≤ max(4 focus steps, 0.03 mm), beyond `near_mm` ≤ max(4 focus steps, `step_mm`); limit ±`range_mm`. ×10k: 0.03–0.04, 0.06–0.09 … then ≈ 0.1 mm. Tolerance `focus_tolerance_counts`: 2·α·Δz = max(live pixel, 0.61 λ/α), ≥ 1 count. All with FOCUS F while it reaches; else FOCUS C is moved so that FOCUS F is mid-range, and the nearer of the open settings is taken next instead of the other side.
+
+- `run_near()` (the beam calibration's rounds): the focus within ±`near_mm`, then the stigmator X and Y within ±`stig_near` counts. A failure sets the start values again; the focus already found is kept when the stigmation fails.
 - FOCUS C never moves more than 0.1 mm of WD per write, also when restoring.
-- A focus is kept when a peak was found; a stigmation only if the final sharpness ≥ the start's. Otherwise, on cancel and on any error all start values are set again.
+- A result is kept when a peak was found. Otherwise, on cancel and on any error all start values are set again.
 - A live scan resumes; otherwise the engine stays FROZEN.
 
 Result line: "`focus: done – sharper than before (focus_fine A→B), sharpness ×R [N steps, T s]`" or "`focus: not changed – REASON [N steps, T s]`". Reasons:
 
 - "`the microscope is not connected (no focus / stigmator control)`"
 - "`focus / stigmator values not read yet`"
-- "`focus, within ±1 mm of WD: no visible detail (sharpness ≤ S; far out of focus, or nothing to focus on)`"
-- "`focus, within ±1 mm of WD: no clear optimum (sharpness changes < 30 %; not enough structure?)`"
-- "`focus: the sharpest image is at the end of the ±1 mm range`"
-- `run_near` only: "`focus: {no visible detail | the sharpness does not change clearly | the sharpest image is at the end of the range, no peak} within ±0.1 mm of WD`"
-- stigmation only: "`no improvement (sharpness A ≤ start B)`"
+- "`focus: {no visible detail | the sharpness does not change clearly | the sharpest image is at the end, no peak} within ±1 mm of WD`" (`run_near`: ±0.3 mm)
+- "`stigmation X: … over the whole range`" (`run_near`: `within ±1024 counts`)
 - "`blank test image`" (constant or incomplete image: beam blanked, no video)
 - "`cancelled`", "`TimeoutError: …`", any SEM error text
 - suffix "`; restoring the start values failed: …`" → check focus and stigmator by hand
@@ -1498,9 +1494,8 @@ Result line: "`focus: done – sharper than before (focus_fine A→B), sharpness
 
 ### Auto stigmation (A. Stig)
 
-- Stigmator X, then Y; range 0–4095 in steps of 16. Local search: ±64 and ±128 counts, refined to 16.
-- Nothing near: golden-section search over the full range, 6 rounds (ends when the two probes are < 32 apart), then a parabola, snapped to 16.
-- Same acceptance, restore and failure texts as the focus (`stig_x: …`, `stig_y: …`).
+- Stigmator X, then Y; range 0–4095 in steps of 16. The search above with d₁ = 64 counts, gaps ≤ 512, `stig_contrast` 1.1, tolerance 16; a missing peak in X ends it.
+- Same restore and failure texts as the focus.
 - Focus first: far out of focus the stigmator shows no clear optimum.
 
 ### Align Rotation (Align R)

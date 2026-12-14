@@ -9,29 +9,24 @@ reads back a new focus / stigmator value at once.  One step = one setting with i
 (:class:`~easyebl.microscope.sem.SEMControl` confirms it: ≈ 0.5 s) + one test image (by default
 Slow 1 at 256²: ≈ 0.35 s; :class:`AutoTuneOptions`, the SEM window's Advanced settings).  The background reads are held for the duration, so no step waits behind one.
 
-* **Focus** – one procedure, in WD from where it starts (:meth:`AutoTuner._focus`):
+One search for the focus and the stigmator (:meth:`_Ctx.seek`): from the present setting outwards, to both sides
+in turn – 0, −1, +1, −2, +2, −4, +4, … steps – until a peak is bracketed: a setting each side of the sharpest
+clearly less sharp.  A side already clearly lower is not followed further while the other one can be.  Then
+:meth:`_Ctx.refine`: halfway between the sharpest and its neighbours, again and again down to the
+tolerance, and a parabola through the best three.  Nothing bracketed within the bound: it fails.
 
-  1. **± 0.1 mm** (``near_mm``, :meth:`_Ctx.focus_near`): images evenly spaced with FOCUS F, close enough not to
-     step over the focus (at most 2 focus steps apart: one step blurs the test image by ``blur_px`` pixels).  A
-     clear peak – best / worst ≥ ``min_contrast``, the best not at an end – is refined: the spacing around the
-     sharpest value halved down to the depth of focus (:meth:`AutoTuner.focus_tolerance_counts`), then a parabola.
-  2. No clear peak there: **± 1 mm** (``sweep_mm``, :meth:`_Ctx.focus_sweep`) in 0.1 mm steps with FOCUS C, then 1.
-     again around the sharpest.  Where 0.1 mm does not change the image (low magnification) the peak of the
-     sweep itself is the focus.
+* **Focus** (:meth:`AutoTuner._focus`), in WD: the first step is 2 focus steps (one blurs the test image by
+  ``blur_px`` pixels), at most ``step_mm``; doubling ends where the next gap could step over the focus (4 focus steps;
+  beyond ± ``near_mm`` at least ``step_mm``).  Bound ± ``range_mm`` (± 1 mm), or ± ``near_mm`` (± 0.3 mm) in
+  :meth:`AutoTuner.run_near`.  Peak: ``focus_contrast`` × sharper than each side.  Tolerance: the depth of focus
+  (:meth:`AutoTuner.focus_tolerance_counts`).  FOCUS F does it as far as it reaches; beyond, FOCUS C is moved,
+  by ≈ 0.1 mm of WD per setting (the image is very sensitive to it), and the sides are no longer alternated.
+* **Stigmation**: X, then Y (Y, X fixed), first step ``stig_step`` counts, at most ``stig_step_max`` apart, over the whole range –
+  ± ``stig_near`` counts in :meth:`AutoTuner.run_near`.  Peak: ``stig_contrast`` × sharper (close to the best setting the
+  sharpness hardly changes).  Tolerance: 16 counts, its step.
 
-  FOCUS C never changes by more than ≈ 0.1 mm of WD per setting (the image is very sensitive to it).  The near
-  search alone is :meth:`AutoTuner.run_near`'s.
-* **Stigmation near the present value first** (:meth:`_Ctx.local`): the start value and
-  two steps either side; a peak there is refined, a clear trend (best / worst ≥ ``local_contrast``)
-  is walked with doubling steps until the sharpness falls (at most ``local_range`` steps), then
-  refined – halving down to 16 counts and a parabola.  No peak or trend nearby: the whole range, as below.
-* **Stigmation** – when nothing is found nearby: full-range golden-section search on X (Y fixed), then on Y: each round keeps
-  0.62 of the bracket and needs one new image; after 6 rounds a parabola through the best three
-  gives the value.  ≈ 9–10 steps per axis (≈ 16 s for both).
-
-A stigmation is kept only when it is sharper than the start, a focus when a peak was found; otherwise – and on
-any error, a readback that does not match, an image without structure or a peak at the end of the range, and
-on cancel – the starting values are set again.
+A result is kept when a peak was found; otherwise – and on any error, a readback that does not match, an image
+without structure, and on cancel – the starting values are set again.
 
 Hooks: :class:`AutoTuner` is shared by the backend (``bundle.autotune``), the SEM window and the
 lithography hardware layer; :meth:`AutoTuner.auto_focus` / :meth:`auto_stigmate` return
@@ -52,8 +47,6 @@ __all__ = ["AutoTuneOptions", "AutoTuneResult", "AutoTuneCancelled", "AutoTuneFa
            "noise_sigma",
            "fit_log_parabola"]
 
-GOLDEN = (math.sqrt(5.0) - 1.0) / 2.0  # 0.618
-
 
 @dataclass(frozen=True)
 class AutoTuneOptions:
@@ -66,20 +59,15 @@ class AutoTuneOptions:
     settle_s: float = 0.0  # extra wait after a confirmed setting (if the lens lags the readback)
     convergence_rad: float = 5e-3  # beam convergence semi-angle (blur radius = α · defocus)
     blur_px: float = 2.0  # blur per focus step (test-image pixels)
-    near_mm: float = 0.1  # focus: ± this WD around the start first
-    sweep_mm: float = 1.0  # … then, without a clear peak there, ± this WD
-    sweep_step_mm: float = 0.1  # … in steps of this (also the largest change of FOCUS C per setting)
-    stig_rounds: int = 6  # golden-section rounds per axis (then a parabola)
-    stig_min_step: int = 32  # stigmator values at least this far apart (a single write; see SEMControl)
-    min_contrast: float = 1.30  # best / worst sharpness of a search below this: no structure
+    near_mm: float = 0.3  # focus, run_near: ± this WD around the start
+    range_mm: float = 1.0  # focus, A. F.: ± this WD
+    step_mm: float = 0.1  # focus: the largest first step (also the largest change of FOCUS C per setting)
+    focus_contrast: float = 1.5  # a peak: this × sharper than a setting on each side of it
+    stig_step: int = 64  # stigmator counts of the first step (multiples of 16, its step)
+    stig_step_max: int = 512  # … and the largest
+    stig_near: int = 1024  # run_near: ± this from the start
+    stig_contrast: float = 1.10
     min_sharpness: float = 0.0  # best sharpness at or below this: no visible detail (all blurred / noise)
-    keep_margin: float = 0.0  # a result is kept when sharpness ≥ start · (1 + margin)
-    # stigmator, local search first: the start value and two steps each side; a peak or a
-    # clear trend there (best / worst ≥ local_contrast) is followed – walking with doubling steps at
-    # most local_range steps from the start – else the whole range is searched
-    local_contrast: float = 1.10
-    local_range: int = 16
-    stig_local_step: int = 64  # stigmator counts per probe step (the result to 16 counts, its step)
     timeout_s: float = 10.0  # per setting / per image
 
 
@@ -279,23 +267,22 @@ class AutoTuner:
 
     # blocking versions (any thread but the GUI's) ---------------------------------
     def run_focus(self) -> AutoTuneResult:
-        """Within ± ``near_mm`` of WD; without a clear peak there within ± ``sweep_mm``."""
-        return self._procedure("focus", ("focus_coarse", "focus_fine"), self._focus, must_improve=False)
+        """Within ± ``range_mm`` of WD."""
+        return self._procedure("focus", ("focus_coarse", "focus_fine"), self._focus)
 
     def run_stigmate(self) -> AutoTuneResult:
         return self._procedure("stigmation", ("stig_x", "stig_y"), self._stigmate)
 
     def run_near(self) -> AutoTuneResult:
         """A touch-up close to the present settings: the focus within ± ``near_mm`` of WD only, then the
-        stigmator X and Y by the local search only (:meth:`_Ctx.near`: at most ``local_range`` steps away).
+        stigmator X and Y within ± ``stig_near`` counts.
         ``ok`` False when one finds no peak there – the settings it had found before that one are kept."""
         def body(ctx):
             self._focus(ctx, near=True)
             for k in ("focus_coarse", "focus_fine"):
                 ctx.back[k] = ctx.cur[k]  # found: kept when the stigmation then fails
             self._stigmate(ctx, near=True)
-        return self._procedure("focus + stigmation (near)", ("focus_coarse", "focus_fine", "stig_x", "stig_y"), body,
-                               must_improve=False)
+        return self._procedure("focus + stigmation (near)", ("focus_coarse", "focus_fine", "stig_x", "stig_y"), body)
 
     # ------------------------------------------------------------------ plumbing
     def _submit(self, fn) -> concurrent.futures.Future:
@@ -310,18 +297,18 @@ class AutoTuner:
             except Exception:  # noqa: BLE001 - a listener must not break the search
                 pass
 
-    def _procedure(self, kind: str, keys, body, must_improve: bool = True) -> AutoTuneResult:
+    def _procedure(self, kind: str, keys, body) -> AutoTuneResult:
         with self._lock:
             if self._busy:
                 raise RuntimeError("an auto focus / stigmation is already running")
             self._busy = True
         self._cancel.clear()
         try:
-            return self._procedure_body(kind, keys, body, must_improve)
+            return self._procedure_body(kind, keys, body)
         finally:
             self._busy = False
 
-    def _procedure_body(self, kind: str, keys, body, must_improve: bool) -> AutoTuneResult:
+    def _procedure_body(self, kind: str, keys, body) -> AutoTuneResult:
         t0 = time.perf_counter()
         start = {k: self.sem.state.get(k) for k in keys} if hasattr(self.sem, "state") else {}
         why = ("the microscope is not connected (no focus / stigmator control)" if not self.available else
@@ -346,10 +333,7 @@ class AutoTuner:
                     body(ctx)
                     ctx.use(first_image)
                     final_score = ctx.score_now if ctx.score_now is not None else ctx.measure()
-                    keep = final_score >= ctx.score_start * (1.0 + self.options.keep_margin)
-                    if must_improve and not keep:
-                        raise AutoTuneFailed(f"no improvement (sharpness {final_score:.3g} ≤ start {ctx.score_start:.3g})")
-                    res = ctx.result(True, "sharper than before" if keep else "the peak found", final_score, t0)
+                    res = ctx.result(True, "peak found", final_score, t0)
                 except Exception as e:  # noqa: BLE001 - restore the start values, then report
                     restore_err = ctx.restore()
                     if isinstance(e, AutoTuneCancelled):
@@ -418,40 +402,55 @@ class AutoTuner:
         return max(1.0, dz_mm * self.counts_per_mm() / FINE_WEIGHT)
 
     def coarse_step_counts(self) -> int:
-        """The largest FOCUS C change per setting: ``sweep_step_mm`` of WD (a fifth more, as the counts per mm
+        """The largest FOCUS C change per setting: ``step_mm`` of WD (a fifth more, as the counts per mm
         grow towards a short WD), ≥ 1."""
-        return max(1, math.ceil(1.2 * self.options.sweep_step_mm * self.counts_per_mm()))
+        return max(1, math.ceil(1.2 * self.options.step_mm * self.counts_per_mm()))
 
     # ------------------------------------------------------------------ searches
     def _focus(self, ctx: "_Ctx", near: bool = False) -> None:
+        from ..microscope.s3000.focus_wd import FINE_WEIGHT, effective_focus, focus_for_wd, focus_kv
+
         o = self.options
         ctx.use("focus")
-        ctx.centre_fine()
-        if ctx.focus_near() is not None:
-            return
-        if near:
-            raise AutoTuneFailed(f"focus: {ctx.why}")
-        self._emit(type="progress", text=f"{ctx.kind}: {ctx.why} – sweeping ±{o.sweep_mm:g} mm")
-        pts = ctx.focus_sweep()
-        for _ in range(2):  # (the sharpest at an end of ±near_mm: once more around it)
-            if ctx.focus_near(stay=True) is not None:
-                return
-            if ctx.flat:  # as sharp all over: the sweep's own peak
-                ctx.sweep_peak(pts)
-                return
-        raise AutoTuneFailed(f"focus: {ctx.why}, after the sweep")
+        bound = o.near_mm if near else o.range_mm
+        blur = self.focus_step_counts() / self.counts_per_mm()  # mm of WD that blur a test image by blur_px
+        offsets = [min(o.step_mm, max(2.0 * blur, 1e-3))]
+        while offsets[-1] < bound * (1 - 1e-9):
+            d = offsets[-1]
+            gap = min(d, max(4.0 * blur, 0.03 if d < o.near_mm else o.step_mm))
+            offsets.append(d + gap if d + 1.1 * gap < bound else bound)
+        kv, wd0, x0 = focus_kv(self.sem), ctx.wd_now(), ctx.focus_x()
+        eff = lambda wd: effective_focus(*focus_for_wd(wd, kv))  # noqa: E731
+        at = lambda wd: x0 + (eff(wd) - eff(wd0)) / FINE_WEIGHT  # noqa: E731 - on ctx.focus_x()'s axis
+        # (a longer WD: fewer counts)
+        pts = ctx.seek(ctx.focus_at, x0, [at(wd0 + d) for d in offsets if wd0 + d <= 60.0],
+                       [at(wd0 - d) for d in offsets if wd0 - d >= 4.0], o.focus_contrast, ctx.fine_reaches)
+        if pts is None:
+            raise AutoTuneFailed(f"focus: {ctx.why} within ±{bound:g} mm of WD")
+        ctx.refine(ctx.focus_at, pts, max(1.0, self.focus_tolerance_counts()))
 
     def _stigmate(self, ctx: "_Ctx", near: bool = False) -> None:
+        o, q = self.options, 16  # the stigmator's step
         ctx.use("stig")
         for key in ("stig_x", "stig_y"):
-            q = 16  # the stigmator's step
-            find = ctx.near if near else ctx.local
-            if find(key, max(q, int(self.options.stig_local_step) // q * q), q, q) is None:
-                if near:
-                    raise AutoTuneFailed(f"stigmation: {ctx.why} near {key.replace('_', ' ')} {ctx.cur[key]}")
-                self._emit(type="progress", text=f"{ctx.kind}: no peak or trend near {key.replace('_', ' ')} "
-                                                 f"{ctx.cur[key]} – the whole range")
-                ctx.golden("stig_" + key[-1], key)
+            lo, hi = ctx.limits[key]
+            x0 = ctx.cur[key]
+            if near:
+                lo, hi = max(lo, x0 - o.stig_near), min(hi, x0 + o.stig_near)
+            offsets = [o.stig_step]
+            while offsets[-1] < hi - lo:
+                offsets.append(offsets[-1] + min(offsets[-1], o.stig_step_max))
+            side = lambda s: ([x0 + s * d for d in offsets if lo < x0 + s * d < hi]  # noqa: E731
+                              + ([lo if s < 0 else hi] if x0 != (lo if s < 0 else hi) else []))
+
+            def at(x, key=key):
+                return ctx.evaluate(key, round(x / q) * q)
+
+            pts = ctx.seek(at, x0, side(-1), side(+1), o.stig_contrast)
+            if pts is None:
+                raise AutoTuneFailed(f"stigmation {key[-1].upper()}: {ctx.why} "
+                                     + (f"within ±{o.stig_near} counts" if near else "over the whole range"))
+            ctx.refine(at, pts, q)
 
 
 class _nullcontext:
@@ -481,8 +480,7 @@ class _Ctx:
         self.image = "focus"  # which test images: "focus" or "stig" (AutoTuneOptions)
         self.coarse_step = tuner.coarse_step_counts() if "focus_coarse" in start else 1
         self._score: tuple | None = None  # (image, sharpness) at the present settings
-        self.why = ""  # why the last local search found nothing
-        self.flat = False  # … and that was: the sharpness hardly changed
+        self.why = ""  # why the last search found nothing
         from ..microscope.s3000.focus_wd import coarse_min, focus_kv
 
         self.limits = dict(_LIMITS, focus_coarse=(coarse_min(focus_kv(tuner.sem)), _LIMITS["focus_coarse"][1]))
@@ -595,121 +593,79 @@ class _Ctx:
                               list(self.samples), self.steps, time.perf_counter() - t0)
 
     # -------------------------------------------------------------- searches
-    def _check_structure(self, pts: dict, what: str) -> None:
-        vals = list(pts.values())
-        if vals and max(vals) <= self.t.options.min_sharpness:
-            raise AutoTuneFailed(f"{what}: no visible detail (sharpness ≤ {max(vals):.2g}; far out of focus, "
-                                 "or nothing to focus on)")
-        if len(vals) >= 3 and max(vals) < self.t.options.min_contrast * max(min(vals), 1e-12):
-            raise AutoTuneFailed(f"{what}: no clear optimum (sharpness changes < "
-                                 f"{(self.t.options.min_contrast - 1) * 100:.0f} %; not enough structure?)")
+    def fine_reaches(self, x: float) -> bool:
+        """FOCUS F alone gets to *x* (on :meth:`focus_x`'s axis)."""
+        lo, hi = self.limits["focus_fine"]
+        return lo <= x - (self.focus_x() - self.cur["focus_fine"]) <= hi
 
-    def _near_counts(self) -> float:
-        """± ``near_mm`` of WD in FOCUS F counts."""
-        from ..microscope.s3000.focus_wd import FINE_WEIGHT
-
-        return self.t.options.near_mm * self.t.counts_per_mm() / FINE_WEIGHT
-
-    def centre_fine(self) -> None:
-        """Room for the near search (and once more beside it) on FOCUS F: else the same focus with FOCUS F in
-        the middle of its range and FOCUS C moved instead."""
+    def focus_at(self, x: float) -> tuple:
+        """(where it is, the sharpness) at the focus *x* (:meth:`focus_x`): FOCUS F, or – out of its range –
+        FOCUS C moved so that FOCUS F is in its middle."""
         from ..microscope.s3000.focus_wd import FINE_CENTRE, FINE_WEIGHT
 
-        lo, hi = self.limits["focus_fine"]
-        f, room = self.cur["focus_fine"], 2.2 * self._near_counts()
-        if lo + room <= f <= hi - room or abs(f - FINE_CENTRE) < 64:
-            return
-        dc = int(round((f - FINE_CENTRE) * FINE_WEIGHT))
-        c = self.set("focus_coarse", self.cur["focus_coarse"] + dc)
-        moved = c - self.start["focus_coarse"]
-        self.set("focus_fine", f - moved / FINE_WEIGHT)
+        if not self.fine_reaches(x):
+            self.set("focus_coarse", self.start["focus_coarse"] + (x - FINE_CENTRE) * FINE_WEIGHT)
+        self.set("focus_fine", x - (self.focus_x() - self.cur["focus_fine"]))
+        s = self.measure() if self.score_now is None else self.score_now
+        self.note("focus_fine", self.cur["focus_fine"], s)
+        return self.focus_x(), s
 
-    def focus_near(self, stay: bool = False) -> int | None:
-        """± ``near_mm`` of WD around the present focus with FOCUS F: evenly spaced images, a clear peak refined
-        by halving the spacing around it down to the depth of focus, then a parabola.  Returns the value set.
-        None: no clear peak (:attr:`why`; :attr:`flat`: the sharpness hardly changes) – FOCUS F back, or
-        (*stay*) at the sharpest."""
-        from ..microscope.s3000.focus_wd import FINE_WEIGHT
+    def seek(self, at, x0: float, below: list, above: list, ratio: float, reaches=None) -> dict | None:
+        """Bracket a peak from *x0* outwards: ``at(x)`` → (x, sharpness); *below* / *above*: the settings to try
+        each side, nearest first, taken in turn.  Found when a setting each side of the sharpest is *ratio* ×
+        less sharp; a side where that is so waits while the other has settings left.  *reaches(x)*: cheap to go
+        to – tried first; when none is, the nearest one.  Returns {x: sharpness}, or None (:attr:`why`)."""
+        x, s = at(x0)
+        pts, todo, side = {x: s}, [list(below), list(above)], 0
+        here = x
+        low = self.t.options.min_sharpness
 
-        key, o = "focus_fine", self.t.options
-        lo, hi = self.limits[key]
-        x0, half = self.cur[key], self._near_counts()
-        blur = self.t.focus_step_counts() / FINE_WEIGHT  # counts that blur the image by blur_px
-        n = min(12, max(2, math.ceil(half / (2.0 * blur))))
-        tol = max(1, int(self.t.focus_tolerance_counts()))
-        self.flat = False
-        pts: dict[int, float] = {}
+        def lower(i: int) -> bool:
+            b = max(pts, key=pts.get)
+            out = [v for q, v in pts.items() if (q < b if i == 0 else q > b)]
+            return pts[b] > low and bool(out) and min(out) * ratio <= pts[b]
 
-        def ev(x):
-            x = int(min(hi, max(lo, round(x))))
-            if x not in pts:
-                got, sc = self.evaluate(key, x)
-                pts[got] = sc
-
-        if self.score_now is None:
-            self.measure()
-        pts[x0] = self.score_now
-        self.note(key, x0, self.score_now)
-        for k in range(-n, n + 1):
-            ev(x0 + k * half / n)
+        while True:
+            done = [lower(0), lower(1)]
+            if all(done):
+                return pts
+            left = [i for i in (0, 1) if todo[i] and not done[i]] or [i for i in (0, 1) if todo[i]]
+            if not left:
+                break
+            cheap = [i for i in left if reaches is None or reaches(todo[i][0])]
+            if cheap:
+                i = side if side in cheap else cheap[0]
+            else:
+                i = min(left, key=lambda k: abs(todo[k][0] - here))
+            side = 1 - i
+            here, s = at(todo[i].pop(0))
+            pts[here] = s
         best, vals = max(pts, key=pts.get), list(pts.values())
-        within = f"within ±{o.near_mm:g} mm of WD"
-        if max(vals) <= o.min_sharpness:
-            self.why, self.flat = f"no visible detail {within}", True
-        elif max(vals) < o.min_contrast * max(min(vals), 1e-12):
-            self.why, self.flat = f"the sharpness does not change clearly {within}", True
+        if max(vals) <= low:
+            self.why = "no visible detail"
+        elif max(vals) < ratio * max(min(vals), 1e-12):
+            self.why = "the sharpness does not change clearly"
         elif best in (min(pts), max(pts)):
-            self.why = f"the sharpest image is at the end of the range, no peak {within}"
+            self.why = "the sharpest image is at the end, no peak"
         else:
-            step = half / n
-            while step > tol:
-                step = max(tol, step / 2.0)
-                b = max(pts, key=pts.get)
-                ev(b - step)
-                ev(b + step)
-            self._parabola(pts, ev)
-            return self._end_at_best(key, pts)
-        self.set(key, best if stay and not self.flat else x0)
+            return pts
         return None
 
-    def focus_sweep(self) -> dict:
-        """± ``sweep_mm`` of WD around the start in ``sweep_step_mm`` steps with FOCUS C, ending at the
-        sharpest.  Returns {FOCUS C: sharpness}; raises without a clear peak inside the range."""
-        from ..microscope.s3000.focus_wd import effective_focus, focus_for_wd, focus_kv
-
-        key, o = "focus_coarse", self.t.options
-        kv, wd0, c0 = focus_kv(self.t.sem), self.wd_now(), self.cur[key]
-        e0 = effective_focus(*focus_for_wd(wd0, kv))
-        n = max(1, int(round(o.sweep_mm / o.sweep_step_mm)))
-        wds = [wd0 + k * o.sweep_step_mm for k in range(-n, n + 1)]
-        lo, hi = self.limits[key]
-        pts: dict[int, float] = {}
-        for wd in (w for w in wds if 4.0 <= w <= 60.0):
-            c = int(round(c0 + effective_focus(*focus_for_wd(wd, kv)) - e0))
-            if lo <= c <= hi and c not in pts:
-                got, sc = self.evaluate(key, c)
-                pts[got] = sc
-        self._check_structure(pts, f"focus, within ±{o.sweep_mm:g} mm of WD")
-        best = max(pts, key=pts.get)
-        if best in (min(pts), max(pts)):
-            raise AutoTuneFailed(f"focus: the sharpest image is at the end of the ±{o.sweep_mm:g} mm range")
-        self.set(key, best)
-        return pts
-
-    def sweep_peak(self, pts: dict) -> None:
-        """The focus at the peak of the sweep's points *pts* (a parabola)."""
+    def refine(self, at, pts: dict, tol: float) -> None:
+        """The peak of *pts* (from :meth:`seek`): settings halfway between the sharpest and its neighbours until
+        they are closer than 2 *tol*, then the vertex of a parabola; ends at the sharpest."""
         def ev(x):
-            x = int(round(x))
-            if x not in pts:
-                got, sc = self.evaluate("focus_coarse", x)
-                pts[got] = sc
+            x, s = at(x)
+            pts[x] = s
 
-        self._parabola(pts, ev)
-        self._end_at_best("focus_coarse", pts)
-
-    @staticmethod
-    def _parabola(pts: dict, ev) -> None:
-        """``ev`` at the vertex of the parabola through the best of *pts* and its neighbours."""
+        for _ in range(40):  # (ends long before: every round halves a gap)
+            xs = sorted(pts)
+            i = xs.index(max(pts, key=pts.get))
+            wide = [q for q in xs[max(i - 1, 0):i + 2] if abs(q - xs[i]) >= 2.0 * tol]
+            if not wide:
+                break
+            for q in wide:
+                ev((q + xs[i]) / 2.0)
         xs = sorted(pts)
         i = xs.index(max(pts, key=pts.get))
         if 0 < i < len(xs) - 1:
@@ -717,140 +673,4 @@ class _Ctx:
             v = fit_log_parabola(trio, [pts[x] for x in trio])
             if v is not None and trio[0] <= v <= trio[-1]:
                 ev(v)
-
-    def near(self, key: str, step: int, min_step: int, quantum: int):
-        """:meth:`local` only, but a sharpness too flat to judge at *step* (close to the best setting it hardly
-        changes) is probed again with doubled steps, up to ``local_range`` · *step* from the start."""
-        reach = self.t.options.local_range * step
-        pts: dict[int, float] = {}
-        while True:
-            x = self.local(key, step, min_step, quantum, pts, reach)
-            if x is not None or not self.flat or 4 * step > reach:
-                return x
-            step *= 2
-
-    def local(self, key: str, step: int, min_step: int, quantum: int, pts: dict | None = None,
-              reach: float | None = None):
-        """Near the present value first: it and *step* / 2·*step* either side.  A peak (the best not
-        at an end of the five) is refined; a clear trend (the best at an end, best / worst ≥
-        ``local_contrast``) is walked that way with doubling steps until the sharpness falls (the
-        peak bracketed), at most ``local_range`` steps from the start, then refined.  Refining halves
-        the step around the best value down to *min_step* (the stigmator's 16),
-        then a parabola through the best three.  Values are multiples of *quantum*.  Returns the
-        value set, or None (no peak or trend: the caller searches the whole range; the start value
-        is set again).  *pts*: points measured before; *reach*: the farthest from the start (counts)."""
-        o = self.t.options
-        self.flat = False
-        reach = o.local_range * step if reach is None else reach
-        lo, hi = self.limits[key]
-        x0 = self.cur[key]
-        pts = {} if pts is None else pts
-
-        def snap(x):
-            return int(min(hi, max(lo, round(x / quantum) * quantum)))
-
-        def ev(x):
-            x = snap(x)
-            if x not in pts:
-                got, sc = self.evaluate(key, x)
-                pts[got] = sc
-                return got
-            return x
-
-        if x0 not in pts:
-            if self.score_now is None:
-                self.measure()
-            pts[x0] = self.score_now
-            self.note(key, x0, self.score_now)
-        for k in (-1, 1, -2, 2):
-            ev(x0 + k * step)
-        probe = sorted(pts)
-        vals = [pts[x] for x in probe]
-        best = max(pts, key=pts.get)
-        if max(vals) <= o.min_sharpness or max(vals) < o.local_contrast * max(min(vals), 1e-12):
-            self.why, self.flat = "the sharpness does not change clearly", True
-            self.set(key, x0)
-            return None
-        if best in (probe[0], probe[-1]) and best not in (lo, hi):  # a trend: walk that way
-            d = 1 if best == probe[-1] else -1
-            gap = step
-            while True:
-                if abs(best - x0) >= reach:
-                    self.why = f"still getting sharper {abs(best - x0)} counts away, no peak"
-                    self.set(key, x0)
-                    return None
-                gap *= 2
-                nxt = ev(best + d * gap)
-                if pts[nxt] < pts[best] or nxt in (lo, hi):
-                    break
-                best = nxt
-            if pts[nxt] >= pts[best]:  # the end of the range: no peak bracketed
-                self.why = "the sharpest image is at the end of the range, no peak"
-                self.set(key, x0)
-                return None
-            step = gap // 2
-        elif best in (lo, hi):
-            self.why = "the sharpest image is at the end of the range, no peak"
-            self.set(key, x0)
-            return None
-        # refine: halve the step around the best value down to min_step
-        while step > min_step:
-            step = max(min_step, step // 2)
-            b = max(pts, key=pts.get)
-            ev(b - step)
-            ev(b + step)
-        self._parabola(pts, ev)
-        self.t._emit(type="progress", text=f"{self.kind}: {key.replace('_', ' ')} – peak near the start value")
-        return self._end_at_best(key, pts)
-
-    def _end_at_best(self, key: str, pts: dict) -> int:
-        best = max(pts, key=pts.get)
-        if self.cur[key] != best:
-            got, s = self.evaluate(key, best)
-            pts[got] = s
-        return self.cur[key]
-
-    def golden(self, label: str, key: str) -> int:
-        """Full-range golden-section search of one stigmator axis, then a parabola."""
-        lo, hi = self.limits[key]
-        q = 16  # the stigmator's step
-        minstep = self.t.options.stig_min_step
-        pts: dict[int, float] = {}
-
-        def snap(x):
-            return int(min(hi, max(lo, round(x / q) * q)))
-
-        def ev(x):
-            x = snap(x)
-            if x in pts:
-                return x, pts[x]
-            got, s = self.evaluate(key, x)
-            pts[got] = s
-            return got, s
-
-        a, b = float(lo), float(hi)
-        c = b - GOLDEN * (b - a)
-        d = a + GOLDEN * (b - a)
-        c, fc = ev(c)
-        d, fd = ev(d)
-        for _ in range(self.t.options.stig_rounds):
-            if d - c < minstep:
-                break
-            if fc >= fd:
-                b, d, fd = d, c, fc
-                c, fc = ev(b - GOLDEN * (b - a))
-            else:
-                a, c, fc = c, d, fd
-                d, fd = ev(a + GOLDEN * (b - a))
-        self._check_structure(pts, key)
-        xs = sorted(pts)
-        best = max(pts, key=pts.get)
-        i = xs.index(best)
-        if 0 < i < len(xs) - 1:
-            trio = xs[i - 1:i + 2]
-            v = fit_log_parabola(trio, [pts[x] for x in trio])
-            target = snap(v) if v is not None and trio[0] <= v <= trio[-1] else best
-        else:
-            target = best
-        ev(target)
-        return self._end_at_best(key, pts)
+        at(max(pts, key=pts.get))

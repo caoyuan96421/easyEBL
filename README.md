@@ -356,27 +356,23 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   one `SEMControl` setting confirmed by its readback (≈ 0.5 s on the S-3000) plus one image, and
   background reads are held meanwhile.  The SEM is switched to external scan once for the whole
   run (`ImagingEngine.hold_external_scan()`), not at every test image.
-  - **Focus**: one procedure, in WD from where it starts.  First **± 0.1 mm** with FOCUS F: evenly spaced images,
-    at most 2 focus steps apart (one blurs the test image by ≈ 2 pixels; 5 – 25 images).  A clear peak there (best / worst
-    ≥ 1.30, not at an end) is refined: the spacing around the sharpest halved down to the depth of focus,
-    then a parabola.  Otherwise **± 1 mm** in 0.1 mm steps with FOCUS C (21 images), then the first search again around the
-    sharpest.  At a low magnification, where 0.1 mm changes nothing, the sweep's own peak is taken.  No
-    peak within ± 1 mm: it fails.  FOCUS C changes by at most ≈ 0.1 mm of WD per setting, and when FOCUS F is too close
-    to an end of its range it is centred first, at the same WD.
-  - **Stigmation**, near the present value first: the start value and two steps of 64 counts either side.  A
-    **peak** there (the sharpest not at an end of the five) is refined; a **clear trend** (the sharpest at an end,
-    best / worst ≥ 1.10) is followed that way with doubling steps until the sharpness falls – the peak bracketed –
-    at most 16 steps from the start, then refined: the step halved down to 16 counts, its step, then a parabola.
-    ≈ 9 images per axis on the simulators.
+  - **The search**, the same for the focus and the stigmator: from the present setting outwards, to both sides in
+    turn with doubling steps – 0, −1, +1, −2, +2, −4, +4, … – until a peak is bracketed: a setting on each side of the
+    sharpest clearly less sharp.  A side already clearly worse is left while the other goes on.  Then settings halfway
+    between the sharpest and its neighbours, down to the tolerance, and a parabola through the best three.  No
+    peak within the limit: it fails.
+  - **Focus**: the limit is ± 1 mm of WD.  The first step is 2 focus steps (one blurs the test image by ≈ 2 pixels; ≈ 0.04 mm at
+    ×10k), at most 0.1 mm; from ≈ 0.1 mm on (more at a low magnification) the steps are equal, so that they cannot step over the
+    focus.  Peak: 1.5 × as sharp as each side.  Tolerance: the depth of focus.  FOCUS F does it as far as it
+    reaches (± 1.4 mm at WD 27 and 30 kV, ± 0.45 mm at WD 11); beyond, FOCUS C is moved, by ≈ 0.1 mm of WD per setting, one side after
+    the other.
+  - **Stigmation**: X, then Y, from 64 counts, at most 512 apart, over the whole range.  Peak: 1.1 × as sharp.
+    Tolerance: 16 counts, its step.
   - **Depth of focus**: the largest defocus whose blur 2·α·Δz stays below the larger of the live image's
     pixel and the diffraction-limited probe (0.61 λ / α, λ from the accelerating voltage; α the beam
     convergence, 5 mrad), turned into FOCUS F counts with the focus table (the WD calibration) – e.g.
     ≈ 48 counts for a 640-pixel image of a 100 µm field.  FOCUS F is not refined beyond it.
-  - **Stigmation**, when nothing is found near the present value: a full-range golden-section search on
-    X, then on Y, ending with a parabola.
-    It takes ≈ 9–10 steps per axis, ≈ 16 s for both with the default images.
-  - **Falling back to the start values:** a focus is kept when a peak was found, a stigmation only when it is
-    sharper than the start.  Otherwise the start values are set again, as they are on cancel, on an error, on a
+  - **Falling back to the start values:** a result is kept when a peak was found.  Otherwise the start values are set again, as they are on cancel, on an error, on a
     readback that disagrees, with no clear optimum (no structure), or with a peak at the end of
     the range.
   - **Progress** shows under the buttons, with *Cancel*, and the result goes to Messages.
@@ -837,8 +833,7 @@ new one).
   quarter of the depth of focus, at least 4 fine-focus steps.  After *focus tries at the chips' WD*
   (default 6) without that you are asked to focus by hand, and it goes on from there.
   **Use autofocus and auto stigmation** (on by default): these later focuses are made by auto focus
-  within ± 0.1 mm of WD only, then auto stigmation near the present values only – a flat sharpness is probed with
-  wider steps, at most 16 steps away.  When one finds no peak there, you are asked to focus by hand, with the reason, and the
+  within ± 0.3 mm of WD, then auto stigmation within ± 1024 counts.  When one finds no peak there, you are asked to focus by hand, with the reason, and the
   next one is automatic again.  *Focus by hand* in their window does the same.  Off: every focus by hand.  A WD0 already within the tolerance needs no Z move;
   no chip height: the calibration stays at WD0 and Z_cal.  After the image the stage goes back to
   Z_cal and the focus stays at `T`.  Back at the step's magnification one image of the calibration grid (1 µm
@@ -1011,7 +1006,7 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
 * **Exposure**: a whole GDS file on its chip (top cell, layers, offset of the GDS origin in CCS); choosing the
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
     Each top-level cell (the references placed by the top cell, array elements included) is one
-    field.  **Field placement** says where it lies on the cell: *Cell origin as lower left* (default, as BEAMER
+    field.  **Field placement** says where it lies on the cell: *Cell origin as lower left (BEAMER export)* (default, as BEAMER
     places its fields: the corner is counted with the size in the field size's name, for "500 µm" the centre is 250 µm
     right of and above the origin, although the field of view is a little larger), *Cell origin as center*, or
     *Bounding-box center as center*.  Schedules saved before this choice keep theirs.

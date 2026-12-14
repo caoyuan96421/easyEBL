@@ -274,8 +274,8 @@ class AdvancedDialog(QtWidgets.QDialog):
             self.tune[which] = (speed, px, info)
             lay.addWidget(g)
         note = QtWidgets.QLabel("Each search step is one setting confirmed by the SEM (≈ 0.5 s on the S-3000) "
-                                "plus one test image of the present scan field.  Auto focus takes ≈ 10–20 "
-                                "steps, ≈ 25 more when it has to sweep ±1 mm of WD; auto stigma ≈ 9–10 steps per axis.")
+                                "plus one test image of the present scan field.  Auto focus takes ≈ 15 steps "
+                                "near the focus, up to ≈ 35 from 1 mm of WD away; auto stigma ≈ 10 steps per axis.")
         note.setWordWrap(True)
         note.setStyleSheet("color:#9aa")
         lay.addWidget(note)
