@@ -215,6 +215,8 @@ class SimParams:
     # the beam's blur on the sample: ``beam_blur()`` → (σ_a, σ_b µm, angle rad) of an elliptical
     # Gaussian (defocus / astigmatism, e.g. from the simulated SEM's focus and stigmator; None: sharp)
     beam_blur: Callable | None = None
+    # vibrations of the sample along the deflection's X during a scan: ((Hz, µm zero to peak), …)
+    vibration: tuple = ()
 
 
 # --------------------------------------------------------------------- backend
@@ -490,7 +492,11 @@ class SimulatedBackend(DAQBackend):
         # video
         if n_ai == 0:
             return np.zeros((0, n))
-        sig = self._sample_at(pos[:, 0], pos[:, 1]) * p.video_gain_v
+        x = pos[:, 0]
+        if p.vibration:
+            t = (self._stream_pos + np.arange(n)) * dt
+            x = x + sum(a * np.sin(2 * np.pi * f * t) for f, a in p.vibration)
+        sig = self._sample_at(x, pos[:, 1]) * p.video_gain_v
         sig = np.where(blank_eff, 0.0, sig)
         if p.video_tau_s > 0:
             a = 1.0 - np.exp(-dt / p.video_tau_s)

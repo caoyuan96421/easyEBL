@@ -277,6 +277,14 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
 * **Auto gun align** runs the SEM's AGA the same way (no question first): our scan stops, the SEM has its scan
   until it answers `AGA ON`, then a live scan resumes (no Auto levels).  The column panel's *Auto gun
   alignment* button does the same in the main window.
+* **Tool → Analyze vibration pattern…**: the spectrum of the vibration along X (the fast scan) in the latest image, to
+  find mains interference or mechanical vibration.  Every line is cut into pieces of ≤ 1 ms; how far each is shifted
+  against the neighbouring lines, at its time from the scan's clock, gives the movement in nm up to a few hundred Hz.
+  Peaks at multiples of 50 / 60 Hz are named.  It needs sharp detail along X, a high magnification for nm movements, and
+  a longer image (slower scan, more lines) for a finer frequency resolution.  Near multiples of the line rate it is blind
+  (gray); the window says when mains falls there and which scan speeds show it.  An averaged image is replaced by one new
+  frame.  *Save CSV…* keeps the spectrum.  On the simulators, set `EASYEBL_SIM_VIBRATION` (e.g. `60:0.05`, Hz:µm) before
+  the start to have something to find.
 * **Corrected View** (toolbar): the image turned into the **chip's coordinates** (CCS: the chip's map in
   force – typed or measured by Global Align – and the field rotation, so markers look as in the GDS) or the
   **stage's** (STS: the field rotation of the field size's field calibration turned back, the stage mirror

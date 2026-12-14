@@ -560,3 +560,48 @@ def test_align_rotation_in_the_sem_window(qtbot, sem):
     assert LithoSettings.load(st.path).r_direction == -1
     st.set_position("Faraday cup", 0.0, 0.0)
     assert sem.align_rotation() is None and "not recorded" in sem.log.toPlainText()
+
+
+def test_analyze_vibration_pattern(qtbot, sem, tmp_path):
+    """Tool → Analyze vibration pattern: the simulated sample shakes at 60 Hz; found in the latest image."""
+    from easyebl.imaging.vibration import line_timing
+
+    w, eng = sem, sem.engine
+    menu = next(a.menu() for a in w.menuBar().actions() if a.text().replace("&", "") == "Tool")
+    assert [a.text().replace("&", "") for a in menu.actions()] == ["Analyze vibration pattern…"]
+    w.a_vibration.trigger()  # no image yet
+    d = w.vibration
+    qtbot.waitUntil(lambda: not d.busy, timeout=5000)
+    assert d.isVisible() and d.result is None and "no SEM image yet" in d.info.text()
+
+    backend = eng.handle.manager.backend
+    backend.params.vibration = ((60.0, 0.05),)
+    eng.update(nx=320, ny=240, dwell_s=6e-6, width_um=20.0)
+    eng.single()
+    qtbot.waitUntil(lambda: (f := eng.frames.latest_complete()) is not None and f.config.nx == 320, timeout=20000)
+    for bidirectional in (False, True):
+        eng.update(bidirectional=bidirectional)
+        eng.single()
+        qtbot.waitUntil(lambda: eng.frames.latest_complete().config.bidirectional is bidirectional, timeout=20000)
+        d.b_again.click()
+        qtbot.waitUntil(lambda: not d.busy, timeout=30000)
+        r = d.result
+        assert r is not None, d.info.text()
+        top = max(r.peaks, key=lambda p: p.amplitude_nm)
+        assert r.mains_hz == 60.0 and top.mains == 1 and top.amplitude_nm == pytest.approx(50.0, rel=0.2)
+        assert r.line_period_s == pytest.approx(line_timing(eng.config)[0] * (2 if bidirectional else 1))
+        assert "1 × 60 Hz" in d.table.item(0, 3).text()
+    d.c_log.setChecked(True)
+    path = d.save(str(tmp_path / "v.csv"))
+    text = open(path, encoding="utf-8-sig").read()
+    assert "frequency_hz" in text and "mains: 1 × 60 Hz" in text
+
+    # an averaged image: one new frame is taken, and the live scan goes on
+    eng.update(bidirectional=False)
+    eng.set_options(averaging=4)
+    eng.run()
+    qtbot.waitUntil(lambda: eng.frames.latest().frames_averaged > 1, timeout=30000)
+    d.b_again.click()
+    qtbot.waitUntil(lambda: not d.busy, timeout=30000)
+    assert d.result is not None and d.frame.frames_averaged == 1 and d.result.mains_hz == 60.0
+    qtbot.waitUntil(lambda: eng.state == EngineState.LIVE, timeout=10000)

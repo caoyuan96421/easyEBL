@@ -13,6 +13,7 @@ by :meth:`SystemBackend.status`; the others work without it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import threading
 
 from .config import SystemConfig
@@ -23,6 +24,19 @@ __all__ = ["SystemBackend", "ComponentStatus", "COMPONENTS", "couple_sim_stage",
 #: the image's x as on the S-3000, the beam axes turned 0.35° against the stage and the global field
 #: calibration 0.6 % off
 SIM_STAGE_TO_BEAM = ((-1.006 * 0.99998134, -1.006 * 0.00610863), (-1.006 * 0.00610863, 1.006 * 0.99998134))
+
+
+def sim_vibration() -> tuple:
+    """The simulated SEM's vibration, to try SEM → Tool → Analyze vibration pattern: ``EASYEBL_SIM_VIBRATION``,
+    e.g. ``60:0.05, 23:0.02`` (Hz:µm zero to peak); default none."""
+    out = []
+    for part in os.environ.get("EASYEBL_SIM_VIBRATION", "").split(","):
+        f, _, a = part.partition(":")
+        try:
+            out.append((float(f), float(a)))
+        except ValueError:
+            continue
+    return tuple(out)
 
 
 def couple_sim_stage(sim_backend, stage, stage_to_beam=SIM_STAGE_TO_BEAM, period_um: float = 120.0) -> None:
@@ -170,7 +184,8 @@ class SystemBackend:
                                    invert_y=bool(c.invert_y), swap_xy=bool(c.swap_xy))
             if c.simulated:
                 be = SimulatedBackend(cfg, SimParams(field_size_um=100.0, v_full_scale=cfg.full_scale_v,
-                                                     realtime=True, noise_sigma=0.05))
+                                                     realtime=True, noise_sigma=0.05,
+                                                     vibration=sim_vibration()))
             else:
                 be = create_backend(c.backend, cfg)
             # a missing / unplugged device is not fatal: the HAL connects as soon as it appears

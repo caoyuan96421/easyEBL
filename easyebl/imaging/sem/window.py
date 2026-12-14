@@ -190,6 +190,7 @@ class SEMWindow(QtWidgets.QMainWindow):
         ldock.setMaximumHeight(110)
 
         self._make_toolbar()
+        self._make_menu()
         self._make_status()
         self._make_shortcuts()
 
@@ -220,6 +221,62 @@ class SEMWindow(QtWidgets.QMainWindow):
         self._update_status()
 
     # ------------------------------------------------------------------- UI
+    def _make_menu(self) -> None:
+        """The Tool menu (in the program: in its menu bar while the SEM tab is shown)."""
+        m = self.menuBar().addMenu("&Tool")
+        self.a_vibration = m.addAction("Analyze &vibration pattern…")
+        self.a_vibration.setToolTip("the spectrum of the vibration along X (the fast scan) in the latest image: mains "
+                                    "interference, pumps, the building")
+        self.a_vibration.triggered.connect(lambda _=False: self.analyze_vibration())
+        self.vibration = None  # VibrationDialog
+
+    def analyze_vibration(self):
+        """Tool → Analyze vibration pattern: its window (one, not modal), analysing the latest image."""
+        from .vibration_dialog import VibrationDialog
+
+        if self.vibration is None:
+            self.vibration = VibrationDialog(self._vibration_frame, folder=lambda: self.save_settings.folder, parent=self)
+        d = self.vibration
+        d.show()
+        d.raise_()
+        d.analyze()
+        return d
+
+    def _vibration_frame(self, done) -> None:
+        """The image to analyse: the latest complete one, or the lines scanned so far when nothing complete has
+        the present settings.  An averaged image smears a vibration out: then one new frame."""
+        frames = self.engine.frames
+        last, full = frames.latest(), frames.latest_complete()
+        if last is None:
+            return done(None, "there is no SEM image yet – start a scan")
+        if full is not None and (full.config == last.config or last.rows_done < 64):
+            f, rows = full, None
+        else:
+            f, rows = last, None if last.complete else last.rows_done
+        if f.frames_averaged <= 1:
+            return done(f, rows)
+        if self.run_lock or (self.busy is not None and not self.busy.is_done):
+            return done(None, "the image is an average of several frames, and a new one cannot be taken now")
+        live = self.engine.state in (EngineState.LIVE, EngineState.STARTING)
+        self.notify("vibration: the image is averaged – taking one new frame")
+
+        def got(fut):
+            try:
+                fr, why = fut.result(), ""
+            except Exception as e:  # noqa: BLE001 - stopped, or the DAQ is busy
+                fr, why = None, f"no new frame: {e}"
+            if live and fr is not None:
+                try:
+                    self.engine.run()
+                except Exception:  # noqa: BLE001 - the image is there all the same
+                    pass
+            done(fr, None if fr is not None else why)
+
+        try:
+            self.engine.capture(frames=1).add_done_callback(got)
+        except Exception as e:  # noqa: BLE001
+            done(None, f"no new frame: {e}")
+
     def _make_toolbar(self):
         """SEM tools (icon, text under it): scan, capture, the field, our auto functions; the overlays,
         Advanced…."""
@@ -1377,6 +1434,8 @@ class SEMWindow(QtWidgets.QMainWindow):
         if self.align_run is not None:
             self.align_run.rig.cancel()
         self.cancel_pick()
+        if self.vibration is not None:
+            self.vibration.close()
         if self.recording:  # offer to save what was recorded
             self.stop_record()
         tuner = self.autotune

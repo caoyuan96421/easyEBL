@@ -1523,6 +1523,15 @@ Turns the stage's R about the recorded Stage Center until the Faraday cup is whe
 
 Toolbar: Run/Stop, Single, Capture, Record (arrow: 5 / 10 / 25 frames/s), Full FoV, A. F., A. Stig, A. G. A., Auto C/B, Align R, Crosshair, Scan line, Field inset, Corrected View, Advanced….
 
+Menu *Tool → Analyze vibration pattern…* (`SEMWindow.analyze_vibration`, `sem/vibration_dialog.py`, `imaging/vibration.py:analyze_frame`): X displacement only.
+
+- Image: the latest complete frame with the present settings, else the lines scanned so far (≥ 64), else the last complete one. Averaged: one new frame (`engine.capture`), then live again; refused while a schedule runs.
+- Method: pieces of ≤ 1 ms (≥ 16 px, ≥ 4 × smoothing); reference = Hann-weighted mean of the neighbouring lines (7 lines, more on fast scans) without the line itself, 3 rounds; minus the slow change from line to line; spectrum in blocks of ≤ 10 s; each peak fitted and subtracted before the next. Smoothing (1 / 2 / 4 / 8 px) and the amplitude correction (`gain`) come from a known ±0.5 px movement added to the image.
+- Blind (gray, NaN): response < 0.5, i.e. within about 0.13 × line rate of its multiples (0 included; less on fast scans). Upper limit ≈ half the piece rate (≈ 200–750 Hz). Two-way scans: the lines of one direction.
+- Peak: ≥ 4 × the noise around it. Doubtful: < 7 × (the first three mains harmonics: < 5 ×), < 0.02 px, or < 15 % of the strongest and not a mains harmonic.
+- Synthetic images: 0.5–50 nm within about 10 %, still images without clear peaks; not checked against a known vibration on the instrument.
+- Messages: `Not analyzed: the image shows only noise …`, `… too small: at least 64 complete lines of 32 pixels`, `… too little sharp detail along X for its noise`, `there is no SEM image yet – start a scan`.
+
 | Key | Action |
 |---|---|
 | F5 | Run / Freeze; while freezing: stop |
