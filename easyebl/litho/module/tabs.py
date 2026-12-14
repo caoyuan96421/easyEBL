@@ -1079,11 +1079,19 @@ class OpEditor(QtWidgets.QWidget):
             lay_ed.editingFinished.connect(lambda: self._set_layers(lay_ed.text()))
             f.addRow("Layers", lay_ed)
         f.addRow("Offset (GDS origin in CCS)", _pair(*op.offset, lambda p: self._set("offset", p)))
-        co = QtWidgets.QCheckBox("field centre = the cell's origin (else its bounding-box centre)")
-        co.setChecked(op.cell_origin)
-        co.toggled.connect(lambda on: self._set("cell_origin", bool(on)))
-        f.addRow(co)
         if op.path:
+            from ..schedule import FIELD_PLACEMENTS
+
+            fp = QtWidgets.QComboBox()
+            for mode, label in FIELD_PLACEMENTS.items():
+                fp.addItem(label, mode)
+            fp.setCurrentIndex(max(0, fp.findData(op.field_placement)))
+            fp.setToolTip("where the field lies on each cell.  Lower left: the cell's origin is the field's lower left "
+                          "corner, counted with the size in the field size's name (500 µm: the centre is 250 µm right "
+                          "of and above the origin), as BEAMER places its fields.")
+            fp.currentIndexChanged.connect(lambda _: self._set("field_placement", fp.currentData()))
+            self.field_placement = fp
+            f.addRow("Field placement", fp)
             self.order = QtWidgets.QComboBox()
             for mode, label in ORDERS.items():
                 self.order.addItem(label, mode)

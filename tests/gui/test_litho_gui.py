@@ -233,7 +233,7 @@ def test_the_stage_positions_are_drawn_and_follow_the_stage_tab(win, qtbot):
 
 def test_editor_types_chips_and_warnings(win, demo):
     gds = Schedule.load(demo["schedule"]).exposures[0].path
-    s = Schedule.from_ops([ColumnSetting(field_size="100 µm"), Exposure(chip="A", path=gds)], chips=[Chip("A", ORIGIN, _focus())])
+    s = Schedule.from_ops([ColumnSetting(field_size="100 µm"), Exposure(chip="A", path=gds, field_placement="bbox")], chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "beam_current", "exposure"]
     ws = win.validate()
@@ -731,6 +731,31 @@ def test_the_beam_current_map_is_saved_per_field_size_and_shown(win, qtbot):
     assert win.settings.current_map(fs) is None
 
 
+def test_the_field_placement_combo_box(win, tmp_path):
+    """Exposure editor: where the field lies on the cell; the plan's stage target and the info line follow."""
+    gdstk = pytest.importorskip("gdstk")
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    cell = lib.new_cell("Field_0001")
+    cell.add(gdstk.rectangle((40, 60), (60, 80)))
+    path = str(tmp_path / "small.gds")
+    lib.write_gds(path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path)],
+                          chips=[Chip("A", ORIGIN, _focus())])
+    win.set_schedule(s)
+    win.tab_schedule.select(3)
+    fp = win.tab_schedule.editor.field_placement
+    assert [fp.itemText(k) for k in range(fp.count())] == [
+        "Cell origin as lower left", "Cell origin as center", "Bounding-box center as center"]
+    want = {"lower_left": (125.0, 125.0), "centre": (0.0, 0.0), "bbox": (50.0, 70.0)}
+    for mode in ("lower_left", "centre", "bbox", "lower_left"):
+        fp.setCurrentIndex(fp.findData(mode))
+        assert s.exposures[0].field_placement == mode
+        win.replan()
+        assert win.plans[3].fields[0].centre_ccs == pytest.approx(want[mode])
+        assert win._field_centres(s.exposures[0]) == [pytest.approx(want[mode])]
+        assert ("125 µm right of and above the cell origin" in win._fields_info(s.exposures[0])) is (mode == "lower_left")
+
+
 def test_chip_focus_in_the_chip_editor(win, qtbot, demo):
     """A chip row opens the chip editor: Placement and Focus (Single height / Height map)."""
     assert win.open_schedule(demo["schedule"])
@@ -822,7 +847,7 @@ def test_every_gds_layer_is_drawn_gray(win, tmp_path):
     top.add(gdstk.rectangle((-200, -200), (-190, -190), layer=3))  # in the top cell itself
     path = str(tmp_path / "layers.gds")
     lib.write_gds(path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, layers=[(1, 0)])],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox", layers=[(1, 0)])],
                  chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.replan()
@@ -875,7 +900,7 @@ def test_simulate_write_leaves_only_the_unexposed_layers_gray(win, tmp_path, qtb
     path = str(tmp_path / "two_layers.gds")
     lib.write_gds(path)
     s = Schedule.from_ops([ColumnSetting(field_size="250 µm"),
-                           Exposure(chip="A", path=path, step_nm=500.0, layers=[1])],
+                           Exposure(chip="A", path=path, field_placement="bbox", step_nm=500.0, layers=[1])],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.replan()
@@ -907,7 +932,7 @@ def test_the_outlines_are_drawn_by_the_frame_buffer(win, tmp_path, qtbot):
     top.add(gdstk.Reference(c, (0, 0)))
     path = str(tmp_path / "fb.gds")
     lib.write_gds(path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox", step_nm=500.0)],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.replan()
@@ -968,7 +993,7 @@ def test_zoom_to_pattern_fits_what_is_written_and_the_markers(win, tmp_path):
     path = str(tmp_path / "zoom.gds")
     lib.write_gds(path)
     s = Schedule.from_ops([ColumnSetting(field_size="250 µm"),
-                           Exposure(chip="A", path=path, step_nm=500.0, global_align=True,
+                           Exposure(chip="A", path=path, field_placement="bbox", step_nm=500.0, global_align=True,
                                     global_markers=[(-60.0, 0.0), (0.0, -40.0)])],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
@@ -993,7 +1018,7 @@ def test_zoom_to_pattern_fits_what_is_written_and_the_markers(win, tmp_path):
 
 def test_the_toolbar_and_the_drawing_modes(win, tmp_path, qtbot):
     path = _dose_gds(tmp_path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox", step_nm=500.0)],
                  chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.tab_schedule.select(0)
@@ -1077,7 +1102,7 @@ def test_status_bar_chip_shapes_beam_time_and_exposing_progress(win, tmp_path):
     from easyebl.litho.schedule import format_duration
 
     path = _dose_gds(tmp_path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox", step_nm=500.0)],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.replan()
@@ -1121,7 +1146,7 @@ def test_a_large_gds_is_read_in_the_background(win, tmp_path, qtbot, monkeypatch
 
     monkeypatch.setattr(wmod, "BACKGROUND_GDS_BYTES", 1)
     path = _dose_gds(tmp_path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox", step_nm=500.0)],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     assert win.loading or win.library.is_loaded(path)
@@ -1141,7 +1166,7 @@ def test_simulate_write_plays_shape_by_shape_in_order(win, tmp_path, qtbot):
     from easyebl.litho.module.simulate import element_times, field_track
 
     path = _dose_gds(tmp_path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=500.0)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox", step_nm=500.0)],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.replan()
@@ -1223,7 +1248,7 @@ def test_a_large_pattern_plans_and_redraws_fast(win, tmp_path):
     top.add(gdstk.Reference(c, (0, 0)))
     path = str(tmp_path / "big.gds")
     lib.write_gds(path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, step_nm=20.0)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox", step_nm=20.0)],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.replan()  # the GDS read
@@ -1253,7 +1278,7 @@ def test_the_dose_is_read_from_the_datatypes_per_layer(win, tmp_path):
     """No dose setting: the editor shows the doses per layer; datatype 0 on a dose-encoded layer is
     dose 0 – a warning, drawn gray (the colour bar says so)."""
     path = _dose_gds(tmp_path, zero=True)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path)], chips=[Chip("A", ORIGIN, _focus())])
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox")], chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     i = s.operations.index(s.exposures[0])
     win.tab_schedule.select(i)
@@ -1705,7 +1730,7 @@ def test_litho_runs_on_the_simulated_backend(ui, qtbot, demo):
     gds = Schedule.load(demo["schedule"]).exposures[0].path
     x, y, z, wd = _program_setup(w, mag=900)
     s = Schedule.from_ops([ColumnSetting(preset="test", field_size="t"),
-                  Exposure(chip="A", path=gds, layers=[1], dose_uC_cm2=0.08, step_nm=500.0)],
+                  Exposure(chip="A", path=gds, field_placement="bbox", layers=[1], dose_uC_cm2=0.08, step_nm=500.0)],
                  chips=[Chip("A", (300.0, 400.0), ChipHeight("constant", wd, z_um=z))])  # 0.08 µC/cm² · (0.5 µm)² / 200 pA = 1 µs
     s[1].mode = "stored"
     s[2].mode, s[2].current_pa = "typed", 200.0  # the typed 200 pA
@@ -2093,7 +2118,7 @@ def test_choosing_or_reloading_a_gds_file_reads_it_again(win, tmp_path):
         lib.write_gds(path)
 
     write(2)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path)], chips=[Chip("A", ORIGIN, _focus())])
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox")], chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     i = s.operations.index(s.exposures[0])
     win.tab_schedule.select(i)
@@ -2128,7 +2153,7 @@ def test_the_selected_exposure_is_thicker_in_its_own_colour(win, tmp_path):
     from easyebl.litho.module.view import C_PATTERN, SEL_WIDTH
 
     path = _dose_gds(tmp_path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path)], chips=[Chip("A", ORIGIN, _focus())])
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, field_placement="bbox")], chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.tab_schedule.select(s.operations.index(s.exposures[0]))
     win.replan()
@@ -2160,7 +2185,7 @@ def test_measure_beam_current_step_dose_and_the_column_current(win, demo, qtbot)
     from easyebl.litho.schedule import BeamCurrentStep
 
     gds = Schedule.load(demo["schedule"]).exposures[0].path
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=gds, dose_uC_cm2=300.0, step_nm=20.0)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=gds, field_placement="bbox", dose_uC_cm2=300.0, step_nm=20.0)],
                  chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     assert [o.TYPE for o in win.schedule] == ["column", "beam_calibration", "beam_current", "exposure"]
@@ -2278,7 +2303,7 @@ def test_the_exposure_array(win, tmp_path, qtbot):
     path = str(tmp_path / "one.gds")
     lib.write_gds(path)
     s = Schedule.from_ops([ColumnSetting(field_size="250 µm"),
-                  Exposure(chip="A", path=path, dose_uC_cm2=300.0, step_nm=20.0)], chips=[Chip("A", ORIGIN, _focus())])
+                  Exposure(chip="A", path=path, field_placement="bbox", dose_uC_cm2=300.0, step_nm=20.0)], chips=[Chip("A", ORIGIN, _focus())])
     s[2].mode, s[2].current_pa = "typed", 100.0
     win.set_schedule(s)
     tab = win.tab_schedule

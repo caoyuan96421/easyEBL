@@ -2,6 +2,9 @@
 
 ## After 0.9.5
 
+- Lithography, Exposure: **Field placement** replaces the checkbox for the field centre. New Exposures take the cell's
+  origin as the lower left corner of the field (before: the field was centred on the cell's shapes, so a small pattern
+  moved the stage away from where it was aligned). Schedules saved before keep their placement.
 - Lithography, beam calibration: only the first focus on the grid is by hand. The later ones, at the chips' WD, use
   auto focus and auto stigmation near the present settings; you are asked when they fail, or after *Focus tries*
   rounds without success (before: the step failed). Switch: *Use autofocus and auto stigmation* in the step's

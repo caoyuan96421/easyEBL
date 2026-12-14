@@ -160,14 +160,14 @@ def test_field_map_chain_and_beam_calibration():
 # ====================================================================== schedule model
 def test_exposure_fields_centres_and_offset(frac_gds):
     lib = PatternLibrary()
-    e = Exposure(chip="c", path=frac_gds, offset=(1000.0, 0.0))
+    e = Exposure(chip="c", path=frac_gds, field_placement="bbox", offset=(1000.0, 0.0))
     f = exposure_fields(e, lib)
     assert [x.cell for x in f] == ["F1", "F2", "F2"]
     assert [x.centre_gds for x in f] == [(0.0, 0.0), (120.0, 0.0), (220.0, 0.0)]  # bounding-box centres
     assert f[1].centre_ccs == (1120.0, 0.0)
     pat = lib.get(f[1].spec(e))  # FCS: centred on the field centre
     assert pat.bbox == pytest.approx((-20.0, -40.0, 20.0, 40.0))
-    e.cell_origin = True
+    e.field_placement = "centre"
     f = exposure_fields(e, lib)
     assert [x.centre_gds for x in f] == [(0.0, 0.0), (100.0, -40.0), (200.0, -40.0)]  # the cells' origins
     assert lib.get(f[1].spec(e)).bbox == pytest.approx((0.0, 0.0, 40.0, 80.0))
@@ -178,9 +178,53 @@ def test_exposure_fields_centres_and_offset(frac_gds):
     assert a.alignment_only and only.centre_ccs == (20.0, 20.0)
 
 
+def test_the_cell_origin_is_the_fields_lower_left_corner(tmp_path):
+    """As BEAMER places its fields: a 500 µm field's centre is 250 µm right of and above the cell's origin,
+    wherever its shapes are and whatever the field of view; turned with a turned cell."""
+    from easyebl.litho.schedule import nominal_field_um
+
+    assert [nominal_field_um(n, 557.0) for n in ("500 µm", "3000 um", "0.5 mm ×250", "A 62.5µm", "wide", "")] == [
+        500.0, 3000.0, 500.0, 62.5, 557.0, 557.0]
+    gdstk = pytest.importorskip("gdstk")
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    f1 = lib.new_cell("Field_0001")
+    f1.add(gdstk.rectangle((443, 443), (457, 457), layer=2))  # small, in a corner of its field
+    top = lib.new_cell("Field_Root")
+    top.add(gdstk.Reference(f1, (-250, -250)), gdstk.Reference(f1, (1000, 0), rotation=math.pi / 2))
+    path = str(tmp_path / "beamer.gds")
+    lib.write_gds(path)
+    e = Exposure(chip="C", path=path, offset=(10.0, 0.0))
+    assert e.field_placement == "lower_left"
+    f = exposure_fields(e, None, 500.0)
+    assert np.allclose([x.centre_ccs for x in f], [(10.0, 0.0), (760.0, 250.0)])
+    with pytest.raises(ScheduleError, match="field size"):
+        exposure_fields(e)
+    with pytest.raises(ScheduleError, match="placement"):
+        Exposure(field_placement="corner")
+    # the markers around the chip's centre are in that field: aligned and written at one stage position
+    e = Exposure(chip="C", path=path, global_align=True, global_markers=[(-200, -200), (200, -200), (-200, 200)])
+    top.remove(*top.references[1:])
+    lib.write_gds(path)
+    s = _schedule(e, fs="500 µm", chips=[Chip("C", ORIGIN, ChipHeight("constant", 15.0, z_um=Z_CAL))])
+    hw = SimulatedHardware(_rot(-1.0), pivot=ORIGIN, start=ORIGIN, magnification=180)  # the view: 556 µm
+    kw = _calibrated(mag=180, fs="500 µm")
+    kw["field_sizes"] = [FieldSize("500 µm", 180, 15.0)]
+    r = ScheduleRunner(s, hw, **kw)
+    assert r.run(N_FIXED) == "done" and len(hw.exposures) == 1
+    assert [c[1:3] for c in hw.calls if c[0] == "move"] == [ORIGIN, (CUP.x, CUP.y)]  # the field, then parked
+    p = plan(s, 100_000.0, S3000_AXES, field_sizes=kw["field_sizes"])[N_FIXED]
+    assert p.nominal_um == 500.0 and p.fields[0].target == pytest.approx(ORIGIN)
+    # files: the choice kept; one from before it: the checkbox it had
+    d = e.to_dict()
+    assert Exposure.from_dict(d).field_placement == "lower_left" and "cell_origin" not in d
+    del d["field_placement"]
+    assert Exposure.from_dict(dict(d, cell_origin=False)).field_placement == "bbox"
+    assert Exposure.from_dict(dict(d, cell_origin=True)).field_placement == "centre"
+
+
 def test_marker_assignment(frac_gds):
     lib = PatternLibrary()
-    e = Exposure(chip="c", path=frac_gds, global_align=True, global_markers=[(110.0, -30.0), (130.0, 30.0)],
+    e = Exposure(chip="c", path=frac_gds, field_placement="bbox", global_align=True, global_markers=[(110.0, -30.0), (130.0, 30.0)],
                  local_align=True, local_markers=[(-40.0, 40.0), (115.0, 0.0), (240.0, 0.0), (500.0, 0.0),
                                                   (210.0, 5.0)])
     f = exposure_fields(e, lib)
@@ -205,7 +249,7 @@ def test_marker_assignment(frac_gds):
     assert a.global_field is None and a.errors and "do not fit in one field" in a.errors[0]
     e.global_markers = [(0.0, 0.0)]
     assert any("2–4 markers" in x for x in assign_markers(f, e, 100.0).warnings)
-    e2 = Exposure(chip="c", path=frac_gds, local_align=True, local_markers=[(0.0, 0.0)])
+    e2 = Exposure(chip="c", path=frac_gds, field_placement="bbox", local_align=True, local_markers=[(0.0, 0.0)])
     a = assign_markers(f, e2, 100.0)
     assert a.global_field is None and any("2 field(s) without a Local marker" in x for x in a.warnings)
 
@@ -307,7 +351,7 @@ def test_schedule_chips_roundtrip_and_errors(tmp_path, frac_gds):
     assert c.name == "Chip 1" and s.unique_chip_name() == "Chip 2"
     with pytest.raises(ScheduleError):
         s.add_chip("Chip 1")
-    s.add(Exposure(chip="Chip 1", path=frac_gds, layers=[(1, 0)], offset=(5.0, -5.0), global_align=True,
+    s.add(Exposure(chip="Chip 1", path=frac_gds, field_placement="bbox", layers=[(1, 0)], offset=(5.0, -5.0), global_align=True,
                    global_markers=[(-10.0, -10.0), (10.0, 10.0)], local_align=True, local_markers=[(120.0, 0.0)],
                    align_tolerance_um=0.2))
     s.rename_chip("Chip 1", "A")
@@ -378,8 +422,8 @@ def test_field_sizes_and_the_magnification():
 
 def test_plan_fields_targets_and_warnings(frac_gds):
     s = _schedule(chips=[Chip("A", ORIGIN)])
-    s.add(Exposure(chip="A", path=frac_gds),
-          Exposure(chip="A", path=frac_gds, offset=(0.0, 0.0), global_align=True,
+    s.add(Exposure(chip="A", path=frac_gds, field_placement="bbox"),
+          Exposure(chip="A", path=frac_gds, field_placement="bbox", offset=(0.0, 0.0), global_align=True,
                    global_markers=[(-30.0, -30.0), (30.0, 30.0)]))
     ps = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), field_sizes=SIZES)
     p = ps[3]
@@ -419,9 +463,9 @@ def test_plan_fields_targets_and_warnings(frac_gds):
 
 def test_plan_calibrations_by_field_size(frac_gds):
     # three Field settings: 100 µm, 100 µm with another beam preset, 50 µm – each with a chip
-    s = _focused(_schedule(Exposure(chip="A", path=frac_gds), ColumnSetting(preset="other", field_size="100 µm"),
-                           Exposure(chip="B", path=frac_gds), ColumnSetting(field_size="50 µm"),
-                           Exposure(chip="C", path=frac_gds), chips=[Chip("A", ORIGIN)]))
+    s = _focused(_schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), ColumnSetting(preset="other", field_size="100 µm"),
+                           Exposure(chip="B", path=frac_gds, field_placement="bbox"), ColumnSetting(field_size="50 µm"),
+                           Exposure(chip="C", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)]))
     assert [len(f.chips) for f in s.fields] == [1, 1, 1] and [type(o) for o in s].count(ColumnSetting) == 3
     assert s.field_of(7).field_size == "100 µm" and s.field_of("C").field_size == "50 µm"
     assert s.run_start(5) == 4 and s.run_start(7) == 7
@@ -523,7 +567,7 @@ def test_global_align_holds_for_later_exposures_of_the_chip(demo):
     gds = Schedule.load(demo["schedule"]).exposures[0].path
     chip = Chip("C", ORIGIN)
     s = _schedule(Exposure(chip="C", global_align=True, global_markers=[(-MARK, -MARK), (MARK, MARK)]),
-                  Exposure(chip="C", path=gds, layers=[1]), fs="250 µm", chips=[chip])
+                  Exposure(chip="C", path=gds, field_placement="bbox", layers=[1]), fs="250 µm", chips=[chip])
     hw = SimulatedHardware(_rot(0.3), **DEMO_HW)
     events = []
     kw = _calibrated(mag=500, fs="250 µm")
@@ -579,7 +623,7 @@ def test_global_align_is_confirmed_by_a_second_pass(demo):
 
 
 def test_runner_out_of_field_abort_errors_and_stage_check(frac_gds):
-    s = _schedule(Exposure(chip="A", path=frac_gds), fs="50 µm", chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), fs="50 µm", chips=[Chip("A", ORIGIN)])
     e = s[N_FIXED]
 
     def runner(hw, **kw):  # after the fixed steps, calibrated (nominal) at the field size
@@ -756,7 +800,7 @@ def _height_schedule(wds, mode="constant", auto=False):
         h = ChipHeight("constant", wd_mm=wds[0], z_um=Z_CAL)
     else:
         h = ChipHeight("map", points=[(0, 0, wds[0]), (100, 0, wds[1]), (0, 100, wds[2])], z_um=Z_CAL)
-    s = _schedule(Exposure(chip="A", path="x.gds"), chips=[Chip("A", ORIGIN, height=h)])
+    s = _schedule(Exposure(chip="A", path="x.gds", field_placement="bbox"), chips=[Chip("A", ORIGIN, height=h)])
     s[1].config = BeamCalConfig(pixels=1000, auto_focus=auto)
     return s
 
@@ -1127,7 +1171,7 @@ def test_the_fixed_first_steps(tmp_path):
 
 def test_the_focus_follows_each_chip_and_z_stays(frac_gds):
     m = ChipHeight("map", points=[(0, 0, 15.1), (100, 0, 15.11), (0, 100, 15.09)], z_um=15000.0)
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN, height=m)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN, height=m)])
     ps = plan(s, 100_000.0, S3000_AXES, library=PatternLibrary(), positions=POS, field_sizes=SIZES)
     assert [f.wd for f in ps[3].fields] == pytest.approx([15.1, 15.112, 15.122])
     hw = SimulatedHardware(start=ORIGIN)
@@ -1164,7 +1208,7 @@ def test_the_focus_follows_each_chip_and_z_stays(frac_gds):
 
 
 def test_the_field_size_and_run_from_k(frac_gds):
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     s.chips[0].height = ChipHeight("constant", 15.2, z_um=Z_CAL)  # (not the nominal 15 mm)
     log = []
 
@@ -1201,7 +1245,7 @@ def test_the_field_size_and_run_from_k(frac_gds):
     assert r.states == ["done", "done", "done", "done"]
     # a second Field setting (the same field size, another beam; its Beam calibration skipped: the stored one)
     s.add(ColumnSetting(preset="default", field_size="100 µm"), BeamCalibrationStep(mode="stored"),
-          BeamCurrentStep(mode="typed", current_pa=50.0), Exposure(chip="B", path=frac_gds))
+          BeamCurrentStep(mode="typed", current_pa=50.0), Exposure(chip="B", path=frac_gds, field_placement="bbox"))
     _focused(s)
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(s, hw, **_calibrated())
@@ -1214,7 +1258,7 @@ def test_the_field_size_and_run_from_k(frac_gds):
 
 
 def test_a_run_starts_with_the_sem_running_and_parks_only_when_done(frac_gds):
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     hw = SimulatedHardware(start=ORIGIN)
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done"
     assert hw.calls[0] == ("prepare",) and hw.calls[-1] == ("move", 3000.0, 1000.0, 15000.0)  # at the Faraday cup
@@ -1233,7 +1277,7 @@ def test_a_run_starts_with_the_sem_running_and_parks_only_when_done(frac_gds):
 
 
 def _frac_run(frac_gds, **hw_kw):
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     hw = SimulatedHardware(start=ORIGIN, **hw_kw)
     logs = []
     r = ScheduleRunner(s, hw, on_event=lambda kind, d: logs.append(d.get("text", d.get("message", "")))
@@ -1328,7 +1372,7 @@ def test_an_uncertain_link_pauses_the_run_and_retry_resyncs(frac_gds):
                 raise RuntimeError("ConnectionUncertain: no response to '#00R3'")
             super().move_stage(x, y, z)
 
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     hw = _Stalls(start=ORIGIN)
     hw.error_answers = ["retry"]
     assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done"
@@ -1370,7 +1414,7 @@ def test_global_align_in_a_dummy_field_0(demo):
     Exposure cannot run."""
     gds = Schedule.load(demo["schedule"]).exposures[0].path
     chip = Chip("C", ORIGIN)
-    e = Exposure(chip="C", path=gds, layers=[1], global_align=True, global_markers=[(-200.0, -200.0), (-160.0, -160.0)])
+    e = Exposure(chip="C", path=gds, field_placement="bbox", layers=[1], global_align=True, global_markers=[(-200.0, -200.0), (-160.0, -160.0)])
     s = _schedule(e, fs="250 µm", chips=[chip])
     hw = SimulatedHardware(_rot(0.3), **DEMO_HW)
     events = []
@@ -1390,7 +1434,7 @@ def test_global_align_in_a_dummy_field_0(demo):
 def test_local_markers_cover_as_many_fields_as_possible(frac_gds):
     """Nearest-centre alone would give F1 both markers; the assignment covers both fields."""
     lib = PatternLibrary()
-    e = Exposure(chip="c", path=frac_gds, local_align=True, local_markers=[(50.0, 0.0), (10.0, 0.0)])
+    e = Exposure(chip="c", path=frac_gds, field_placement="bbox", local_align=True, local_markers=[(50.0, 0.0), (10.0, 0.0)])
     f = exposure_fields(e, lib)
     a = assign_markers(f, e, 200.0)  # ±100 µm: (50, 0) is in F1 and F2 #2, (10, 0) only in F1
     assert a.marker_field == [1, 0] and a.local == {0: (10.0, 0.0), 1: (50.0, 0.0)}
@@ -1431,7 +1475,7 @@ def test_exposure_array(frac_gds):
     from easyebl.litho.schedule import CLIP_MARGIN_UM, exposure_fields, field_pattern
 
     lib = PatternLibrary()
-    e = Exposure(chip="A", path=frac_gds, layers=[1], array=True, array_n=(3, 2), array_pitch=(30.0, -20.0),
+    e = Exposure(chip="A", path=frac_gds, field_placement="bbox", layers=[1], array=True, array_n=(3, 2), array_pitch=(30.0, -20.0),
                  array_dose_step=0.25)
     cps = e.array_copies()
     assert [c[:2] for c in cps] == [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]  # X fastest
@@ -1444,10 +1488,10 @@ def test_exposure_array(frac_gds):
     assert (back.array, back.array_n, back.array_pitch, back.array_dose_step, back.array_same_field) == (
         True, (3, 2), (30.0, -20.0), 0.25, True)
     with pytest.raises(ScheduleError, match="below 0"):
-        Exposure(chip="A", path=frac_gds, array=True, array_n=(3, 1), array_dose_step=-0.6)
+        Exposure(chip="A", path=frac_gds, field_placement="bbox", array=True, array_n=(3, 1), array_dose_step=-0.6)
 
     # in the same field: every field holds the copies, cut at the field's edge
-    plain = exposure_fields(Exposure(chip="A", path=frac_gds, layers=[1]), lib)
+    plain = exposure_fields(Exposure(chip="A", path=frac_gds, field_placement="bbox", layers=[1]), lib)
     flds = exposure_fields(e, lib)
     assert [f.name for f in flds] == [f.name for f in plain] and all(f.clip for f in flds)
     f1 = flds[[f.name for f in flds].index("F1 #1")]  # an 80 µm square at the field's centre
@@ -1562,7 +1606,7 @@ def test_a_field_size_sets_the_scan_rotation():
 def test_runner_reports_its_calculations_and_abort_stops_a_compile(frac_gds):
     """Reading the GDS, preparing and compiling each field: "busy" events (the progress dialog), each
     closed by "idle"; Abort during a compile stops it before anything is written."""
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     events = []
     hw = SimulatedHardware(start=ORIGIN)
     hw.compile_jobs = True
@@ -1591,7 +1635,7 @@ def test_runner_reports_its_calculations_and_abort_stops_a_compile(frac_gds):
 def test_an_exposure_moves_the_stage_to_the_field_sizes_z_with_a_notice(frac_gds):
     """The stage Z off the field size's Z when an Exposure starts: moved there (X / Y stay), a notice
     for the user, and the Exposure written – not an error."""
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     hw = SimulatedHardware(start=ORIGIN)
     events = []
 
@@ -1612,7 +1656,7 @@ def test_an_exposure_moves_the_stage_to_the_field_sizes_z_with_a_notice(frac_gds
 def test_a_failed_beam_calibration_may_fall_back_to_off(frac_gds):
     """Measure fails (no grid at the calibration sample): Retry / Use Off (identity) / Abort; Use Off goes
     on with the identity (this run only), Abort fails the run."""
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     s[1].mode, s[1].config = "measure", BeamCalConfig(pixels=600)
     stored = BeamCalibration(sx=1.01, condition=Condition(1000.0, None, 15.0, "100 µm"))
     hw = SimulatedHardware(start=ORIGIN)  # no grid there: the fit fails
@@ -1628,7 +1672,7 @@ def test_a_failed_beam_calibration_may_fall_back_to_off(frac_gds):
 
 
 def test_use_stored_without_one_stops_the_run_before_it_starts(frac_gds):
-    s = _schedule(Exposure(chip="A", path=frac_gds), chips=[Chip("A", ORIGIN)])
+    s = _schedule(Exposure(chip="A", path=frac_gds, field_placement="bbox"), chips=[Chip("A", ORIGIN)])
     s[1].mode = "stored"
     kw = _calibrated()
     ps = plan(s, 1e5, positions=POS, field_sizes=SIZES, calibration=kw["calibration"], beamcals=[])

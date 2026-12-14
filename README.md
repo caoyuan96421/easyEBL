@@ -1003,7 +1003,10 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
 * **Exposure**: a whole GDS file on its chip (top cell, layers, offset of the GDS origin in CCS); choosing the
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
     Each top-level cell (the references placed by the top cell, array elements included) is one
-    field; its centre is the cell's bounding-box centre, or (checkbox) the cell's origin.
+    field.  **Field placement** says where it lies on the cell: *Cell origin as lower left* (default, as BEAMER
+    places its fields: the corner is counted with the size in the field size's name, for "500 µm" the centre is 250 µm
+    right of and above the origin, although the field of view is a little larger), *Cell origin as center*, or
+    *Bounding-box center as center*.  Schedules saved before this choice keep theirs.
     **Writing order** (combo box, the shapes in each field): *Serpentine* (default – rows of the
     typical shape's height, back and forth, from the end nearer the field centre: one sweep across the
     field, about 1.5 s for 4.8 million shapes; best for dense arrays), *Least travel* (from the field

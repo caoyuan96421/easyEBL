@@ -1917,11 +1917,11 @@ class ScheduleRunner:
         lib = self.library
         reading = (op.path and not op.alignment_only and lib is not None and hasattr(lib, "is_loaded")
                    and not lib.is_loaded(op.path))
+        field_um = self.field if self.field is not None else float(self.hw.field_um())
         with (self._busy_with(f"Reading {os.path.basename(op.path)}") if reading else contextlib.nullcontext()):
-            flds = exposure_fields(op, lib)
+            flds = exposure_fields(op, lib, self.schedule.nominal_field_um(op, field_um))
         if not flds:
             raise ScheduleError("the Exposure has no fields")
-        field_um = self.field if self.field is not None else float(self.hw.field_um())
         asg = assign_markers(flds, op, field_um)
         flds = asg.fields
         for w in asg.warnings:

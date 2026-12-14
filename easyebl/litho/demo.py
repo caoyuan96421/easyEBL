@@ -99,13 +99,15 @@ def make_demo_files(folder: str) -> dict:
 
     s = Schedule.from_ops(fixed() + [
         Exposure(chip="Demo chip", path=gds, layers=[1], dose_uC_cm2=300.0, step_nm=20.0,
+                 field_placement="bbox",
                  global_align=True, global_markers=[(-MARK, -MARK), (MARK, MARK)],
                  local_align=True, local_markers=demo_local_markers(), view_um=10.0)],
         name="multifield demo", chips=[chip()])
     s.save(os.path.join(folder, "multifield_demo.ebls.json"))
 
     d = Schedule.from_ops(fixed(mode="typed", current_pa=100.0) + [
-        Exposure(label="no alignment", chip="Demo chip", path=gds, layers=[1], dose_uC_cm2=300.0),
+        Exposure(label="no alignment", chip="Demo chip", path=gds, layers=[1], dose_uC_cm2=300.0,
+                 field_placement="bbox"),
         Exposure(label="align only", chip="Demo chip", global_align=True,
                  global_markers=[(-MARK, -MARK), (MARK, MARK)])],
         name="dummy demo", chips=[chip()])

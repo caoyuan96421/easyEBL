@@ -408,7 +408,7 @@ Between runs: blanked lead at the old point → jump → blanked settle at the n
 - Dose per layer over the **whole file**: every shape of the layer has datatype 0 → factor 1; any other datatype present → every shape factor = datatype / 1000, datatype 0 → factor 0 (not written, warning). One stray non-zero datatype re-interprets the whole layer.
 - `layers`: null = all; else layer numbers and / or [layer, datatype]. Editor syntax `1/0, 2`; bad input: `layers: e.g. 1/0, 2 (layer/datatype, or a layer number)`.
 - Fields (`find_fields`, source `auto`): a single (or named) top cell with references → one field per reference placement, array elements included, named `{cell} #{k}`; shapes drawn directly in that top cell are **not written** (gray on the plot). Otherwise every top cell is one field. Cells empty on the selected layers are dropped.
-- Field centre = bounding-box centre of the cell's *selected layers*, or the cell's origin (`cell_origin`). Changing the layers can move the centre.
+- Field centre (`field_placement`): `lower_left` (default) = placement · (s/2, s/2), s the nominal size: the number in the field size's name (`nominal_field_um`: "500 µm", "0.5 mm"), else the field of view; `centre` = the cell's origin; `bbox` = bounding-box centre of the cell's *selected layers* (changing the layers can move it). Files without the key: `cell_origin` true → `centre`, else `bbox`.
 - No fracturing: a cell larger than the field → "pattern outside the field of view".
 - Array: copy (i, j) at (i·dx, j·dy), dose factor `1 + (j·nx + i)·Δ`, X fastest; `array_centered` shifts all by −(n − 1)·pitch / 2. `array_same_field` true: all copies in the original field, shapes **clipped without a warning** at ±(field/2 − 0.001 µm) in XCS (`CLIP_MARGIN_UM`); false: one field per copy, `{field} [i,j]`.
 
@@ -593,7 +593,7 @@ Exposure (`"type": "exposure"`):
 | `top` | str | "" | "" = the only top cell |
 | `layers` | null / [int or [int, int]] | null | null = all |
 | `offset` | [x, y] µm | [0, 0] | GDS origin in CCS |
-| `cell_origin` | bool | false | field centre = cell origin |
+| `field_placement` | str | "lower_left" | `lower_left`, `centre`, `bbox` (a file without it: `bbox`, or `centre` with `cell_origin` true) |
 | `dose_uC_cm2` | float > 0 | 300.0 | |
 | `step_nm` | float > 0 | 20.0 | nominal |
 | `order` | str | "serpentine" | `ORDERS` |

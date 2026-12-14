@@ -52,7 +52,7 @@ from .geometry import Dot, Pattern, Polyline, Shapes, as_shapes, clip_pattern, r
 from .height import ChipHeight
 
 __all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "BEAMCAL_MODES", "CURRENT_MODES", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
-           "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "field_name_order", "ScheduleSettings", "Schedule",
+           "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "FIELD_PLACEMENTS", "nominal_field_um", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
            "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration",
            "exposure_dose_factors", "written_dose_factors", "written_counts", "written_point", "step_problem", "field_pattern",
@@ -526,6 +526,22 @@ class BeamCurrentStep(Operation):
                 + (f" (reference {self.current_pa:g} pA)" if self.current_pa else ""))
 
 
+#: where a field lies on its cell (Exposure.field_placement) -> the editor's text
+FIELD_PLACEMENTS = {
+    "lower_left": "Cell origin as lower left",
+    "centre": "Cell origin as center",
+    "bbox": "Bounding-box center as center",
+}
+
+
+def nominal_field_um(name: str, fov_um: float | None = None) -> float | None:
+    """The size a field size is meant for, from its *name* ("500 µm" → 500): what the pattern is fractured
+    into.  The column's field of view is a little larger (*fov_um*: taken for a name without a size)."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(µm|μm|um|mm)\b", str(name or ""), re.I)
+    v = float(m.group(1)) * (1000.0 if m.group(2).lower() == "mm" else 1.0) if m else 0.0
+    return v if v > 0 else fov_um
+
+
 @dataclass
 class Exposure(Operation):
     TYPE: ClassVar[str] = "exposure"
@@ -535,7 +551,9 @@ class Exposure(Operation):
     top: str = ""  # the top cell placing the fields ("": the only top-level cell)
     layers: list | None = None  # [(layer, datatype)] or [layer]; None: all  (the dose: the datatype, per layer)
     offset: tuple = (0.0, 0.0)  # GDS origin in CCS
-    cell_origin: bool = False  # field centre = the cell's origin (else its bounding-box centre)
+    #: the field on its cell (FIELD_PLACEMENTS): the cell's origin is the lower left corner of the (nominal)
+    #: field, or its centre; or the field is centred on the bounding box of the cell's shapes
+    field_placement: str = "lower_left"
     dose_uC_cm2: float = 300.0  # area dose (× the GDS dose factor); dwell = dose · step² / beam current
     step_nm: float = 20.0  # point spacing (area fill and lines)
     order: str = "serpentine"  # the shapes' writing order in each field (writer.ORDERS)
@@ -568,6 +586,8 @@ class Exposure(Operation):
         self.global_markers = [_xy(m) for m in self.global_markers]
         self.local_markers = [_xy(m) for m in self.local_markers]
         self.layers = _layers_from(self.layers)
+        if self.field_placement not in FIELD_PLACEMENTS:
+            raise ScheduleError(f"the field placement must be one of {', '.join(FIELD_PLACEMENTS)}")
         from .writer import order_mode
 
         try:
@@ -636,6 +656,9 @@ class Exposure(Operation):
         path = d.get("path", "")
         if base_dir and path and not os.path.isabs(path):
             d["path"] = os.path.normpath(os.path.join(base_dir, path))
+        if "field_placement" not in d:  # saved before: the checkbox "field centre = the cell's origin"
+            d["field_placement"] = "centre" if d.get("cell_origin") else "bbox"
+        d.pop("cell_origin", None)
         return super().from_dict(d, base_dir)
 
 
@@ -786,11 +809,12 @@ class FieldDef:
         return bool(abs(ccs[0] - self.centre_ccs[0]) <= h and abs(ccs[1] - self.centre_ccs[1]) <= h)
 
 
-def exposure_fields(exp: Exposure, library: PatternLibrary | None = None) -> list:
+def exposure_fields(exp: Exposure, library: PatternLibrary | None = None, size_um: float | None = None) -> list:
     """The non-empty fields of *exp* in file order (an alignment-only Exposure: one empty field
     at the centroid of its Global Align markers).  An array in the field: each field holds the
     copies (cut at its edge: :func:`field_pattern`); an array of fields: one field per copy and
-    field, ``"name [i,j]"``, copy by copy."""
+    field, ``"name [i,j]"``, copy by copy.  *size_um*: the nominal field (:meth:`Schedule.nominal_field_um`),
+    needed when the cells' origins are the fields' lower left corners."""
     from .fracture import ImportOptions, find_fields
 
     library = library or PatternLibrary()
@@ -807,7 +831,14 @@ def exposure_fields(exp: Exposure, library: PatternLibrary | None = None) -> lis
         exp.path, ImportOptions(source="auto", top=exp.top or None, layers=exp.layers), library))
     out = []
     for f in raw:
-        c = tuple(map(float, f.placement.offset)) if exp.cell_origin else f.center
+        if exp.field_placement == "bbox":
+            c = f.center
+        elif exp.field_placement == "centre":
+            c = tuple(map(float, f.placement.offset))
+        elif size_um is None:
+            raise ScheduleError("the cell origin as the field's lower left needs the field size")
+        else:  # (turned with the cell)
+            c = tuple(map(float, np.ravel(f.placement.apply(np.array([[size_um / 2.0, size_um / 2.0]])))))
         out.append(FieldDef(f.name, f.cell, f.placement, f.bbox, c, (c[0] + ox, c[1] + oy), f.n_elements, f.path))
     if not exp.array:
         return out
@@ -1115,6 +1146,11 @@ class Schedule:
         """Every chip, Field setting by Field setting."""
         return [c for f in self.fields for c in f.chips]
 
+    def nominal_field_um(self, op, fov_um: float | None = None) -> float | None:
+        """The nominal field size of *op*'s Field setting (:func:`nominal_field_um`)."""
+        f = self.field_of(op)
+        return nominal_field_um(f.field_size if f is not None else "", fov_um)
+
     def field_of(self, x) -> FieldSetting | None:
         """The Field setting of step index *x*, of an operation, or of the chip named *x*."""
         if isinstance(x, int):
@@ -1319,7 +1355,7 @@ def written_dose_factors(pattern) -> set:
 def exposure_dose_factors(op, library, flds=None) -> set:
     """The dose factors (> 0) of the areas and lines *op* writes (every field; *flds*: its fields)."""
     out = set()
-    for f in (flds if flds is not None else exposure_fields(op, library)):
+    for f in (flds if flds is not None else exposure_fields(op, library, 0.0)):  # (wherever they lie)
         if not f.path:
             continue
         out.update(written_dose_factors(field_pattern(f, op, library)))
@@ -1380,6 +1416,7 @@ class StepPlan:
     index: int
     field_um: float
     current_pa: float | None  # the typed current in force (pA; 0: none – or *measured*)
+    nominal_um: float | None = None  # the nominal field size of its Field setting (nominal_field_um)
     warnings: list = field(default_factory=list)
     errors: list = field(default_factory=list)  # the step cannot run (also in *warnings*, "ERROR: …")
     fields: list = field(default_factory=list)  # [FieldPlan] of an Exposure, in writing order
@@ -1591,7 +1628,8 @@ def _plan_exposure(sp: StepPlan, op: Exposure, schedule: Schedule, chips: dict, 
     sp.chip = g
     if chip.height.problem():
         sp.warnings.append(f"chip {chip.name}: {chip.height.problem()}")
-    flds = exposure_fields(op, library)
+    sp.nominal_um = schedule.nominal_field_um(op, field_um)
+    flds = exposure_fields(op, library, sp.nominal_um)
     if not flds:
         sp.warnings.append("no fields: the GDS has no non-empty top-level cells" if op.path
                            else "alignment only, but no markers")

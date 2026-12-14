@@ -308,7 +308,7 @@ def _schedule(gds, current=0.0, mode="centre"):
                           chips=[Chip("A", ORIGIN, ChipHeight("constant", 15.0, z_um=15000.0))])
     s[1].mode = "stored"
     s[2].mode, s[2].current_pa = mode, current
-    s.add(Exposure(chip="A", path=gds, layers=[(1, 0)], dose_uC_cm2=300.0, step_nm=20.0))
+    s.add(Exposure(chip="A", path=gds, field_placement="bbox", layers=[(1, 0)], dose_uC_cm2=300.0, step_nm=20.0))
     return s
 
 

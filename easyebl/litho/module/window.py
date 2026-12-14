@@ -707,11 +707,13 @@ class LithoWindow(QtWidgets.QMainWindow):
         if not p.fields:
             return "no fields"
         try:
-            flds = exposure_fields(op, self.library)
+            flds = exposure_fields(op, self.library, p.nominal_um)
             asg = assign_markers(flds, op, p.field_um)
         except Exception as e:  # noqa: BLE001
             return f"{type(e).__name__}: {e}"
         parts = [f"{len(flds)} field(s) of {p.field_um:.4g} µm"]
+        if op.path and op.field_placement == "lower_left":
+            parts.append(f"centre {p.nominal_um / 2:.4g} µm right of and above the cell origin")
         if op.global_align:
             parts.append("Global Align in " + (asg.fields[asg.global_field].name + (", written: all fields in cell-name "
                                                 "order" if asg.field0 else ", then the others in cell-name order")
@@ -727,14 +729,14 @@ class LithoWindow(QtWidgets.QMainWindow):
         if p is None:
             return []
         try:
-            asg = assign_markers(exposure_fields(op, self.library), op, p.field_um)
+            asg = assign_markers(exposure_fields(op, self.library, p.nominal_um), op, p.field_um)
         except Exception:  # noqa: BLE001
             return []
         return [asg.fields[k].name if k is not None else None for k in asg.marker_field]
 
     def _field_centres(self, op) -> list:
         try:
-            return [f.centre_ccs for f in exposure_fields(op, self.library)]
+            return [f.centre_ccs for f in exposure_fields(op, self.library, self.schedule.nominal_field_um(op, self._field()))]
         except Exception:  # noqa: BLE001
             return []
 
@@ -818,7 +820,7 @@ class LithoWindow(QtWidgets.QMainWindow):
                     lib.library(q)
                 for op in ops:  # the fields of each (their extents: the cells flattened, kept)
                     try:
-                        exposure_fields(op, lib)
+                        exposure_fields(op, lib, 0.0)  # (wherever they lie)
                     except Exception:  # noqa: BLE001 - the plan says what is wrong
                         pass
             except Exception as e:  # noqa: BLE001
