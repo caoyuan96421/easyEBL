@@ -2,7 +2,7 @@
 
 Left: the SEM column, one setting per line (acceleration voltage, magnification,
 focus / WD, stigmation, beam presets, gun alignment), the rest (coarse / fine focus,
-contrast / brightness, scan, detector, condenser, freeze, scan rotation) under Advanced.  Right: the stage (STOP ALL, one readout per axis – double-click to move it – and the
+contrast / brightness, scan, detector, condenser, freeze, scan rotation) under Advanced.  Right: the stage (STOP, Exchange Position, one readout per axis – double-click to move it – and the
 named stage positions).
 Every control queues a request on its port's link (the SEM's, or the stage
 controller's own) and returns at once; the window shows readbacks as they arrive
@@ -37,6 +37,17 @@ __all__ = ["MicroscopeWindow", "BeamPresetDialog", "StagePositionsPanel"]
 STATE_COLORS = {"connected": "#4c4", "disconnected": "#f55", "closed": "#888"}
 STATE_TEXT = {"connected": "CONNECTED", "disconnected": "NOT CONNECTED", "closed": "CLOSED"}
 _NOTE = "color:#9aa"
+
+
+#: the STOP button's side, and the Exchange Position button's height (px)
+STOP_SIZE = 40
+
+
+def _stop_icon() -> QtGui.QIcon:
+    """A white square."""
+    pm = QtGui.QPixmap(64, 64)
+    pm.fill(QtCore.Qt.white)
+    return QtGui.QIcon(pm)
 
 
 def _fmt_mag(m) -> str:
@@ -157,6 +168,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             w.setContentsMargins(6, 0, 10, 0)
 
     # ================================================================ SEM panel
+    run_lock = ""  # set_run_lock()
+
     def column_controls(self) -> list:
         """What a running schedule locks: HV, magnification, beam current, presets, AGA."""
         return [self.hv_set, self.b_hv, self.mag_combo, self.beam_c, self.beam_f, self.b_presets, self.b_aga,
@@ -184,6 +197,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                                    "zoom by beam stay free)")
         self.l_lock.setVisible(bool(mode))
         _TitleCorner.place(self.l_lock)
+        if self.stage is not None:
+            self._show_move_state()
 
     def _hv_button(self, hv_on) -> None:
         """The HV button offers the other state: OFF (red) while on, ON (green) while off or unknown."""
@@ -309,7 +324,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.l_lock = QtWidgets.QLabel("")
         self.l_lock.setStyleSheet("color:#f84;font-weight:bold")
         self.l_lock.hide()
-        self.run_lock = ""
 
         f = QtWidgets.QGridLayout()
         f.setHorizontalSpacing(6)
@@ -478,20 +492,34 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     # ================================================================ stage panel
     def _stage_panel(self):
-        """STOP ALL, one readout per axis (double-click: move it), then the stage positions."""
+        """STOP and Exchange Position, one readout per axis (double-click: move it), then the stage positions."""
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         st = self.stage
         lay.setSpacing(3)
-        self.b_stop = QtWidgets.QPushButton("STOP ALL AXES")
-        self.b_stop.setMinimumHeight(32)
-        self.b_stop.setStyleSheet("QPushButton{background:#c62828;color:white;font-weight:bold}"
+        self.b_stop = QtWidgets.QPushButton()
+        self.b_stop.setIcon(_stop_icon())
+        self.b_stop.setIconSize(QtCore.QSize(20, 20))
+        self.b_stop.setFixedSize(STOP_SIZE, STOP_SIZE)
+        self.b_stop.setStyleSheet("QPushButton{background:#c62828;padding:0px}"
                                   "QPushButton:pressed{background:#8e0000}")
-        self.b_stop.setToolTip("S0 to every axis at once (Esc)")
+        self.b_stop.setToolTip("Stop all axes (Esc)")
+        self.b_stop.setAccessibleName("Stop all axes")
         self.b_stop.clicked.connect(self.stop_all)
         QtGui.QShortcut(QtGui.QKeySequence("Esc"), self, activated=self.stop_all)
-        lay.addWidget(self.b_stop)
+        self.b_exchange = QtWidgets.QPushButton("Exchange Position")
+        self.b_exchange.setFixedHeight(STOP_SIZE)
+        self.b_exchange.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.b_exchange.setStyleSheet("QPushButton{background:#2e7d32;color:white;font-weight:bold}"
+                                      "QPushButton:pressed{background:#1b5e20}"
+                                      "QPushButton:disabled{background:#3a443b;color:#8a948b}")
+        self.b_exchange.clicked.connect(lambda _=False: self.goto_exchange())
+        r = QtWidgets.QHBoxLayout()
+        r.setSpacing(6)
+        r.addWidget(self.b_stop)
+        r.addWidget(self.b_exchange, 1)
+        lay.addLayout(r)
 
         # --- DRO: two columns, X above Y, Z above T
         grid = QtWidgets.QGridLayout()
@@ -598,6 +626,10 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.positions)
         self.positions.inline_messages = False  # (its messages: this window's – no line of their own)
         self.positions.messaged.connect(self.notify)
+        from ..litho.module.tabs import PositionsHub
+
+        PositionsHub.instance().changed.connect(self._exchange_tip)
+        self._exchange_tip()
         self._show_move_state()
         return w
 
@@ -610,6 +642,22 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     def set_r(self):
         return self.move({"R": float(self.r_set.value())}, relative=False)
+
+    def _exchange_text(self) -> str:
+        p = self.positions.settings.exchange_position
+        return ", ".join(f"{a} {v:g} {self.stage.unit(a)}" for a, v in p.items())
+
+    def _exchange_tip(self, _settings=None) -> None:
+        self.b_exchange.setToolTip(f"move the stage to the exchange position: {self._exchange_text()} – the sample "
+                                   "lowered first, or raised last (Lithography: Stage → Exchange position…)")
+
+    def goto_exchange(self):
+        """Exchange Position: all five axes, the sample kept away from the lens on the way."""
+        if self.run_lock:
+            self.notify("a schedule is running: the stage does not go to the exchange position")
+            return None
+        return self.move(dict(self.positions.settings.exchange_position), relative=False, clear_z=True,
+                         question=f"Move the stage to the exchange position?\n\n{self._exchange_text()}")
 
     def goto_position(self, x: float, y: float):
         """Move X, Y to (x, y); Z and the focus stay."""
@@ -754,6 +802,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         free = not self.stage.busy
         self.positions.set_motion_enabled(free)
         self.b_r_set.setEnabled(free)
+        self.b_exchange.setEnabled(free and not self.run_lock)
 
     def open_move_dialog(self, axis: str):
         """Direct move of one axis (double-click on its readout)."""
@@ -766,16 +815,17 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         d.open()
         return d
 
-    def move(self, targets: dict, relative: bool, confirm: bool | None = None):
+    def move(self, targets: dict, relative: bool, confirm: bool | None = None, clear_z: bool = False,
+             question: str | None = None):
         if not self.motion_enabled:
             self.notify("a stage move is in progress – wait for it to end (or STOP)")
             return None
         desc = ", ".join(f"{a} {'by ' if relative else 'to '}{v:+g} {self.stage.unit(a)}" if relative else
                          f"{a} to {v:g} {self.stage.unit(a)}" for a, v in targets.items())
         if (self.confirm if confirm is None else confirm) and QtWidgets.QMessageBox.question(
-                self, "Move stage", f"Move {desc}?") != QtWidgets.QMessageBox.Yes:
+                self, "Move stage", question or f"Move {desc}?") != QtWidgets.QMessageBox.Yes:
             return None
-        fut = self._call(self.stage.move, targets, relative, what=f"move {desc}")
+        fut = self._call(self.stage.move, targets, relative, True, clear_z, what=f"move {desc}")
         if fut is not None:
             self.notify(f"move: {desc}")
             self._move_dialog(fut, desc)

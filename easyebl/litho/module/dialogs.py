@@ -2,12 +2,14 @@
 field calibration."""
 from __future__ import annotations
 
+import math
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..coords import S3000_AXES, StageAxes
 from .tabs import _selected_row, _spin, _table
 
-__all__ = ["SampleStagesDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
+__all__ = ["ExchangePositionDialog", "SampleStagesDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
 
 
 class SampleStagesDialog(QtWidgets.QDialog):
@@ -104,6 +106,56 @@ class SampleStagesDialog(QtWidgets.QDialog):
             self.msg.setText(str(e))
             ok = False
         self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(ok)
+
+
+class ExchangePositionDialog(QtWidgets.QDialog):
+    """Where the Exchange Position button (Stage group) takes the stage: X, Y, Z, T, R.  *current*: {axis: where it
+    is now} (an axis None: not read).  Only edits: the stage does not move."""
+
+    def __init__(self, position: dict, current: dict | None = None, parent=None):
+        super().__init__(parent)
+        from ..settings import EXCHANGE_POSITION
+
+        self.setWindowTitle("Exchange position")
+        self.current = {a: (current or {}).get(a) for a in EXCHANGE_POSITION}
+        info = QtWidgets.QLabel("Where the Exchange Position button in the Stage group takes the stage.  "
+                                "The stage does not move now.")
+        info.setWordWrap(True)
+        f = QtWidgets.QFormLayout()
+        self.boxes = {}
+        for a in EXCHANGE_POSITION:
+            if a in "XYZ":
+                b = _spin(0.0, 0, 1e6, 1, " µm", 100)
+            else:
+                b = _spin(0.0, 0 if a == "T" else -360, 90 if a == "T" else 360, 3, "°", 1)
+            self.boxes[a] = b
+            f.addRow(a, b)
+        self.b_current = QtWidgets.QPushButton("Use current position")
+        self.b_current.setToolTip("fill in where the stage is now")
+        self.b_current.setEnabled(all(v is not None for v in self.current.values()))
+        self.b_current.clicked.connect(lambda: self.set_value(self.current))
+        self.b_defaults = QtWidgets.QPushButton("Restore defaults")
+        self.b_defaults.clicked.connect(lambda: self.set_value(EXCHANGE_POSITION))
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(self.b_current)
+        h.addWidget(self.b_defaults)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(info)
+        lay.addLayout(f)
+        lay.addLayout(h)
+        lay.addWidget(bb)
+        self.set_value(position)
+
+    def set_value(self, position: dict) -> None:
+        for a, b in self.boxes.items():
+            v = float(position[a])
+            b.setValue(math.remainder(v, 360.0) if a == "R" and abs(v) > 360.0 else v)
+
+    def value(self) -> dict:
+        return {a: float(b.value()) for a, b in self.boxes.items()}
 
 
 class StageAxesDialog(QtWidgets.QDialog):

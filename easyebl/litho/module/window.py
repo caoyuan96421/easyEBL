@@ -293,6 +293,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         act(m, "Go to the selected step's first field", self.goto_selected_field)
         m.addSeparator()
         act(m, "Sample stages…", lambda: self.sample_stages_dialog())
+        act(m, "Exchange position…", lambda: self.exchange_position_dialog())
         act(m, "Stage settings…", self.edit_axes)
 
     def _make_toolbar(self):
@@ -1453,6 +1454,23 @@ class LithoWindow(QtWidgets.QMainWindow):
         if d.exec() == QtWidgets.QDialog.Accepted:
             self.settings.stage_tolerance_um = d.tolerance()
             self._save_settings()
+
+    def exchange_position_dialog(self, exec_: bool = True):
+        """Exchange position…: where the Stage group's Exchange Position button goes."""
+        from .dialogs import ExchangePositionDialog
+
+        st = getattr(self.hw, "stage", None)  # (an array on the simulated hardware)
+        d = ExchangePositionDialog(self.settings.exchange_position, getattr(st, "positions", None), self)
+        self._exchange_dialog = d
+        d.accepted.connect(lambda: self._set_exchange_position(d.value()))
+        if exec_:
+            d.exec()
+        return d
+
+    def _set_exchange_position(self, position: dict) -> None:
+        self.settings.set_exchange_position(position)
+        self._save_settings()
+        PositionsHub.instance().changed.emit(self.settings)  # (the button's tooltip)
 
     def _keep_cup_current(self, pa: float) -> None:
         """The beam current just read in the Faraday cup: kept in litho.json (the Beam monitor's "Last

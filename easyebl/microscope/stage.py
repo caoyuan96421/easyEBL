@@ -435,13 +435,17 @@ class StageControl:
                 pre["R"] = t - rb
         return [pre, dict(targets)] if pre else [dict(targets)]
 
-    def move(self, targets: dict, relative: bool = False, approach: bool = True) -> concurrent.futures.Future:
+    def move(self, targets: dict, relative: bool = False, approach: bool = True,
+             clear_z: bool = False) -> concurrent.futures.Future:
         """Move to *targets* {axis: value} in µm (X/Y/Z) or degrees (R/T); ``relative`` adds
         them to the current positions.  X / Y end with the one-way approach (module docstring)
-        unless *approach* is False.  Runs on a thread of its own, its requests between the polls;
+        unless *approach* is False.  *clear_z* (absolute targets only): not all axes at once but one
+        group after the other, the sample kept away from the lens (:meth:`clear_plan`).  Runs on a thread of its own, its requests between the polls;
         raises :class:`StageBusy` while another move is in progress.  The Future resolves with
         the final positions when every axis has stopped normally, else raises :class:`MotionError`."""
         tg = self._check_targets(targets, relative)
+        if clear_z and relative:
+            raise ValueError("clear_z needs absolute targets")
         with self._lock:
             if self._recover is not None:
                 raise StageRecovering(self.recovery_text() + " – move refused")
@@ -479,7 +483,10 @@ class StageControl:
                 return
             started: set = set()
             try:
-                res = self._run_move(tg, relative, approach, gen, started)
+                if clear_z:
+                    res = self._run_clear(tg, approach, gen, started)
+                else:
+                    res = self._run_move(tg, relative, approach, gen, started)
             except BaseException as e:  # noqa: BLE001 - delivered to the caller
                 res, err = None, e
             else:
@@ -522,6 +529,31 @@ class StageControl:
         if relative and all(v == 0 for v in tg.values()):
             raise ValueError("relative move of zero")
         return tg
+
+    @staticmethod
+    def clear_plan(targets: dict, z_now: float) -> list[dict]:
+        """The groups of a *clear_z* move, in order: T – with Z when that lowers the sample (a larger Z) – then
+        X, Y, R, then Z when it raises the sample."""
+        lower = "Z" in targets and targets["Z"] >= z_now
+        groups = (("Z", "T") if lower else ("T",), ("X", "Y", "R"), () if lower else ("Z",))
+        out = [{a: targets[a] for a in g if a in targets} for g in groups]
+        return [g for g in out if g]
+
+    def _run_clear(self, tg: dict, approach: bool, gen: int, started: set) -> dict:
+        """The groups of :meth:`clear_plan`, each a whole move; a STOP or an error ends it there."""
+        for a, v in tg.items():  # before anything moves
+            if a != "R" and to_pulses(a, v) < 0:
+                raise ValueError(f"{a}: target {v:.1f} {axis_unit(a)} is below the stage zero")
+        for u in sorted(set(_CONTROLLER.values())):
+            self._read(u)
+        unread = [a for a in AXES if self.positions.get(a) is None]
+        if unread:
+            raise RuntimeError(f"the position of {', '.join(unread)} is not known: not moved")
+        for group in self.clear_plan(tg, self.positions["Z"]):
+            if self._stop_gen != gen:
+                raise concurrent.futures.CancelledError("stopped")
+            self._run_move(group, False, approach, gen, started)
+        return {a: self.positions[a] for a in AXES}
 
     def _run_move(self, tg: dict, relative: bool, approach: bool, gen: int, started: set) -> dict:
         """The move (on its own thread): start positions, legs, final positions.  *started*

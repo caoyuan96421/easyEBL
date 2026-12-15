@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 import os
 
 from .beamcal import BeamCalibration
@@ -89,6 +90,16 @@ SAMPLE_STAGES: dict = {"15mm Hitachi mount": 15.0, "40mm Hitachi mount": 40.0, "
 #: the Stage center's position (µm) to start with: a mount's centre (and the R axis) is under the beam there
 SAMPLE_STAGE_CENTRE_UM: tuple = (60000.0, 25000.0)
 
+#: where the sample is exchanged (µm, deg) to start with
+EXCHANGE_POSITION: dict = {"X": 10000.0, "Y": 25000.0, "Z": 27000.0, "T": 0.0, "R": 0.0}
+
+
+def _exchange(d: dict) -> dict:
+    out = {a: float(d[a]) for a in EXCHANGE_POSITION}
+    if not all(math.isfinite(v) for v in out.values()) or min(out[a] for a in "XYZT") < 0:
+        raise ValueError(f"not a stage position: {out}")
+    return out
+
 
 def DEFAULT_FIELD_SIZES() -> list:  # noqa: N802 - a fresh list each time
     return [FieldSize("100 µm", 1200, 7.0), FieldSize("250 µm", 500, 11.0), FieldSize("500 µm", 250, 24.0)]
@@ -152,6 +163,9 @@ class LithoSettings:
     #: the focus used last on the calibration sample: {wd_mm, z_um} – noted while the stage is near it, and after
     #: a run's focus by hand there; None: never.  A beam calibration starts focused at it
     grid_focus: dict | None = None
+    #: the Exchange Position button's {axis: µm / deg} (Stage → Exchange position…); not a :class:`StagePosition`:
+    #: it has Z, T and R, and is in no list of positions
+    exchange_position: dict = field(default_factory=lambda: dict(EXCHANGE_POSITION))
     path: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self):
@@ -289,6 +303,10 @@ class LithoSettings:
         p.name = new
         return p
 
+    def set_exchange_position(self, position: dict) -> None:
+        """{axis: µm / deg}, all five axes."""
+        self.exchange_position = _exchange(position)
+
     # ---------------------------------------------------------------- beam calibrations
     def set_beamcal(self, bc: BeamCalibration) -> None:
         """Keep *bc*, replacing the one of the same condition (field size, magnification)."""
@@ -313,7 +331,8 @@ class LithoSettings:
                 "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage,
                 "r_direction": self.r_direction,
                 "cup_current_pa": self.cup_current_pa, "cup_current_time": self.cup_current_time,
-                "beam_delay_measured": self.beam_delay_measured, "grid_focus": self.grid_focus}
+                "beam_delay_measured": self.beam_delay_measured, "grid_focus": self.grid_focus,
+                "exchange_position": dict(self.exchange_position)}
 
     @classmethod
     def load(cls, path: str | None = None) -> "LithoSettings":
@@ -339,7 +358,8 @@ class LithoSettings:
                 ("cup_current_pa", lambda v: None if v is None else float(v)),
                 ("cup_current_time", lambda v: None if v is None else float(v)),
                 ("beam_delay_measured", lambda v: None if v is None else {str(k): float(x) for k, x in v.items()}),
-                ("grid_focus", lambda v: None if v is None else {k: float(v[k]) for k in ("wd_mm", "z_um")})):
+                ("grid_focus", lambda v: None if v is None else {k: float(v[k]) for k in ("wd_mm", "z_um")}),
+                ("exchange_position", _exchange)):
             if key in d:
                 try:
                     setattr(s, key, fn(d[key]))

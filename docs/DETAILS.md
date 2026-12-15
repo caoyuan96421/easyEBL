@@ -794,7 +794,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | Step | Add Exposure Ctrl+E; Add Exposure of a GDS file… Ctrl+I; Add Chip; Add Field setting; Duplicate Ctrl+D; Delete; Move up Ctrl+Up; Move down Ctrl+Down; Move pattern… Ctrl+M |
 | Calibration | Run the selected Field setting's steps only Ctrl+K; Field calibration…; Field sizes…; Forget the beam calibration of this field size; Forget the field calibration of this field size |
 | View | Zoom to all Ctrl+0; Zoom to the selected step Ctrl+9; Show as the SEM image (flip mirrored stage axes) |
-| Stage | Move stage…; Go to the selected step's first field; Sample stages…; Stage settings… |
+| Stage | Move stage…; Go to the selected step's first field; Sample stages…; Exchange position…; Stage settings… |
 | Toolbar | Zoom to pattern; Move pattern; Move stage; Show Stage; Color by Field; Color by Dose; Simulate write (1×, 10×, 100× default, 1000×); Show dots |
 | Plot | right click: Move stage…, Move pattern…, Zoom to all; left click on a field selects its Exposure; pick mode: snaps within 12 px (`SNAP_PX`) to polygon corners / centres of any layer, Shift-click = the point itself, Esc or right click ends |
 | Schedule panel | Add ▾, Dup, Del, ▲, ▼, Schedule settings…, Clear Measured Current, Run, Run from selected, Pause, Abort |
@@ -2301,7 +2301,9 @@ Read with no answer ("someone may be using the stage", e.g. its trackball):
 - `stage answering again` ends it.
 - Exceptions: M0/C0/S2/start-up with no acknowledgement in 2 s are not repeated (not connected at once, start-up/S0: at the next request); the partner read of step 6 uses 3 tries × 2 s.
 
-STOP (`stop`, *STOP ALL AXES*, Esc): S0 to the axes of running moves and any moving/uncertain ones; to all five when none is known to move. A halted move ends with `move did not complete: X=halted`. No reset is needed afterwards; the next move just starts.
+Exchange Position (`move(targets, clear_z=True)`, `clear_plan`): T, with Z when the target Z is ≥ the present one (the sample goes down); then X, Y, R; then Z when the sample goes up. Each group is one move as above, with its approach and settling. All controllers are read first; an axis not known or a target < 0 → nothing moves. STOP or an error ends it at that group. Position: `litho.json`, `exchange_position` {X, Y, Z, T, R} (default 10000, 25000, 27000, 0, 0); not a `StagePosition`. The button is off during a move and while a schedule runs.
+
+STOP (`stop`, the red square button, Esc): S0 to the axes of running moves and any moving/uncertain ones; to all five when none is known to move. A halted move ends with `move did not complete: X=halted`. No reset is needed afterwards; the next move just starts.
 
 Messages and errors:
 

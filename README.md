@@ -109,12 +109,15 @@ window of the program, which runs in the foreground:
   width they need: **Column** (Acceleration with HV ON / OFF, Magnification, Focus (WD), then Beam
   Preset…, AGA and **Advanced…** – a floating window, not modal, with Read All, stigmation, coarse /
   fine focus, contrast / brightness, scan, detector, beam coarse / fine, Freeze and Scan rotation –
-  and Release Beam Blanker at its bottom), **Stage** (STOP ALL AXES, the X / Y / Z / T readouts in
+  and Release Beam Blanker at its bottom), **Stage** (the red STOP button – all axes, also Esc –, **Exchange Position**, the X / Y / Z / T readouts in
   two columns, R, Auto-read and the approaches, and the **stage positions**: Calibration Position,
   Faraday Cup and Stage Center always shown, your own under them – one line each, two lines kept for them, a
   scroll bar once there are more – then Add Custom Location and Align Rotation using Faraday Cup), and the
   **Beam monitor** in the height left (the scan monitor described below).  The SEM and the stage
   are read by polling all the time (no Read menu items).
+  **Exchange Position** (asks first) moves all five axes, one group after the other: T, with Z when that lowers the
+  sample; X, Y, R; then Z when it raises the sample.  STOP or an error ends it there.  Off while a schedule runs.  The
+  position is set in the Lithography tab, *Stage → Exchange position…*, and is in no list of stage positions.
 * **Right – the active tab's settings**: SEM scan / capture / image / field of view; EDS acquire /
   map / composition with the **Data Manager** under them; lithography chips and exposure schedule.
 * **Bottom – side by side**: **Messages** of every subsystem in one list (the source in its
@@ -563,7 +566,7 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   Release Beam Blanker at its bottom.  The SEM and the stage are read by polling (no Read buttons).  While a
   schedule runs, the locked column says so at the right of the Column title.  The **Stage** group,
   under it:
-  - **STOP ALL** (also *Esc*);
+  - the red **STOP** button (all axes; also *Esc*) and the green **Exchange Position**;
   - large readouts for X, Y, Z and T in two columns, X above Y and Z above T (double-click a value to move that axis to /
     by a value; a value turns orange while its axis moves, red on a limit or fault), then **R** – an
     angle box with Read and Set (it follows the background reads while it has no focus; R turns

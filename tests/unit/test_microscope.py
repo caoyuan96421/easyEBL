@@ -1,12 +1,13 @@
 """Microscope HAL (Hitachi S-3000 over RS-232) on the simulator: the SEM's and the stage's links, SEM and stage modules."""
 import concurrent.futures
+import math
 import threading
 import time
 
 import pytest
 
 from easyebl.core import FieldCalibration
-from easyebl.microscope import (MAGNIFICATIONS, POLL, SEM_SET, MicroscopeLink, NotAvailable, SEMControl,
+from easyebl.microscope import (MAGNIFICATIONS, POLL, SEM_SET, MicroscopeLink, NotAvailable, SEMControl, StageBusy,
                                 StageControl, StubMicroscope)
 from easyebl.microscope.coupling import FieldScale
 from easyebl.microscope.s3000 import MotionError
@@ -381,6 +382,56 @@ def test_xy_moves_end_with_a_one_way_approach(mic):
     x1 = stage.positions["X"]
     stage.move({"X": -100.0}, relative=True, approach=False).result(30)
     assert sent == [{"X": pytest.approx(x1 - 100.0, abs=0.05)}]
+
+
+def _legs(link):
+    from easyebl.microscope.s3000 import from_pulses
+
+    sent, orig = [], link.session.stage.move
+
+    def spy(pulses, **kw):
+        sent.append({a: round(from_pulses(a, p)) for a, p in pulses.items()})
+        return orig(pulses, **kw)
+
+    link.session.stage.move = spy
+    return sent
+
+
+def test_a_move_clear_of_the_lens(mic):
+    """clear_z: T, with Z when the sample goes down (a larger Z), then X, Y, R, then Z when it goes up."""
+    link, sem, stage = mic
+    stage.backlash_um = stage.r_backlash_deg = 0.0
+    to = {"X": 10000.0, "Y": 25000.0, "Z": 27000.0, "T": 0.0, "R": 0.0}
+    for z, order in ((26000.0, [{"Z", "T"}, {"X", "Y", "R"}]), (28000.0, [{"T"}, {"X", "Y", "R"}, {"Z"}])):
+        stage.move({"X": 12000.0, "Y": 24000.0, "Z": z, "T": 2.0, "R": 5.0}).result(60)
+        sent = _legs(link)
+        pos = stage.move(to, clear_z=True).result(60)
+        assert [set(s) for s in sent] == order
+        assert all(pos[a] == pytest.approx(v, abs=0.05) for a, v in to.items() if a != "R")
+        assert abs(math.remainder(pos["R"], 360.0)) < 0.02 and not stage.busy
+    with pytest.raises(ValueError, match="absolute"):
+        stage.move({"X": 1.0}, relative=True, clear_z=True)
+    sent = _legs(link)
+    with pytest.raises(ValueError, match="below the stage zero"):  # before anything moves
+        stage.move(dict(to, Z=30000.0, Y=-5.0), clear_z=True).result(30)
+    assert not sent
+
+
+def test_a_stop_ends_a_move_clear_of_the_lens(mic):
+    link, sem, stage = mic
+    stage.move({"X": 12000.0, "Y": 24000.0, "Z": 5000.0}).result(60)
+    sent = _legs(link)
+    fut = stage.move({"X": 10000.0, "Y": 25000.0, "Z": 27000.0, "T": 0.0, "R": 0.0}, clear_z=True)
+    deadline = time.time() + 10
+    while not stage.moving and time.time() < deadline:
+        time.sleep(0.01)
+    with pytest.raises(StageBusy):
+        stage.move({"X": 1.0})
+    stage.stop().result(10)
+    with pytest.raises((MotionError, concurrent.futures.CancelledError)):
+        fut.result(30)
+    assert len(sent) == 1 and "X" not in sent[0] and not stage.busy  # X, Y, R never started
+    assert stage.positions["X"] == pytest.approx(12000.0, abs=1.0)
 
 
 def test_a_move_of_less_than_1_um_is_skipped(mic):

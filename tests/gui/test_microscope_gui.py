@@ -371,6 +371,47 @@ def test_stage_positions_in_the_microscope_window(qtbot, bundle, monkeypatch):
                                                                                   "Stage center"]
 
 
+def test_the_exchange_position_button(qtbot, bundle, monkeypatch):
+    from easyebl.litho.module.tabs import PositionsHub
+    from easyebl.litho.settings import LithoSettings
+    from easyebl.microscope.gui import MicroscopeWindow
+
+    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False)
+    qtbot.addWidget(w)
+    w.show()
+    w.confirm = True  # (as on the instrument; the simulator does not ask)
+    shared, stage, b = LithoSettings.shared(), bundle.stage, w.b_exchange
+    assert b.text() == "Exchange Position" and b.height() == w.b_stop.height() == w.b_stop.width()
+    assert w.b_stop.text() == "" and not w.b_stop.icon().isNull() and "Esc" in w.b_stop.toolTip()
+    assert b.width() > 3 * w.b_stop.width() and b.x() > w.b_stop.x()
+    assert "Z 27000 µm" in b.toolTip() and not any("xchange" in n for n in w.positions.rows)
+    old = dict(shared.exchange_position)
+    to = {"X": 10500.0, "Y": 25500.0, "Z": 27100.0, "T": 0.0, "R": 0.0}
+    try:
+        shared.set_exchange_position(to)
+        PositionsHub.instance().changed.emit(shared)
+        assert "Z 27100 µm" in b.toolTip()
+        asked = []
+        monkeypatch.setattr(QtWidgets.QMessageBox, "question",
+                            lambda *a, **k: asked.append(a[2]) or QtWidgets.QMessageBox.No)
+        b.click()
+        assert "exchange position" in asked[0] and "Z 27100 µm" in asked[0] and not stage.busy
+        for mode in ("run", "focus"):  # a schedule runs
+            w.set_run_lock(mode)
+            assert not b.isEnabled() and w.goto_exchange() is None and len(asked) == 1
+        w.set_run_lock("")
+        assert b.isEnabled()
+        monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **k: QtWidgets.QMessageBox.Yes)
+        b.click()
+        assert w.move_dialog is not None and w.move_dialog.isModal()
+        qtbot.waitUntil(lambda: not b.isEnabled(), timeout=5000)
+        qtbot.waitUntil(lambda: not stage.busy and w.move_dialog is None and b.isEnabled(), timeout=60000)
+        assert all(stage.positions[a] == pytest.approx(v, abs=1.0) for a, v in to.items() if a != "R")
+    finally:
+        shared.set_exchange_position(old)
+    w.close()
+
+
 def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
     """Read All reads every SEM setting but the focus; Stigmation is under Advanced; R is a box with
     Read / Set (not polled, not a readout); every move from the window shows the modal Stage moving window."""

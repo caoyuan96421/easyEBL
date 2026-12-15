@@ -217,6 +217,31 @@ def test_window_open_edit_save_run(win, tmp_path, demo, qtbot):
     assert "Demo chip" not in win.chips
 
 
+def test_the_exchange_position_dialog(win, qtbot):
+    from easyebl.litho.module.dialogs import ExchangePositionDialog
+
+    default = {"X": 10000.0, "Y": 25000.0, "Z": 27000.0, "T": 0.0, "R": 0.0}
+    assert "Exchange position…" in [a.text() for m in win.menuBar().actions() if m.text() == "St&age"
+                                    for a in m.menu().actions()]
+    d = win.exchange_position_dialog(exec_=False)
+    assert d.value() == default and not d.b_current.isEnabled()  # (this hardware: no five axes)
+    d.boxes["Z"].setValue(30000.0)
+    d.reject()
+    assert win.settings.exchange_position == default
+    d = win.exchange_position_dialog(exec_=False)
+    d.boxes["Z"].setValue(30000.0)
+    d.accept()
+    assert win.settings.exchange_position == dict(default, Z=30000.0)
+    assert LithoSettings.load(win.settings.path).exchange_position["Z"] == 30000.0
+    now = {"X": 1.0, "Y": 2.0, "Z": 3.0, "T": 4.0, "R": 365.0}
+    d = ExchangePositionDialog(win.settings.exchange_position, now)
+    qtbot.addWidget(d)
+    d.b_current.click()
+    assert d.value() == dict(now, R=5.0)
+    d.b_defaults.click()
+    assert d.value() == default
+
+
 def test_the_stage_positions_are_drawn_and_follow_the_stage_tab(win, qtbot):
     """No Stage Positions tab here (the microscope's Stage tab edits them); a change there redraws them."""
     from easyebl.litho.module.tabs import PositionsHub
