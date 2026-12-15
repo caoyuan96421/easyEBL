@@ -11,7 +11,10 @@ T 3528 /°).
   for the stage, and nothing here waits for the SEM.
 * **Start-up settings** – sent once when StageControl starts (:attr:`StageControl.started`), as the
   SEM PC did at its start-up: R endless mode (``10O2 1``), R's soft limits ±:data:`R_SOFT_LIMIT_DEG`,
-  and the trackball: X / Y gain and speed factor of the step :attr:`StageControl.trackball_speed`
+  T's soft limits :data:`T_SOFT_LIMITS_DEG` (the controller's own lower one lay above 18°, so T could
+  not tilt down – observed), T's speed :data:`T_SPEED_DEG_S` with a :data:`T_RAMP_S` ramp (at the
+  controller's own, ≈ 7°/s, T stopped part way with an overcurrent – observed; set only here, the
+  trackball speed does not change it), and the trackball: X / Y gain and speed factor of the step :attr:`StageControl.trackball_speed`
   (:data:`TRACKBALL_STEPS`: slow, medium – the SEM PC's, gain 4 – and fast, gain 8;
   :meth:`StageControl.set_trackball_speed`).
 * **Polling** – X/Y (``R3``), Z/T (``R3``) and R (``R1``) are read back to back on the link's
@@ -57,8 +60,9 @@ T 3528 /°).
 * **Stop** never waits in the queue: S0 goes out at once (after at most the request on the wire)
   and a move that has not started is cancelled.
 
-X, Y, Z and T coordinates are unsigned until the instrument's encoding of negative values is
-confirmed (driver ``CoordinateCodec``) – a target below 0 is refused.  R's are signed (observed).
+X, Y and Z coordinates are unsigned until the instrument's encoding of negative values is
+confirmed (driver ``CoordinateCodec``) – a target below 0 is refused.  R's and T's are signed
+(observed); a T target outside :data:`T_SOFT_LIMITS_DEG` is refused.
 """
 from __future__ import annotations
 
@@ -86,6 +90,12 @@ APPROACH_AXES = ("X", "Y")
 DEFAULT_R_BACKLASH_DEG = 1.0
 #: R's soft limits (I2 / I3) are set to ± this at the start-up settings (deg)
 R_SOFT_LIMIT_DEG = 720.0
+#: T's soft limits (I3 lower, I2 upper), set at the start-up settings (deg)
+T_SOFT_LIMITS_DEG = (-0.5, 60.0)
+#: T's top speed (deg/s) and ramp time (s; I1), set at the start-up settings: faster, T stopped part
+#: way with an overcurrent (event 8) while slowing down – observed
+T_SPEED_DEG_S = 4.0
+T_RAMP_S = 1.0
 #: an absolute R target whose short way ends beyond ± this (controller coordinate, deg) turns the
 #: long way instead, back towards 0
 R_UNWIND_DEG = 360.0
@@ -98,6 +108,18 @@ def r_target(cur: float, target: float) -> float:
     elif t < -R_UNWIND_DEG:
         t += 360.0
     return t
+
+
+def _check_target(axis: str, value: float) -> None:
+    """Refuse a target the controller would not take: X / Y / Z below 0 (unsigned coordinates), T
+    outside :data:`T_SOFT_LIMITS_DEG`; R is checked against its soft limits where it is resolved."""
+    if axis == "T":
+        lo, hi = T_SOFT_LIMITS_DEG
+        if not lo - 1e-9 <= float(value) <= hi + 1e-9:
+            raise ValueError(f"T: target {float(value):.2f}° is outside the soft limits {lo:g} … {hi:g}°")
+    elif axis != "R" and to_pulses(axis, value) < 0:
+        raise ValueError(f"{axis}: target {float(value):.1f} {axis_unit(axis)} is below the stage zero "
+                         "(negative coordinates are not enabled)")
 
 
 def _offset(axis: str, read: float, setpoint: float) -> float:
@@ -211,16 +233,23 @@ class StageControl:
 
     # ------------------------------------------------------------------ start-up
     def send_startup(self) -> concurrent.futures.Future:
-        """Send the start-up settings (R endless mode and soft limits, trackball); a failure is reported."""
+        """Send the start-up settings (R endless mode and soft limits, T soft limits and speed,
+        trackball); a failure is reported."""
         return self.link.submit(self._startup, STAGE_CMD, "stage: start-up settings")
 
     def _startup(self, session) -> bool:
         st = session.stage
         lim = to_pulses("R", R_SOFT_LIMIT_DEG)
+        t_lo, t_hi = T_SOFT_LIMITS_DEG
         speed = max(0, min(len(TRACKBALL_STEPS) - 1, int(self.trackball_speed)))
         steps = (("R endless mode", lambda: st.set_limit_mode("R", 1)),
                  (f"R soft limits ±{R_SOFT_LIMIT_DEG:g}°",
                   lambda: st.set_soft_limits("R", lim, -lim, confirm_overwrite=True)),
+                 (f"T soft limits {t_lo:g} … {t_hi:g}°",
+                  lambda: st.set_soft_limits("T", to_pulses("T", t_hi), to_pulses("T", t_lo),
+                                             confirm_overwrite=True)),
+                 (f"T speed {T_SPEED_DEG_S:g}°/s, ramp {T_RAMP_S:g} s",
+                  lambda: st.set_profile("T", to_pulses("T", T_SPEED_DEG_S), round(T_RAMP_S * 100))),
                  (f"trackball {TRACKBALL_SPEEDS[speed].lower()}", lambda: self._send_trackball(st, speed)))
         for what, fn in steps:
             try:
@@ -230,7 +259,8 @@ class StageControl:
                 return False
         self._started_ok = True
         self.link.events.emit("stage", "stage: start-up settings sent (R endless, R soft limits "
-                              f"±{R_SOFT_LIMIT_DEG:g}°, trackball {TRACKBALL_SPEEDS[speed].lower()})")
+                              f"±{R_SOFT_LIMIT_DEG:g}°, T soft limits {t_lo:g} … {t_hi:g}°, "
+                              f"T speed {T_SPEED_DEG_S:g}°/s, trackball {TRACKBALL_SPEEDS[speed].lower()})")
         return True
 
     @staticmethod
@@ -388,7 +418,7 @@ class StageControl:
         else:
             r = self._recovering_read(lambda: st.read_both(u, recoverable=True), u)
             a0, a1 = (("X", "Y") if u == 0 else ("Z", "T"))
-            vals = {a0: st.codec.decode(r.axis0), a1: st.codec.decode(r.axis1)}
+            vals = {a0: st.codec_for(a0).decode(r.axis0), a1: st.codec_for(a1).decode(r.axis1)}
         now = time.time()
         with self._lock:
             for a, p in vals.items():
@@ -542,8 +572,7 @@ class StageControl:
     def _run_clear(self, tg: dict, approach: bool, gen: int, started: set) -> dict:
         """The groups of :meth:`clear_plan`, each a whole move; a STOP or an error ends it there."""
         for a, v in tg.items():  # before anything moves
-            if a != "R" and to_pulses(a, v) < 0:
-                raise ValueError(f"{a}: target {v:.1f} {axis_unit(a)} is below the stage zero")
+            _check_target(a, v)
         for u in sorted(set(_CONTROLLER.values())):
             self._read(u)
         unread = [a for a in AXES if self.positions.get(a) is None]
@@ -583,9 +612,7 @@ class StageControl:
             return {a: self.positions[a] for a in AXES}
         legs = self.approach_plan(absolute, cur) if approach else [absolute]
         for a, v in absolute.items():  # before anything moves
-            if a != "R" and to_pulses(a, v) < 0:
-                raise ValueError(f"{a}: target {v:.1f} {axis_unit(a)} is below the "
-                                 "stage zero (negative coordinates are not enabled)")
+            _check_target(a, v)
         st = self.link.session.stage
         moved_all: set = set()
         for leg in legs:

@@ -132,8 +132,10 @@ def test_start_up_settings_are_sent_when_the_stage_starts():
 
         lim = to_pulses("R", 720.0)
         sent = [ln.lstrip("#") for ln in link.session.stage_simulator.received]  # (the port unframes them)
-        assert sent[:6] == ["10O2 1", f"10I2 {lim:06X}", f"10I3 {(1 << 24) - lim:06X}", "00I0 FF0008",
-                            "01I0 FF0008", "00O1 2"]  # fast: gain 8 (the SEM PC's 4, doubled)
+        assert sent[:9] == ["10O2 1", f"10I2 {lim:06X}", f"10I3 {(1 << 24) - lim:06X}",
+                            "21I2 033AE0", "21I3 FFF91C",  # T: 60°, −0.5° (as tried on the stage)
+                            "21I1 003720 000064",  # T: 4°/s, 1 s ramp (faster: overcurrent)
+                            "00I0 FF0008", "01I0 FF0008", "00O1 2"]  # fast: gain 8 (the SEM PC's 4, doubled)
         assert link.session.stage_simulator.trackball_speed[0] == 2
         stage.set_trackball_speed(0).result(10)
         assert link.session.stage_simulator.received[-3:] == ["#00I0 FF0004", "#01I0 FF0004", "#00O1 0"]
@@ -161,6 +163,34 @@ def test_r_soft_limits_are_opened_at_start():
         sim.r_limits[1] = to_pulses("R", 32.0)  # (someone set it back): refused again
         with pytest.raises(Exception, match="E1"):
             stage.move({"R": 40.0}).result(60) and stage.move({"R": 10.0}).result(60)
+    finally:
+        link.close()
+
+
+def test_t_soft_limits_are_set_at_start():
+    """The controller kept T's lower soft limit above 18°: T could not tilt down (E1).  The start-up
+    settings set T's limits to −0.5° … 60°; T is signed (−0.25° reads back negative)."""
+    from easyebl.microscope.s3000 import to_pulses
+    from easyebl.microscope.stage import T_SOFT_LIMITS_DEG
+
+    assert T_SOFT_LIMITS_DEG == (-0.5, 60.0)
+    link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=0.0)
+    try:
+        sim = link.session.stage_simulator
+        sim.t_limits[1] = to_pulses("T", 20.0)
+        stage = StageControl(link, polling=False)
+        assert stage.started.result(10) is True
+        assert sim.t_limits == [to_pulses("T", 60.0), to_pulses("T", -0.5)]
+        stage.move({"T": 25.0}).result(60)
+        assert stage.move({"T": 5.0}).result(60)["T"] == pytest.approx(5.0, abs=0.02)
+        assert stage.move({"T": -0.25}).result(60)["T"] == pytest.approx(-0.25, abs=0.02)
+        assert stage.pulses["T"] < 0
+        for bad in (-0.6, 60.5):  # outside the limits: refused before anything moves
+            with pytest.raises(ValueError, match="soft limits"):
+                stage.move({"T": bad}).result(60)
+        with pytest.raises(ValueError, match="soft limits"):
+            stage.move({"T": -1.0}, relative=True).result(60)
+        assert stage.move({"T": 0.0}).result(60)["T"] == pytest.approx(0.0, abs=0.02)
     finally:
         link.close()
 

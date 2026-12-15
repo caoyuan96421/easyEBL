@@ -114,6 +114,7 @@ class ExchangePositionDialog(QtWidgets.QDialog):
 
     def __init__(self, position: dict, current: dict | None = None, parent=None):
         super().__init__(parent)
+        from ...microscope.stage import T_SOFT_LIMITS_DEG
         from ..settings import EXCHANGE_POSITION
 
         self.setWindowTitle("Exchange position")
@@ -127,7 +128,8 @@ class ExchangePositionDialog(QtWidgets.QDialog):
             if a in "XYZ":
                 b = _spin(0.0, 0, 1e6, 1, " µm", 100)
             else:
-                b = _spin(0.0, 0 if a == "T" else -360, 90 if a == "T" else 360, 3, "°", 1)
+                lo, hi = T_SOFT_LIMITS_DEG if a == "T" else (-360, 360)
+                b = _spin(0.0, lo, hi, 3, "°", 1)
             self.boxes[a] = b
             f.addRow(a, b)
         self.b_current = QtWidgets.QPushButton("Use current position")

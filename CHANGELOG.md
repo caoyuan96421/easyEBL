@@ -5,6 +5,11 @@
 - Stage: **Exchange Position**, a green button that takes X, Y, Z, T and R to where the sample is exchanged, lowering
   the sample first or raising it last. Set the position in Lithography, *Stage → Exchange position…* (default X 10000,
   Y 25000, Z 27000 µm, T 0°, R 0°). *STOP ALL AXES* is now the red square button beside it (Esc as before).
+- Stage: T's soft limits are set to −0.5° … 60° at connect. The controller kept its own lower limit above 18°, so T
+  could not tilt down (every move down refused). T can now be slightly negative, and a T target outside these limits
+  is refused before anything moves.
+- Stage: T moves at 4°/s with a 1 s ramp, set at connect (before: the controller's own speed, about 7°/s, at which T
+  often stopped part way with an overcurrent). The trackball speed doesn't change it.
 - Lithography, Exposure: **Field placement** replaces the checkbox for the field centre. New Exposures take the cell's
   origin as the lower left corner of the field (before: the field was centred on the cell's shapes, so a small pattern
   moved the stage away from where it was aligned). Schedules saved before keep their placement.

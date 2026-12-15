@@ -1072,10 +1072,12 @@ def test_settings_positions_field_sizes_and_calibrations(tmp_path):
     # the exchange position: all five axes, in no list of positions
     default = {"X": 10000.0, "Y": 25000.0, "Z": 27000.0, "T": 0.0, "R": 0.0}
     assert t.exchange_position == default and not any("xchange" in n for n in t.positions())
-    t.set_exchange_position(dict(default, Z=30000.0, R=-5.0))
+    t.set_exchange_position(dict(default, Z=30000.0, R=-5.0, T=-0.5))
     t.save(str(tmp_path / "x.json"))
-    assert LithoSettings.load(str(tmp_path / "x.json")).exchange_position == dict(default, Z=30000.0, R=-5.0)
-    for bad in ({"X": 1.0}, dict(default, Y=-1.0), dict(default, Z=float("nan"))):
+    assert (LithoSettings.load(str(tmp_path / "x.json")).exchange_position
+            == dict(default, Z=30000.0, R=-5.0, T=-0.5))
+    for bad in ({"X": 1.0}, dict(default, Y=-1.0), dict(default, Z=float("nan")),
+                dict(default, T=-0.6), dict(default, T=60.5)):  # T: within its soft limits
         with pytest.raises((ValueError, KeyError)):
             t.set_exchange_position(bad)
         with open(tmp_path / "x.json", "w", encoding="utf-8") as fh:

@@ -2268,9 +2268,13 @@ Driver timeouts: acknowledgement 2.0 s; query 2.0 s; E0 expected after R0/R4 1.5
 Start-up settings (sent at start and after every reconnect):
 1. `10O2 1`: R endless mode.
 2. `10I2 145050`, `10I3 EBAFB0`: R soft limits ±720° (`R_SOFT_LIMIT_DEG`). The SEM leaves the lower limit at ≈ 30–35°, which refuses turns below it with E1 (doc).
-3. `00I0 FF00gg`, `01I0 FF00gg`, `00O1 n`: trackball. Slow (n 0, gain 4), Medium (1, 4), Fast (2, 8).
+3. `21I2 033AE0`, `21I3 FFF91C`: T soft limits −0.5° … 60° (`T_SOFT_LIMITS_DEG`). The controller kept its own lower limit above 18°, so T could not tilt down (every lower target E1, R0 `21C`; seen 2026-12-15). T's coordinate is signed, like R's: `M0 FFFC8E` took T to −0.25° and it read back `FFFC8E`.
+4. `21I1 003720 000064`: T speed 4°/s, ramp 1 s (`T_SPEED_DEG_S`, `T_RAMP_S`). At the controller's own speed (≈ 7°/s, short ramp) T stopped part way up with event `218` (overcurrent), while slowing down: 0 → 55° stopped at 27.7°, 27.7 → 55° at 54.3°. 3°/s and 5°/s ran clean. Set only here; the trackball speed doesn't change it.
+5. `00I0 FF00gg`, `01I0 FF00gg`, `00O1 n`: trackball. Slow (n 0, gain 4), Medium (1, 4), Fast (2, 8).
 
-Success: `stage: start-up settings sent (R endless, R soft limits ±720°, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `R soft limits ±720°`, `trackball medium`.
+Success: `stage: start-up settings sent (R endless, R soft limits ±720°, T soft limits -0.5 … 60°, T speed 4°/s, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `R soft limits ±720°`, `T soft limits -0.5 … 60°`, `T speed 4°/s, ramp 1 s`, `trackball medium`.
+
+A T target outside −0.5° … 60° is refused before anything moves: `T: target -1.00° is outside the soft limits -0.5 … 60°` (`ValueError`). The Exchange position's T is held to the same range.
 
 API:
 
@@ -2368,7 +2372,7 @@ Used with `--sim`, *All simulators*, or the default configuration.
 - Start state: HV on 20.0 kV, ×1k, WD 15 mm; stage X 58954.9, Y 37267.1, Z 15001.2 µm, R 359.99°, T 0.028°.
 - `couple_sim_stage`: the image follows the stage through the hidden map `SIM_STAGE_TO_BEAM` (0.35° rotation, +0.6 %).
 - `couple_sim_optics`: image blur from focus and stigmator. Best focus is FOCUS C 10670 / F 2300, best stigmator X 2400 / Y 1808, so the simulated image **starts slightly blurred** by design.
-- Not simulated: limit switches, motor faults, effects of ABC/AGA, X/Y/Z/T soft limits (values accepted and ignored).
+- Not simulated: limit switches, motor faults, effects of ABC/AGA, X/Y/Z soft limits (values accepted and ignored). R's and T's soft limits are: R starts with its lower one at 32°, T at 20° (as the controller had them), until the start-up settings change them.
 - Simulated links have no port: Reconnect only clears the state; `set_port` → `RuntimeError: the simulator has no port to change`; no failure logs; no confirmation questions.
 - Scripts: `from easyebl.microscope import open_microscope; link, sem, stage = open_microscope("sim")`; hardware: `open_microscope("COM4", stage_port="COM7")` (close easyEBL first). End with `link.close()` (closes the stage link too).
 

@@ -534,7 +534,9 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   become one `MAG` with the final value.
 * **`StageControl`** (stage HAL, on the stage's port): X, Y, Z in µm and R, T in degrees.
   **Start-up settings** when it connects (the SEM PC sent them at its own start-up): R endless mode
-  (`10O2 1`), R's soft limits ±720°, and the trackball (X / Y gain and speed factor of the
+  (`10O2 1`), R's soft limits ±720°, T's soft limits −0.5° … 60° (the controller's own lower one,
+  above 18°, kept T from tilting down), T's speed 4°/s with a 1 s ramp (faster, T stopped part way
+  with an overcurrent), and the trackball (X / Y gain and speed factor of the
   *Trackball* slider's step).  **Polling**: X/Y, Z/T and R are read back to back (a read 0.13–0.19 s:
   ≈ 0.5 s per round, measured on the S-3000) – **also while the stage moves**, so the readouts follow
   the motion.  Moves are absolute or relative and wait for the motors' completion events.  **STOP**

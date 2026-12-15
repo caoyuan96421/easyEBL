@@ -145,6 +145,9 @@ class SimulatedInstrument:
         #: R's soft limits (pulses, signed: CW I2, CCW I3) as the SEM leaves them (observed: a target
         #: below the current one is refused under about 32°; I2 not found – 370.5° was taken)
         self.r_limits = [800 * 1849, 32 * 1849]
+        #: T's soft limits (pulses, signed: CW I2, CCW I3) as the controller kept them (observed: every
+        #: target below the current one refused from 23° down to 18°; I2 not found)
+        self.t_limits = [90 * 3528, 20 * 3528]
 
     # ------------------------------------------------------------------ Transport API
     def write(self, data: bytes) -> None:
@@ -480,9 +483,10 @@ class SimulatedInstrument:
                 return
             if op == "M0" and len(params) == 1 and hex6.match(params[0]):
                 t = _signed24(int(params[0], 16))
-                if key == (1, 0):  # R (endless mode): each soft limit refuses a target past it that way
+                lim = {(1, 0): self.r_limits, (2, 1): self.t_limits}.get(key)
+                if lim is not None:  # R, T: each soft limit refuses a target past it that way
                     now = self._pos_now(key)
-                    if (t > now and t > self.r_limits[0]) or (t < now and t < self.r_limits[1]):
+                    if (t > now and t > lim[0]) or (t < now and t < lim[1]):
                         self._send(err)
                         return
                 self.axes[key].target = t
@@ -520,8 +524,9 @@ class SimulatedInstrument:
                 self.trackball_speed[u] = int(params[0])
                 self._send(ok)
                 return
-            if op in ("I2", "I3") and key == (1, 0) and len(params) == 1 and hex6.match(params[0]):
-                self.r_limits[0 if op == "I2" else 1] = _signed24(int(params[0], 16))
+            if op in ("I2", "I3") and key in ((1, 0), (2, 1)) and len(params) == 1 and hex6.match(params[0]):
+                lim = self.r_limits if key == (1, 0) else self.t_limits
+                lim[0 if op == "I2" else 1] = _signed24(int(params[0], 16))
                 self._send(ok)
                 return
             if op in ("I0", "I1", "I2", "I3", "O2", "A0", "S2"):

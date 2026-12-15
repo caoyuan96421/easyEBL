@@ -95,8 +95,12 @@ EXCHANGE_POSITION: dict = {"X": 10000.0, "Y": 25000.0, "Z": 27000.0, "T": 0.0, "
 
 
 def _exchange(d: dict) -> dict:
+    from ..microscope.stage import T_SOFT_LIMITS_DEG
+
     out = {a: float(d[a]) for a in EXCHANGE_POSITION}
-    if not all(math.isfinite(v) for v in out.values()) or min(out[a] for a in "XYZT") < 0:
+    lo, hi = T_SOFT_LIMITS_DEG
+    if (not all(math.isfinite(v) for v in out.values()) or min(out[a] for a in "XYZ") < 0
+            or not lo <= out["T"] <= hi):
         raise ValueError(f"not a stage position: {out}")
     return out
 

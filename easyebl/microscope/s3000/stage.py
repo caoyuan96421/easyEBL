@@ -576,8 +576,9 @@ class StageClient:
     ):
         self.channel = channel
         self.codec = codec or CoordinateCodec()
-        #: R's coordinates are signed (24-bit two's complement – observed: in the endless mode the SEM
-        #: sets, M0 FFF8C7 turned R to −1°, and it read back FFF8C7)
+        #: R's and T's coordinates are signed (24-bit two's complement – observed: in the endless mode
+        #: the SEM sets, M0 FFF8C7 turned R to −1°, and it read back FFF8C7; M0 FFFC8E took T to −0.25°
+        #: under an I3 of −0.5°, and it read back FFFC8E)
         self.r_codec = CoordinateCodec(bits=24)
         self.ack_timeout = ack_timeout
         self.query_timeout = query_timeout
@@ -751,8 +752,8 @@ class StageClient:
             return self._fail(reason)
 
     def codec_for(self, axis) -> CoordinateCodec:
-        """The coordinate codec of *axis*: signed for R, :attr:`codec` for the others."""
-        return self.r_codec if _ax(axis) == Axis.R else self.codec
+        """The coordinate codec of *axis*: signed for R and T, :attr:`codec` for the others."""
+        return self.r_codec if _ax(axis) in (Axis.R, Axis.T) else self.codec
 
     def command(self, text: str, controller: int, motor: int = 0) -> Ack:
         """Send a setting/motion command and wait for its acknowledgement (acceptance only)."""
