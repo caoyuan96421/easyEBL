@@ -1156,7 +1156,7 @@ class ScheduleRunner:
                     return _IGNORED
                 raise _Decided(e) from e
 
-    def _with_fallback(self, i: int, fn: Callable, fallbacks: list):
+    def _with_fallback(self, i: int, fn: Callable, fallbacks: list, where: str = ""):
         """``fn()``; an error asks the user: Retry, the first of *fallbacks* (``(button text, fallback)``;
         ``fallback()`` is then what the step does – it may fail and fall back again to the next), or
         Abort (the run fails with the error)."""
@@ -1169,7 +1169,7 @@ class ScheduleRunner:
                 if not fallbacks:
                     raise
                 label, nxt = fallbacks[0]
-                ans = self._ask_error(i, e, "", ("retry", "fallback", "abort"), fallback=label)
+                ans = self._ask_error(i, e, where, ("retry", "fallback", "abort"), fallback=label)
                 if ans == "retry":
                     self._check()
                     continue
@@ -1466,8 +1466,8 @@ class ScheduleRunner:
     def _beam_current(self, i: int, op: BeamCurrentStep) -> str:
         """The beam current by the step's mode (:data:`~easyebl.litho.schedule.CURRENT_MODES`): typed,
         measured at the centre, mapped, or measured at the centre with the saved map.  A measurement
-        that fails asks the user: Retry, fall back (the map to the centre's current, the centre to the
-        typed one), or Abort."""
+        that fails asks the user: Retry (in the map: that point only), fall back (the map to the centre's
+        current, the centre to the typed one), or Abort."""
         self.current_map = None  # a new current: the map (if any) is measured again, or the saved one used
         typed = lambda: self._typed_current(i, op)  # noqa: E731
         if op.mode == "typed":
@@ -1481,7 +1481,7 @@ class ScheduleRunner:
             if cup is not None:  # (a typed value: taken as the current at the map's 0 % point)
                 text += self._scale_saved_map(i, m, *cup[1:])
         elif op.mode == "map" and cup is not None:  # (fallen back to the typed value: nothing to map against)
-            m = self._with_fallback(i, lambda: self._map_current(i, op, *cup),
+            m = self._with_fallback(i, lambda: self._map_current(i, op, *cup),  # (a point asks by itself)
                                     [("Use the centre current without a map and continue", lambda: None)])
             if m is not None:
                 text += f"; {m.describe()}"
@@ -1576,7 +1576,8 @@ class ScheduleRunner:
     def _map_current(self, i: int, op: BeamCurrentStep, stage0: tuple, centre: tuple, a0: float):
         """Map beam current: the stage moves the cup to an nx × ny grid of the field (through the stage →
         beam map), a full-field image finds it at each (else a click), the current is read there; the
-        map (against the centre reading *a0*) corrects the following Exposures' dwell."""
+        map (against the centre reading *a0*) corrects the following Exposures' dwell.  A point that fails
+        asks the user: Retry (this point again, the ones measured are kept), no map (returns None), or Abort."""
         from ..hal.picoammeter import format_current
         from .currentmap import CurrentMap
 
@@ -1590,24 +1591,36 @@ class ScheduleRunner:
         pts, ratios, rows = [list(centre)], [1.0], []
         self.log(f"step {i + 1}: mapping the beam current: {nx} × {ny} points over {100 * op.map_extent:g} % of the "
                  f"{field:.4g} µm field")
+
+        def point(k: int, gx: float, gy: float) -> tuple:
+            """The cup's centre and the current with the cup at (gx, gy) of the field."""
+            self._check()
+            st = np.asarray(stage0, float) + binv @ (np.asarray(centre, float) - np.array([gx, gy]))
+            self.move_stage(float(st[0]), float(st[1]))
+            cx, cy = self._find_cup(i, field, op.map_pixels, stage0, (float(gx), float(gy)),
+                                    f" (map point {k}/{nx * ny})")
+            self._check()
+            self.hw.show_cup((cx, cy), f"map {k}/{nx * ny}")
+            try:
+                a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
+            finally:
+                self.hw.show_cup(None)
+            if not a > 0:
+                raise ScheduleError(f"map point {k}: the picoammeter reads no beam current in the Faraday cup at "
+                                    f"({cx:+.1f}, {cy:+.1f}) µm")
+            return cx, cy, a
+
         k = 0
         for gy in ys:
             row = []
             for gx in xs:
                 k += 1
-                self._check()
-                t = np.array([gx, gy])
-                st = np.asarray(stage0, float) + binv @ (np.asarray(centre, float) - t)  # the cup at t
-                self.move_stage(float(st[0]), float(st[1]))
-                cx, cy = self._find_cup(i, field, op.map_pixels, stage0, (float(gx), float(gy)),
-                                        f" (map point {k}/{nx * ny})")
-                self._check()
-                self.hw.show_cup((cx, cy), f"map {k}/{nx * ny}")
-                a = float(self.hw.read_beam_current(cx, cy, float(op.settle_s), int(op.samples)))
-                self.hw.show_cup(None)
-                if not a > 0:
-                    raise ScheduleError(f"map point {k}: the picoammeter reads no beam current in the Faraday cup at "
-                                        f"({cx:+.1f}, {cy:+.1f}) µm")
+                got = self._with_fallback(i, lambda k=k, gx=gx, gy=gy: point(k, gx, gy),
+                                          [("Use the centre current without a map and continue", lambda: None)],
+                                          where=f"map point {k}/{nx * ny}")
+                if got is None:
+                    return None
+                cx, cy, a = got
                 if abs(gx) < 1e-9 and abs(gy) < 1e-9:  # the map's centre: the cup's current read again
                     self._emit("cup_current", index=i, current_pa=a * 1e12, where="map centre")
                 pts.append([cx, cy])
@@ -1624,7 +1637,8 @@ class ScheduleRunner:
         self.log(f"step {i + 1}: beam current map against the centre ({format_current(a0)}), rows top to bottom:\n  "
                  + "\n  ".join(rows))
         self._emit("beam_current_map", index=i, current_map=m)
-        self.move_stage(*stage0)  # back to the cup at the centre
+        # back to the cup at the centre (the map is measured: an error asks about this move only)
+        self._guard(i, "the stage back to the Faraday cup", lambda: self.move_stage(*stage0))
         return m
 
     def _beam_calibrate(self, i: int, op: BeamCalibrationStep) -> str:
@@ -1703,8 +1717,8 @@ class ScheduleRunner:
         self._emit("beamcal", result=res)
         if target is not None:
             self._check()
-            if abs(z - zc) > 1e-6:
-                self.move_stage(x, y, zc)
+            if abs(z - zc) > 1e-6:  # (the calibration is done: an error asks about this move only)
+                self._guard(i, "the stage back to Z_cal", lambda: self.move_stage(x, y, zc), ("retry", "abort"))
             self.hw.set_working_distance(round(target, 4))
             self.log(f"step {i + 1}: stage back at Z_cal {zc:.1f} µm, the focus at the chips' WD {target:.4f} mm")
         return res.describe() + (f" (at WD {target:.4f} mm)" if target is not None else "")
@@ -1777,7 +1791,8 @@ class ScheduleRunner:
                 raise ScheduleError(f"the search for the chips' WD {target:.4f} mm has moved the stage Z by "
                                     f"{z - z1:+.0f} µm, more than the schedule allows ({z_max:g} µm): does the focus "
                                     "follow the stage Z?")
-            self.move_stage(p.x, p.y, z)
+            # (an error asks about this move only: the focus found so far is kept)
+            self._guard(i, "the stage to the focus height", lambda: self.move_stage(p.x, p.y, z), ("retry", "abort"))
             self.hw.set_working_distance(round(target, 4))
             late = k % (n + 1) == 0  # tried n times since the user was asked last
             text = (f"Step {i + 1}: focus and stigmate on the calibration grid again ({p.name}, Z {z:.1f} µm, "

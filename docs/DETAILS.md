@@ -373,7 +373,7 @@ Correction (`CurrentMap.correct_samples`): per point, at its XCS position, after
 | Failure of | Choices |
 |---|---|
 | the centre measurement | Retry / `Use the typed value ({x} pA) and continue` (only with a typed value > 0) / Abort the run |
-| the map | Retry / `Use the centre current without a map and continue` / Abort the run |
+| a map point | Retry (that point; the others are kept) / `Use the centre current without a map and continue` / Abort the run |
 
 Picoammeter messages: `no picoammeter (Hardware → Hardware…: Picoammeter)`; `the picoammeter is not connected: {why}`; `no DAQ handle to park the beam with`; `no beam current reading ({why})`; `the picoammeter reads no beam current in the Faraday cup`; `map point {k}: the picoammeter reads no beam current in the Faraday cup at (…) µm`.
 

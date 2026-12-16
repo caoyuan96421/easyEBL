@@ -878,7 +878,7 @@ new one).
   - **Measure at centre** (default): measured in the Faraday cup (below).  A failure asks: *Retry*,
     **Use the typed value (… pA) and continue** (offered when one is typed), or *Abort the run*.
   - **Measure beam current map**: measured at the centre, then mapped across the field (below), the map
-    saved for the field size.  A failed map asks: *Retry*, **Use the centre current without a map and
+    saved for the field size.  A map point that fails asks: *Retry* (that point only), **Use the centre current without a map and
     continue**, or *Abort the run*.
   - **Use saved map and measure at centre**: measured at the centre; the map saved for the field size,
     scaled so that it equals the measured current where the cup was found,

@@ -504,6 +504,40 @@ def test_a_failed_measurement_falls_back_when_the_user_says(frac_gds):
     assert hw.exposures[0]["params"].current_map is None
 
 
+@pytest.mark.parametrize("answer", ["retry", "fallback", "abort"])
+def test_a_failed_map_point_is_retried_alone(frac_gds, answer):
+    """The stage fails at map point 5 of 9 and on the way back: Retry repeats that move only, the points measured
+    are kept; the fallback goes on without a map."""
+    bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
+    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0), beam_current_a=250e-12)
+    hw.current_profile = lambda x, y: 1.0 + 0.001 * x
+    s = _schedule(frac_gds)
+    s[2].mode, s[2].map_n, s[2].map_extent = "map", (3, 3), 0.8
+    real, failed, reads = hw.move_stage, [], []
+
+    def move(x, y, z=None):
+        n = len(reads)  # 1: the centre, then one per point
+        if (n == 5 and not failed) or (n == 10 and len(failed) == 1):
+            failed.append((x, y))
+            raise RuntimeError("1.02 µm from the target")
+        return real(x, y, z)
+
+    read = hw.read_beam_current
+    hw.move_stage = move
+    hw.read_beam_current = lambda *a: (reads.append(a), read(*a))[1]
+    hw.error_answers = [answer, "retry"]
+    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES, calibration=CAL)
+    state = r.run()
+    assert hw.errors[0].where == "map point 5/9" and hw.errors[0].choices == ("retry", "fallback", "abort")
+    if answer == "retry":
+        assert state == "done" and len(reads) == 10 and len(r.measured_map.ratio) == 10  # nothing read twice
+        assert len(hw.errors) == 2 and hw.errors[1].where == "the stage back to the Faraday cup"
+    elif answer == "fallback":
+        assert state == "done" and len(reads) == 5 and r.current_map is None and hw.exposures
+    else:
+        assert state == "failed" and len(reads) == 5 and not hw.exposures
+
+
 @pytest.mark.parametrize("found", [(30.0, -20.0), (-35.0, 35.0), (3.0, 0.0)])
 def test_a_saved_map_is_scaled_to_the_current_where_the_cup_is(frac_gds, found):
     """The cup found anywhere in the field: the map equals the measured current there – the current used at every
