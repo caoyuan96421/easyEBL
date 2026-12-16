@@ -496,6 +496,32 @@ def test_a_pick_near_the_field_edge_centres_there_and_narrows_the_scan(qtbot, se
     assert picked == [pytest.approx((half - 1.0, 0.0))]
 
 
+def test_the_centring_pick_shows_a_crosshair_across_the_whole_image(qtbot, sem):
+    """Marker alignment: a green crosshair through the image centre reaches every edge of the image, open
+    for PICK_CROSS_GAP px at the centre (the mark shows there)."""
+    from easyebl.imaging.sem.view import PICK_CROSS_GAP
+
+    w, v = sem, sem.view
+    w.scan.b_run.click()
+    qtbot.waitUntil(lambda: v.frame() is not None and v.frame().complete, timeout=15000)
+    w.engine.freeze()
+    w.request_pick("a mark", lambda p: None, targets=[], width_um=20.0)
+    img = v.grab().toImage()
+    r = v.image_rect().intersected(QtCore.QRectF(v.rect()))
+    cx, cy = int(r.center().x()), int(r.center().y())
+
+    def green(x, y):
+        c = img.pixelColor(int(x), int(y))
+        return c.green() > 200 and c.red() < 150 and c.blue() < 180
+
+    for x, y in ((r.left() + 2, cy), (r.right() - 3, cy), (cx, r.top() + 2), (cx, r.bottom() - 3),
+                 (r.left() + 0.25 * r.width(), cy), (cx, r.top() + 0.75 * r.height())):
+        assert green(x, y), (x, y)
+    assert not green(cx, cy) and PICK_CROSS_GAP >= 4  # open at the centre
+    w.cancel_pick()
+    assert not v._pick_centre_cross
+
+
 def test_align_rotation_in_the_sem_window(qtbot, sem):
     """Align Rotation (SEM window, also the Stage tab's Faraday cup row): in the modal progress window, the cup
     not found in the first image is clicked, then R turned until the cup is where recorded; the R direction

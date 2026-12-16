@@ -1130,7 +1130,7 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
   focus to the chip's WD there; for each marker the SEM imaging window zooms its scan onto the
   predicted position (beam shift and scan width) (magenta cross) **without starting it**: take a
   *Single* image or *Loop* in the SEM window (the blanker stays engaged until then).  **Each click centres the scan
-  on the clicked point** (beam shift), so the marker comes under the green centre cross – near the
+  on the clicked point** (beam shift), so the marker comes under the centre of the green crosshair (across the whole image) – near the
   field edge the scan narrows to fit instead of stopping short (also for a predicted position near
   the edge; the bar says so, and the asked width is back once away from the edge); click again to refine, as often as you like.  The bar above the image shows
   the scan centre, its offset from the prediction and the clicks; **Confirm** (Enter) takes the

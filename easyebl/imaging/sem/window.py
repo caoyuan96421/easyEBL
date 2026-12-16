@@ -847,7 +847,7 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.l_pick = QtWidgets.QLabel()
         self.l_pick.setWordWrap(True)
         self.b_pick_confirm = QtWidgets.QPushButton("Confirm (Enter)")
-        self.b_pick_confirm.setToolTip("the scan centre (the green centre cross) is the marker position")
+        self.b_pick_confirm.setToolTip("the scan centre (where the green crosshair meets) is the marker position")
         self.b_pick_confirm.setStyleSheet("QPushButton{background:#2e7d32;color:white;font-weight:bold;"
                                           "padding:4px 12px}")
         self.b_pick_confirm.clicked.connect(self.confirm_pick)
@@ -870,7 +870,7 @@ class SEMWindow(QtWidgets.QMainWindow):
 
         *centre* (default): every click moves the scan centre there (beam shift; near the field edge
         the scan narrows to fit rather than the centre stopping short) so the mark comes under the
-        green centre cross, as often as wanted; *Confirm*
+        green crosshair's centre, as often as wanted; *Confirm*
         (Enter) answers the scan centre, *Reset* goes back to the first target.  *width_um*: the scan
         width asked for (default the current one; the scan may be narrower now near the edge).
         Otherwise the first click answers."""

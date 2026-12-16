@@ -1579,7 +1579,7 @@ While a lithography schedule runs: A. F., A. Stig (free while it waits for a foc
 
 Marker pick (`SEMWindow.request_pick`; from the lithography alignment and Align R):
 
-- Magenta bar with the prompt; magenta crosses = predicted position; green cross = scan centre.
+- Magenta bar with the prompt; magenta crosses = predicted position; a green crosshair across the whole image meets at the scan centre (open `PICK_CROSS_GAP` = 6 px each side of it, so the mark shows).
 - Each left click moves the **scan centre** to the clicked point (beam shift); click again to refine. Confirm / Enter answers the scan centre, not the last click. Reset = back to the prediction. Cancel answers "no position".
 - The image only follows with the next scanned lines: frozen image → press Run before refining.
 - Near the field edge the scan becomes narrower: "`scan narrowed to W µm to fit the field`".

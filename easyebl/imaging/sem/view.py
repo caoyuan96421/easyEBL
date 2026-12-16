@@ -158,6 +158,9 @@ def render_annotated(frame, levels, info: dict | None = None) -> QtGui.QImage:
     return out
 
 
+#: the centring pick's crosshair: open this far (px) each side of the image centre
+PICK_CROSS_GAP = 6.0
+
 class SEMImageView(QtWidgets.QWidget):
     centerRequested = QtCore.Signal(float, float)  # absolute beam shift target (µm)
     contextRequested = QtCore.Signal(object, object)  # right click: (x_um, y_um) or None, global QPoint
@@ -487,15 +490,17 @@ class SEMImageView(QtWidgets.QWidget):
                         p.drawText(QtCore.QPointF(c.x() + 15, c.y() - 15), label)
                 p.restore()
             if self._pick_centre_cross and f is not None:  # the image centre: where the mark goes
-                c = r.center()
+                # a crosshair across the whole image, open at the centre so the mark shows there
+                c, g = r.center(), PICK_CROSS_GAP
                 p.save()
                 p.setClipRect(r)
                 for pen in (QtGui.QPen(QtGui.QColor(0, 0, 0, 170), 4), QtGui.QPen(QtGui.QColor(80, 255, 120), 2)):
+                    pen.setCapStyle(QtCore.Qt.FlatCap)
                     p.setPen(pen)
-                    p.drawLine(QtCore.QPointF(c.x() - 30, c.y()), QtCore.QPointF(c.x() - 6, c.y()))
-                    p.drawLine(QtCore.QPointF(c.x() + 6, c.y()), QtCore.QPointF(c.x() + 30, c.y()))
-                    p.drawLine(QtCore.QPointF(c.x(), c.y() - 30), QtCore.QPointF(c.x(), c.y() - 6))
-                    p.drawLine(QtCore.QPointF(c.x(), c.y() + 6), QtCore.QPointF(c.x(), c.y() + 30))
+                    p.drawLine(QtCore.QPointF(r.left(), c.y()), QtCore.QPointF(c.x() - g, c.y()))
+                    p.drawLine(QtCore.QPointF(c.x() + g, c.y()), QtCore.QPointF(r.right(), c.y()))
+                    p.drawLine(QtCore.QPointF(c.x(), r.top()), QtCore.QPointF(c.x(), c.y() - g))
+                    p.drawLine(QtCore.QPointF(c.x(), c.y() + g), QtCore.QPointF(c.x(), r.bottom()))
                 p.restore()
         else:
             p.setPen(QtGui.QColor(120, 120, 120))

@@ -79,7 +79,7 @@ easyEBL moves to the field, zooms in to where marker 1 *should* be, and waits. *
 
    ![Marker 1 before clicking](images/marker1-before.png)
 
-   1. The green cross is the centre of the picture. For now it is also where the marker was expected.
+   1. The green crosshair meets at the centre of the picture. For now that is also where the marker was expected.
    2. The touching point of the two squares is the real marker.
    3. This bar shows how far you have moved from the prediction.
 
@@ -87,7 +87,7 @@ easyEBL moves to the field, zooms in to where marker 1 *should* be, and waits. *
 
    ![Marker 1 after clicking](images/marker1-after.png)
 
-   1. The green cross is now on the touching point.
+   1. The centre of the green crosshair is now on the touching point.
    2. The pink cross stays at the prediction, so you can see the error: about 8 µm.
 
 3. Press **Confirm** (Enter).
