@@ -958,7 +958,7 @@ class CurrentMapDialog(QtWidgets.QDialog):
         self.plot.setAspectLocked(True)
         self.plot.setLabel("bottom", "scan x", "µm")
         self.plot.setLabel("left", "scan y", "µm")
-        img = pg.ImageItem(z.T)  # ImageItem: [x, y]
+        img = pg.ImageItem(z, axisOrder="row-major")  # rows: y (said here: the EDS views change the default)
         img.setRect(QtCore.QRectF(-half, -half, 2 * half, 2 * half))
         cm = pg.colormap.get("CET-D1")  # diverging: blue lower, red higher than the centre
         img.setLookupTable(cm.getLookupTable(nPts=256))

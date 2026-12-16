@@ -754,6 +754,23 @@ def test_the_beam_current_map_is_saved_per_field_size_and_shown(win, qtbot):
     assert isinstance(v, CurrentMapDialog) and len(v.labels) == 5 and v.labels[1].toPlainText() == "-5.0 %"
     assert v.values.shape == (121, 121) and v.values.min() == pytest.approx(-5.0, abs=0.01)
     assert "200 pA" in v.findChildren(QtWidgets.QLabel)[0].text()
+    # the colours lie where the points are, whatever pyqtgraph's default axis order is (the EDS views change it)
+    import pyqtgraph as pg
+
+    before = pg.getConfigOption("imageAxisOrder")
+    try:
+        for order in ("row-major", "col-major"):
+            pg.setConfigOption("imageAxisOrder", order)
+            w = CurrentMapDialog(m, fs)
+            qtbot.addWidget(w)
+            img = w.image
+            for (x, y), ratio in zip(m.points_um, m.ratio):
+                q = img.mapFromParent(QtCore.QPointF(float(x), float(y)))
+                i, j = int(q.x()), int(q.y())
+                got = img.image[j, i] if img.axisOrder == "row-major" else img.image[i, j]
+                assert got == pytest.approx(100 * (ratio - 1), abs=0.2)
+    finally:
+        pg.setConfigOption("imageAxisOrder", before)
     d.forget_map(r)
     assert d.table.item(r, d.C_MAP).text() == "—" and fs not in d.current_maps()
     win.settings.current_maps = d.current_maps()

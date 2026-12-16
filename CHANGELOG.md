@@ -5,6 +5,8 @@
 - Stage: a move that fails asks **Retry** or **Abort** in the *Stage moving* window itself. Retry moves to the same
   target again. Only after Abort does the step that moved the stage (beam calibration, beam current, exposure, …)
   report the error and offer its own choices.
+- Fixed: the beam current map's colours were drawn with X and Y swapped once the EDS module had been loaded. Only the
+  picture was wrong: the points, their values and the dwell correction were right.
 - Fixed: "the stage is at …, 1.02 µm from the target". An axis already within 1 µm of its target was told to hold
   while the other one moved, and could end out of tolerance. Now X and Y both move when either has to; they stay only
   when both are within 1 µm.
