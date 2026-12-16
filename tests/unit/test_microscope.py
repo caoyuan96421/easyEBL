@@ -434,6 +434,21 @@ def test_a_stop_ends_a_move_clear_of_the_lens(mic):
     assert stage.positions["X"] == pytest.approx(12000.0, abs=1.0)
 
 
+def test_the_motors_can_stay_on_after_a_move(mic):
+    """Every move ends with S2 (motors free) – not with free=False; free_motors() sends it then."""
+    link, sem, stage = mic
+    sent, real = [], link.session.stage.motor_free
+    link.session.stage.motor_free = lambda u, **kw: (sent.append(u), real(u, **kw))[1]
+    s2 = lambda: len(sent)  # noqa: E731
+    n = s2()
+    stage.move({"X": 50.0}, relative=True).result(30)
+    assert s2() == n + 1
+    stage.move({"X": 50.0}, relative=True, free=False).result(30)
+    assert s2() == n + 1
+    stage.free_motors()
+    assert s2() == n + 2
+
+
 def test_a_move_of_less_than_1_um_is_skipped(mic):
     """X and Y both within 1 µm of their targets: not moved (no motion at all when nothing is left); one
     of them farther: both are told to move.  Z (another controller) is judged by itself."""

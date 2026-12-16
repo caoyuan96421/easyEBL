@@ -1549,6 +1549,24 @@ Menu *Tool → Analyze vibration pattern…* (`SEMWindow.analyze_vibration`, `se
 - Synthetic images: 0.5–50 nm within about 10 %, still images without clear peaks; not checked against a known vibration on the instrument.
 - Messages: `Not analyzed: the image shows only noise …`, `… too small: at least 64 complete lines of 32 pixels`, `… too little sharp detail along X for its noise`, `there is no SEM image yet – start a scan`.
 
+Menu *Tool → Stage analysis…* (`SEMWindow.stage_analysis`, `sem/stage_analysis.py`: `StageAnalysisDialog`, `StageAnalysisRun`, `SEMAnalysisRig`; the program and the results: `imaging/stage_analysis.py`, no Qt).
+
+- Offset = true − encoder displacement against the first image, µm, stage axes. True = −M·(image shift); M = inverse of the `scale` test's stage → beam map, without that test the stage mirror. Image shift: `fieldcal.phase_correlation` (whitening 0.6) after `prefilter`; matches with a peak-to-sidelobe ratio < 6 (`WEAK`) are left out.
+- Defaults: ×100, 1024², Fast 2, 5 repeats, longest trip 5 mm per axis: 305 images. Trips > 500 µm only towards the Stage center; others within ±500 µm.
+- Moves: single straight legs, `StageControl.move(approach=False, free=…)`. Motors on between the legs of an arrival, released (S2) after it, unless the strategy holds them. Difference from a normal move: each leg settles, not only the last.
+- `noise`: ≥ 5 images at the start and the end; σ after a linear drift. `reversal`: from ±300 µm; then from +300 µm back by 0, 10 … 500 µm and to the point in +. `small`: 2 … 50 µm, two of each, + then −. `creep`: 0 … 20 s held, then 0 … 10 s released. `returns`: the stage's own *backlash* approach. `strategies`: per repeat one trip for all of them, shuffled; image – trip – same arrival – image; ranked by the rms distance of all arrivals of a strategy from their mean (`trip_rms_um`: the change over one trip only, which can be small with both arrivals off).
+- Jump: > 3 µm and > 6 σ between two images that should agree (no move between them, or the same arrival). Arriving *direct* it can also be play.
+- A failed move is logged and its trial left out; 3 in a row end the analysis. An abort or error still writes the results (`NOT FINISHED: …`).
+- `log.jsonl`: `header` (settings, SEM and stage state), `move`, `free`, `image`, `note`, `end`; `stage_analysis.load(folder)` + `analyze(records, header["stage_move"])` gives the results again. Images: 16 bit PNG over each one's own range (`scale` in the log).
+- Not started: `the microscope and its stage are not connected`, `a lithography schedule is running`, `the stage is moving`, `the SEM window is busy`, `the scan DAQ is in use by …`, `the trips would take the stage below 0`. Upper stage limits are not known to it: the question shows the range.
+
+Menu *Tool → Stage backlash check…* (`SEMWindow.stage_check`, `StageCheckDialog`; `CheckConfig`, `check_plan`, `check_results`).
+
+- Moves: `StageControl.move({X, Y})` as everywhere (`own_approach` in the log), also the way out. Start: from (−d, −d), 4 images without movement. Then per round the 8 directions (±d in X, Y or both) in random order: out, back, image. Defaults: d 500 µm, 2 rounds: 17 arrivals, 20 images. Range: ±d, and one approach further in −.
+- Judged: the offset (true − encoder) of each arrival minus a straight line over time; in X and Y ≤ *Target* (2 µm) → `PASSED`. The encoders' own difference is shown, not counted (exposures correct for the position read).
+- Why not passed: the range of the directions' means > 1.5 × the largest difference between rounds → "the approach is too short", else slips or drift. Needs 2 rounds.
+- No scale test: the image is at the same place each time, a few % of scale error do not matter.
+
 | Key | Action |
 |---|---|
 | F5 | Run / Freeze; while freezing: stop |
@@ -2314,7 +2332,7 @@ Move algorithm (`_run_move`):
 5. Target < 0 for X/Y/Z/T is refused before anything moves.
 6. Per leg: the partner axis of each controller is read (R1) and re-targeted where it is (C0 starts both motors); `M0` each; `C0`; wait for the events (≤ 600 s).
 7. Final read, then settle: X/Y/Z/T re-read every 0.2 s until within tolerance (1 µm; T 0.01°), ≤ 30 s, and X/Y/Z steady: ≤ 0.3 µm off, or two readings ≤ 0.2 µm apart (waited for ≤ 3 s, then taken as it is). R does not correct: its reading after the event must be within 0.01°.
-8. `S2` on the moved controllers, also after failure or STOP (the worm gears hold the stage).
+8. `S2` on the moved controllers, also after failure or STOP (the worm gears hold the stage). Not with `move(…, free=False)` (stage analysis): then `free_motors()`.
 
 Read with no answer ("someone may be using the stage", e.g. its trackball):
 - The reads pause, retried after 10 s, 3 tries in all, then the link is not connected. Meanwhile a move is refused.

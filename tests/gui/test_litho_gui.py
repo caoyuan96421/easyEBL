@@ -2004,6 +2004,94 @@ def test_a_programmed_move_that_misses_is_asked_about_in_its_dialog(ui, qtbot, m
     assert len(asked) == 1 and abs(out["pos"][1] - y) > 1.0  # (the runner refuses that position: StageError)
 
 
+@pytest.mark.parametrize("how", ["finish", "abort"])
+def test_stage_analysis_in_the_program(ui, qtbot, monkeypatch, how):
+    """SEM → Tool → Stage analysis on the simulators: the stage moves, images are matched, the results written; after it
+    the stage is back, the motors released and the magnification as before.  Abort: what was measured is kept."""
+    import json
+    import os
+
+    from easyebl.imaging import stage_analysis as sa
+
+    sem, b = ui.open("sem"), ui.backend.microscope
+    st = b.stage
+    st.refresh(("X", "Y")).result(30)
+    b.sem.refresh(("MAG",)).result(30)
+    mag = b.sem.magnification()
+    other = 300 if mag != 300 else 500
+    x0, y0 = st.positions["X"], st.positions["Y"]
+    freed, real = [], st.free_motors
+    monkeypatch.setattr(st, "free_motors", lambda *a: (freed.append(1), real(*a)))
+    monkeypatch.setattr(sa, "STEPS_UM", (5.0, 20.0))
+    monkeypatch.setattr(sa, "HELD_S", (0.0, 0.3))
+    monkeypatch.setattr(sa, "FREE_S", (0.0, 0.3))
+    d = sem.stage_analysis()
+    assert d.isVisible() and d.sample.findText("Where the stage is now") >= 0 and d.mag.currentData() == 100
+    d.sample.setCurrentIndex(d.sample.findText("Where the stage is now"))
+    d.mag.setCurrentIndex(d.mag.findData(other))
+    d.pixels.setItemData(0, 256)
+    d.pixels.setCurrentIndex(0)
+    d.repeats.setValue(1)
+    d.longest.setValue(0.2)
+    for k in ("reversal", "returns", "strategies") if how == "finish" else ():
+        d.tests[k].setChecked(False)
+    assert "images" in d.info.text() and "Z, T and R stay" in d.info.text()
+    assert d.start(confirm=False), d.status.text()
+    assert d.isModal() and not d.b_start.isEnabled() and d.b_abort.isEnabled()
+    d.reject()  # Esc: not while it runs
+    assert d.isVisible()
+    if how == "abort":
+        qtbot.waitUntil(lambda: len(d.points) >= 4 or d.run is None, timeout=60000)
+        assert d.run is not None, d.status.text()
+        d.b_abort.click()
+    qtbot.waitUntil(lambda: d.run is None, timeout=240000)
+    assert not d.isModal() and d.isVisible() and d.b_start.isEnabled() and freed
+    assert b.sem.magnification() == mag and not st.busy
+    s = d.summary
+    files = set(os.listdir(d.folder))
+    assert {"log.jsonl", "moves.csv", "summary.json", "summary.txt", "images"} <= files
+    head, moves, records = sa.load(d.folder)
+    assert len(records) == s["images"] == len(os.listdir(os.path.join(d.folder, "images")))
+    assert head["info"]["stage"]["backlash_um"] == st.backlash_um and json.load(open(os.path.join(d.folder, "summary.json"), encoding="utf-8"))
+    if how == "abort":
+        assert "Stopped: aborted" in d.status.text() and "NOT FINISHED" in d.text.toPlainText()
+    else:
+        assert d.status.text().startswith("Finished."), d.status.text()
+        assert (st.positions["X"], st.positions["Y"]) == pytest.approx((x0, y0), abs=1.0)
+        # the simulated stage is as good as its encoders; its beam map is 0.6 % off (SIM_STAGE_TO_BEAM)
+        assert s["scale"]["x"] == pytest.approx(1.006, abs=0.01) and max(s["noise"]["sigma_um"]) < 1.0
+        assert all(abs(k["error_um"]) < 2.0 for k in s["small_steps"]) and "release_um" in s
+        assert not any(abs(v) > 2.0 for v in s["start_to_end_um"])
+    d.close()
+    assert not d.isVisible()
+
+
+def test_stage_backlash_check_in_the_program(ui, qtbot):
+    """SEM → Tool → Stage backlash check on the simulators: the stage's own moves; the simulated stage passes."""
+    from easyebl.imaging import stage_analysis as sa
+
+    sem, b = ui.open("sem"), ui.backend.microscope
+    st = b.stage
+    st.refresh(("X", "Y")).result(30)
+    b.sem.refresh(("MAG",)).result(30)
+    mag = b.sem.magnification()
+    d = sem.stage_check()
+    assert d.windowTitle() == "Stage backlash check" and d.tests_box.isHidden()
+    assert f"approach {st.backlash_um:g} µm" in d.info.text() and d.target.value() == 2.0
+    d.sample.setCurrentIndex(d.sample.findText("Where the stage is now"))
+    d.mag.setCurrentIndex(d.mag.findData(300))
+    d.pixels.setItemData(0, 256)
+    d.pixels.setCurrentIndex(0)
+    d.repeats.setValue(1)
+    d.longest.setValue(0.1)
+    assert d.start(confirm=False), d.status.text()
+    qtbot.waitUntil(lambda: d.run is None, timeout=240000)
+    assert "Passed" in d.status.text(), (d.status.text(), d.text.toPlainText())
+    assert d.summary["arrivals"] == 9 and d.text.toPlainText().startswith("PASSED") and "stage check" in d.folder
+    assert all(m["own_approach"] for m in sa.load(d.folder)[1]) and b.sem.magnification() == mag
+    d.close()
+
+
 def test_a_click_right_after_the_magnification_was_turned(ui, qtbot):
     """The magnification turned on the SEM itself and not polled yet: Center with stage / beam read it and
     move by the clicked share of the field now."""

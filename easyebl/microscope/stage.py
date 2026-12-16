@@ -477,11 +477,13 @@ class StageControl:
         return [pre, dict(targets)] if pre else [dict(targets)]
 
     def move(self, targets: dict, relative: bool = False, approach: bool = True,
-             clear_z: bool = False) -> concurrent.futures.Future:
+             clear_z: bool = False, free: bool = True) -> concurrent.futures.Future:
         """Move to *targets* {axis: value} in µm (X/Y/Z) or degrees (R/T); ``relative`` adds
         them to the current positions.  X / Y end with the one-way approach (module docstring)
         unless *approach* is False.  *clear_z* (absolute targets only): not all axes at once but one
-        group after the other, the sample kept away from the lens (:meth:`clear_plan`).  Runs on a thread of its own, its requests between the polls;
+        group after the other, the sample kept away from the lens (:meth:`clear_plan`).
+        *free* False: the motors stay on after the move (no S2) until :meth:`free_motors` or the next move.
+        Runs on a thread of its own, its requests between the polls;
         raises :class:`StageBusy` while another move is in progress.  The Future resolves with
         the final positions when every axis has stopped normally, else raises :class:`MotionError`."""
         tg = self._check_targets(targets, relative)
@@ -533,7 +535,7 @@ class StageControl:
                 res, err = None, e
             else:
                 err = None
-            for u in sorted(started):  # S2: motors of the moved controllers free (the worm gears hold them)
+            for u in sorted(started) if free else ():  # S2: motors of the moved controllers free (the worm gears hold them)
                 try:
                     self._job(lambda s, u=u: s.stage.motor_free(u, confirm=True), f"stage: S2 controller {u}")
                 except Exception as e:  # noqa: BLE001 - reported; the move result stands
@@ -545,6 +547,11 @@ class StageControl:
 
         threading.Thread(target=run, name="easyebl-stage-move", daemon=True).start()
         return fut
+
+    def free_motors(self, axes=("X", "Y")) -> None:
+        """S2 to the controllers of *axes*, as after every move (after moves with *free* False).  Blocking."""
+        for u in sorted({_CONTROLLER[a] for a in axes}):
+            self._job(lambda s, u=u: s.stage.motor_free(u, confirm=True), f"stage: S2 controller {u}")
 
     def retry(self, fut) -> concurrent.futures.Future:
         """The move of *fut* (a Future of :meth:`move` that ended) again, to the same targets: a relative

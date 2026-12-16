@@ -288,6 +288,23 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   (gray); the window says when mains falls there and which scan speeds show it.  An averaged image is replaced by one new
   frame.  *Save CSV…* keeps the spectrum.  On the simulators, set `EASYEBL_SIM_VIBRATION` (e.g. `60:0.05`, Hz:µm) before
   the start to have something to find.
+* **Tool → Stage analysis…**: how accurately the stage moves, measured in the image and not by its encoders – for shifts
+  the encoders do not show.  At low magnification (×100) the stage makes programs of X / Y moves about a sample (the
+  Faraday cup, the calibration sample, another recorded position, or where it is) and each image is matched to the first
+  one.  Tests, each with its check box: no movement (resolution, drift), scale, reversal (backlash, and how long an
+  approach has to be), small steps, after stopping (creep, and what releasing the motors does), return to the same
+  point after trips up to *Longest trip*, and **strategies**: the same trips with different approach distances and
+  directions, X and Y together or one after the other, motors held or released, in random order.  The sample should
+  show **one clear feature that does not repeat** (a grid is warned about).  Switch on the beam and focus first.  It asks
+  before it starts, with the range the stage will use: long trips go towards the Stage center, Z, T and R stay.  The
+  whole program waits meanwhile; *Abort* stops the stage and keeps what was measured.  Afterwards the stage is back at the
+  sample and the magnification as before.  Each run has a folder in `Documents\easyEBL\stage analysis`: `summary.txt`,
+  `moves.csv` (target, encoder and true position of every stop), `log.jsonl` (everything) and the images.
+* **Tool → Stage backlash check…**: the quick test, a few minutes.  With the stage's own moves and the present *X/Y
+  approach* the sample is reached from all eight directions, *Distance* (0.5 mm) away, *Rounds* (2) times; each arrival is
+  imaged.  It passes when every arrival is within *Target* (2 µm) of their mean in X and in Y, whatever the encoders
+  say; a steady drift is taken out and shown.  Not passed: it says whether the error depends on where the move came
+  from (the approach is too short) or not (slips).  Logged like the stage analysis, in `Documents\easyEBL\stage check`.
 * **Corrected View** (toolbar): the image turned into the **chip's coordinates** (CCS: the chip's map in
   force – typed or measured by Global Align – and the field rotation, so markers look as in the GDS) or the
   **stage's** (STS: the field rotation of the field size's field calibration turned back, the stage mirror

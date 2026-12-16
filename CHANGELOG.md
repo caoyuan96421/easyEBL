@@ -2,6 +2,10 @@
 
 ## After 0.9.5
 
+- SEM: *Tool → Stage analysis…* measures in the image how accurately the stage moves: backlash, reproducibility, creep,
+  slips the encoders do not show, and which way of approaching a position is best. Every run is logged with its images.
+- SEM: *Tool → Stage backlash check…*, a quick test: does the sample come back within 2 µm from every direction, with the
+  present X/Y approach?
 - Stage: a move of X and Y always ends with the same diagonal step, from (X − approach, Y − approach) to the target
   (before: an axis that travelled far enough in + skipped it). The two axes pull on each other, so this is more
   repeatable. Some moves take one step more.

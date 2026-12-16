@@ -223,6 +223,40 @@ class SEMWindow(QtWidgets.QMainWindow):
                                     "interference, pumps, the building")
         self.a_vibration.triggered.connect(lambda _=False: self.analyze_vibration())
         self.vibration = None  # VibrationDialog
+        self.a_stage_analysis = m.addAction("&Stage analysis…")
+        self.a_stage_analysis.setToolTip("how accurately the stage moves, measured in the image at low magnification: "
+                                         "backlash, reproducibility, slips, the best way of arriving")
+        self.a_stage_analysis.triggered.connect(lambda _=False: self.stage_analysis())
+        self.stage_analysis_dialog = None  # StageAnalysisDialog
+        self.a_stage_check = m.addAction("Stage &backlash check…")
+        self.a_stage_check.setToolTip("quick: does the sample come back to the same place from every direction, with the "
+                                      "stage's present approach?")
+        self.a_stage_check.triggered.connect(lambda _=False: self.stage_check())
+        self.stage_check_dialog = None  # StageCheckDialog
+
+    def stage_analysis(self):
+        """Tool → Stage analysis: its window (one); modal only while it runs."""
+        from .stage_analysis import StageAnalysisDialog
+
+        if self.stage_analysis_dialog is None:
+            self.stage_analysis_dialog = StageAnalysisDialog(self, parent=self)
+        return self._show_stage_tool(self.stage_analysis_dialog)
+
+    def stage_check(self):
+        """Tool → Stage backlash check: its window (one); modal only while it runs."""
+        from .stage_analysis import StageCheckDialog
+
+        if self.stage_check_dialog is None:
+            self.stage_check_dialog = StageCheckDialog(self, parent=self)
+        return self._show_stage_tool(self.stage_check_dialog)
+
+    @staticmethod
+    def _show_stage_tool(d):
+        if d.run is None:
+            d.refresh()
+        d.show()
+        d.raise_()
+        return d
 
     def analyze_vibration(self):
         """Tool → Analyze vibration pattern: its window (one, not modal), analysing the latest image."""
@@ -1420,6 +1454,10 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.cancel_pick()
         if self.vibration is not None:
             self.vibration.close()
+        for d in (self.stage_analysis_dialog, self.stage_check_dialog):
+            if d is not None:
+                d.abort()
+                d.close()
         if self.recording:  # offer to save what was recorded
             self.stop_record()
         tuner = self.autotune
