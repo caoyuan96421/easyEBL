@@ -2149,6 +2149,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.tab_schedule.b_clear_current.setEnabled(True)
             self.log(f"beam current measured: {self.measured_pa:.4g} pA (the following Exposures' dwell)")
             self.replan()  # the Exposures' dwell and beam time in the list
+        elif kind == "beam_current_reference":  # the saved map scaled to it: the current at the map's 0 % point
+            self.measured_pa = float(data["current_pa"])
+            self.replan()
         elif kind == "beam_current_map":
             self.measured_map = data["current_map"]
             fs = self._run_field_size()

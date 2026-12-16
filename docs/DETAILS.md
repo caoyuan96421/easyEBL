@@ -366,6 +366,8 @@ Cup detection (`find_cup_centre`): σ 1.5 px smoothing; thresholds at 15 / 30 / 
 
 Map (`_map_current`): the stage moves the cup to nx × ny points (`map_n` 4 × 4; GUI 2–20) over `map_extent` 0.8 of the field, top row first: `s = s0 + B⁻¹·(centre − t)`; a full-field image of `map_pixels` 512 finds it at each (else a click). Ratio = I / I_centre; the centre reading is an extra point (nx·ny + 1 points). Saved per field size in litho.json at once.
 
+Saved map (`_scale_saved_map`): the current `I_m` read with the cup found at (x, y) gives the reference `I_centre = I_m / ratio(x, y)` (`CurrentMap.reference_from`), so the map equals `I_m` at the cup, wherever it is in the field. The log shows both. Cup outside the map's points: the nearest point's ratio, with a WARNING. `measured_pa` is then the reference; the Beam monitor shows `I_m`. A typed value is taken as the reference.
+
 Correction (`CurrentMap.correct_samples`): per point, at its XCS position, after quantisation: `n' = max(1, round(n · I_centre / I(x, y)))`. Linear interpolation (Delaunay) between points, nearest outside. Point step and positions unchanged; fewer than 5 samples accepted.
 
 | Failure of | Choices |

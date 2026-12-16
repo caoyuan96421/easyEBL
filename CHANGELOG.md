@@ -5,6 +5,9 @@
 - Stage: a move that fails asks **Retry** or **Abort** in the *Stage moving* window itself. Retry moves to the same
   target again. Only after Abort does the step that moved the stage (beam calibration, beam current, exposure, …)
   report the error and offer its own choices.
+- **Fixed: wrong dose with *Use saved map* when the cup was not where it was for the map.** The current measured was
+  taken as the one at the map's 0 % point, wherever in the field the cup was found. The map is now scaled to equal the
+  measured current at the cup. Exposures with a saved map before this are off by the map's value at the cup.
 - Fixed: the beam current map's colours were drawn with X and Y swapped once the EDS module had been loaded. Only the
   picture was wrong: the points, their values and the dwell correction were right.
 - Fixed: "the stage is at …, 1.02 µm from the target". An axis already within 1 µm of its target was told to hold

@@ -880,7 +880,8 @@ new one).
   - **Measure beam current map**: measured at the centre, then mapped across the field (below), the map
     saved for the field size.  A failed map asks: *Retry*, **Use the centre current without a map and
     continue**, or *Abort the run*.
-  - **Use saved map and measure at centre**: measured at the centre; the map saved for the field size
+  - **Use saved map and measure at centre**: measured at the centre; the map saved for the field size,
+    scaled so that it equals the measured current where the cup was found,
     corrects the dwell (not mapped again).  None saved: the run does not start.
 
   The magnification is first set back to the field size's when it differs; the image the

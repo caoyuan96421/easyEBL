@@ -57,6 +57,20 @@ class CurrentMap:
             out[bad] = near(q[bad])
         return out
 
+    def covers(self, x: float, y: float) -> bool:
+        """(x, y) lies between the measured points (outside: the nearest point's current is used)."""
+        from scipy.spatial import Delaunay
+
+        try:
+            return bool(Delaunay(self.points_um).find_simplex([[float(x), float(y)]])[0] >= 0)
+        except Exception:  # noqa: BLE001 - fewer than 3 points, or on a line
+            return False
+
+    def reference_from(self, current_pa: float, x: float, y: float) -> float:
+        """The reference current (pA, where the map is 0 %) when *current_pa* was measured at (x, y): the map
+        scaled so that it is *current_pa* there."""
+        return float(current_pa) / float(self.at([[x, y]])[0])
+
     def correct_samples(self, pts, samples) -> np.ndarray:
         """Whole samples per point after the correction: ``max(1, round(n · I_ref / I(x, y)))`` (points
         with 0 samples stay 0)."""

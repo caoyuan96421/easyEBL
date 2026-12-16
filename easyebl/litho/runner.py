@@ -1476,7 +1476,10 @@ class ScheduleRunner:
                 else [])
         text, cup = self._with_fallback(i, lambda: self._centre_current(i, op), back)
         if op.mode == "saved_map":
-            text += f"; saved {self._use_saved_map(f'step {i + 1}').describe()}"
+            m = self._use_saved_map(f"step {i + 1}")
+            text += f"; saved {m.describe()}"
+            if cup is not None:  # (a typed value: taken as the current at the map's 0 % point)
+                text += self._scale_saved_map(i, m, *cup[1:])
         elif op.mode == "map" and cup is not None:  # (fallen back to the typed value: nothing to map against)
             m = self._with_fallback(i, lambda: self._map_current(i, op, *cup),
                                     [("Use the centre current without a map and continue", lambda: None)])
@@ -1485,6 +1488,21 @@ class ScheduleRunner:
             else:
                 text += "; no map (fell back)"
         return text
+
+    def _scale_saved_map(self, i: int, m, cup: tuple, a: float) -> str:
+        """The saved map *m* scaled to the current *a* (A) read at *cup*, wherever in the field the cup was found:
+        the current in force is then the one at the map's 0 % point."""
+        x, y = cup
+        pa = a * 1e12
+        ratio = pa / m.reference_from(pa, x, y)
+        self.current_pa = self.measured_pa = pa / ratio
+        self.log(f"step {i + 1}: {pa:.4g} pA measured at ({x:+.1f}, {y:+.1f}) µm, where the saved map is "
+                 f"{100 * (ratio - 1):+.1f} %: {self.current_pa:.4g} pA at the map's 0 % point")
+        if not m.covers(x, y):
+            self.log(f"step {i + 1}: WARNING the cup is outside the saved map's points: the nearest point's value is "
+                     "used, the dose is less certain (measure the current with the cup nearer the field centre)")
+        self._emit("beam_current_reference", index=i, current_pa=self.current_pa)
+        return f", {self.current_pa:.4g} pA at its 0 % point"
 
     def _typed_current(self, i: int, op: BeamCurrentStep) -> tuple:
         """The typed current in force: (text, None)."""

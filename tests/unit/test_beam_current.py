@@ -502,3 +502,66 @@ def test_a_failed_measurement_falls_back_when_the_user_says(frac_gds):
     assert r.run() == "done" and r.current_pa == pytest.approx(250.0) and r.current_map is None
     assert hw.errors[0].fallback == "Use the centre current without a map and continue"
     assert hw.exposures[0]["params"].current_map is None
+
+
+@pytest.mark.parametrize("found", [(30.0, -20.0), (-35.0, 35.0), (3.0, 0.0)])
+def test_a_saved_map_is_scaled_to_the_current_where_the_cup_is(frac_gds, found):
+    """The cup found anywhere in the field: the map equals the measured current there – the current used at every
+    point is the beam's, also for a run from the Exposure later."""
+    from easyebl.litho.currentmap import CurrentMap
+
+    g = [(x, y) for x in (-40.0, 0.0, 40.0) for y in (-40.0, 0.0, 40.0)]
+    ratio = lambda x, y: 1.0 + 0.01 * x - 0.004 * y  # noqa: E731
+    m = CurrentMap(g, [ratio(*p) for p in g], 999.0, 100.0)
+    bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
+    hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0), beam_current_a=250e-12)
+    s = _schedule(frac_gds, mode="saved_map")
+    events = []
+    r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES, calibration=CAL,
+                       current_maps={s.field_size: m}, on_event=lambda k, d: events.append((k, d)))
+    r._find_cup = lambda *a: found
+    hw.read_beam_current = lambda x, y, *a: 250e-12 * ratio(x, y)  # 250 pA at the 0 % point
+    assert r.run() == "done", r.states
+    assert r.current_pa == pytest.approx(250.0) and r.measured_pa == pytest.approx(250.0)
+    assert r.current_pa * m.at([found])[0] == pytest.approx(250.0 * ratio(*found))  # the map at the cup: as measured
+    assert hw.exposures[0]["params"].area_dwell() == pytest.approx(300.0 * 1e-14 * 0.02 ** 2 / 250e-12)
+    assert hw.exposures[0]["params"].current_map is m
+    assert [d["current_pa"] for k, d in events if k == "beam_current"] == [pytest.approx(250.0 * ratio(*found))]
+    assert [d["current_pa"] for k, d in events if k == "beam_current_reference"] == [pytest.approx(250.0)]
+    assert m.covers(*found) and not m.covers(60.0, 0.0)
+
+
+def test_the_dose_is_right_with_a_saved_map_when_the_cup_has_shifted(frac_gds):
+    """The map measured; later the cup is elsewhere (the last one: a corner with about half the current) and the saved
+    map is used: the dose delivered (dwell × the beam's current there) is the same all over the field, and the one
+    asked for.  Nothing mocked: the cup is found in the image, the current read there."""
+    profile = lambda x, y: 1.0 + 0.0065 * x + 0.0065 * y  # noqa: E731 - 0.48 … 1.52 over ±40 µm
+    bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
+    kw = dict(library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES, calibration=CAL)
+
+    def run(mode, shift, pa, **more):
+        hw = SimulatedHardware(start=ORIGIN, cup_at=((CUP[0] + shift[0], CUP[1] + shift[1]), 3.0),
+                               beam_current_a=pa * 1e-12)
+        hw.current_profile = profile
+        s = _schedule(frac_gds)
+        s[2].mode, s[2].map_n, s[2].map_extent = mode, (3, 3), 0.8
+        found = []
+        r = ScheduleRunner(s, hw, on_event=lambda k, d: found.append(d["centre_um"]) if k == "beam_current" else None,
+                           **kw, **more)
+        assert r.run() == "done", (r.states, hw.errors)
+        return r, hw, found[0], s.field_size
+
+    r, _, at0, size = run("map", (5.0, -4.0), 250.0)  # the cup not at the field's centre for the map either
+    m = r.measured_map
+    assert m.at([at0]) == pytest.approx([1.0]) and np.hypot(*at0) > 5.0
+    pts = np.array([(x, y) for x in (-35.0, 0.0, 35.0) for y in (-35.0, 0.0, 35.0)])
+    seen = []
+    for shift in ((5.0, -4.0), (0.0, 0.0), (-20.0, 10.0), (35.0, 35.0), (-35.0, 35.0), (35.0, -35.0), (-35.0, -35.0)):
+        r, hw, at, _ = run("saved_map", shift, 400.0, current_maps={size: m})  # another beam current by now
+        p = hw.exposures[0]["params"]
+        seen.append(profile(*at))
+        n = 100_000  # (many samples: no rounding to speak of)
+        dwell = p.area_dwell() * p.current_map.correct_samples(pts, np.full(len(pts), n)) / n
+        dose = dwell * 400e-12 * np.array([profile(x, y) for x, y in pts]) / (p.area_step_um * 1e-4) ** 2  # C/cm²
+        assert dose * 1e6 == pytest.approx(np.full(len(pts), 300.0), rel=0.02), (shift, at, dose * 1e6)
+    assert min(seen) < 0.6 and max(seen) > 1.4  # the cup was in corners with little and with much current
