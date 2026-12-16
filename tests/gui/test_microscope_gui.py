@@ -262,6 +262,51 @@ def test_stage_move_wait_dialog(qtbot, bundle):
     assert d.stopped and d.result() == 0 and not stage.busy
 
 
+@pytest.mark.parametrize("answer", ["retry", "abort"])
+def test_a_failed_move_is_asked_about_in_the_stage_moving_dialog(qtbot, bundle, monkeypatch, answer):
+    """Retry in the dialog: to the same place (a relative move not by its distance again); Abort: the error goes to
+    the caller.  A refused target is not asked about."""
+    from PySide6 import QtCore, QtWidgets
+
+    from easyebl.microscope.movewait import StageMoveDialog, run_blocking_move
+    from easyebl.microscope.s3000 import MotionError
+
+    stage = bundle.stage
+    stage.refresh(("X", "Y")).result(10)
+    x0, real, fails = stage.positions["X"], stage._settle, []
+
+    def settle(setpoints, gen):
+        real(setpoints, gen)
+        if not fails:  # the stage is there, the move fails all the same
+            fails.append(1)
+            raise MotionError("did not settle")
+
+    monkeypatch.setattr(stage, "_settle", settle)
+    seen = []
+
+    def click():
+        d = QtWidgets.QApplication.activeModalWidget()
+        if isinstance(d, StageMoveDialog) and d.problem is not None:
+            seen.append((d.problem, d.b_retry.isVisible(), d.b_stop.isVisible()))
+            (d.b_retry if answer == "retry" else d.b_abort).click()
+
+    t = QtCore.QTimer(interval=50, timeout=click)
+    t.start()
+    if answer == "retry":
+        pos = run_blocking_move(stage, {"X": 300.0}, relative=True)
+        assert pos["X"] == pytest.approx(x0 + 300.0, abs=1.0) and len(seen) == 1  # (there already: not moved again)
+    else:
+        with pytest.raises(MotionError, match="did not settle"):
+            run_blocking_move(stage, {"X": 300.0}, relative=True)
+        assert len(seen) == 1
+    assert seen[0] == ("MotionError: did not settle", True, False) and not stage.busy
+    seen.clear()
+    with pytest.raises(ValueError):
+        run_blocking_move(stage, {"T": 80.0})
+    t.stop()
+    assert not seen
+
+
 
 def test_sem_scan_mode_is_read_back(qtbot, bundle):
     """R SCAN (answered by the S-3000 though not in its manual): the window shows the SEM's own scan mode;

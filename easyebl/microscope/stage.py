@@ -499,6 +499,7 @@ class StageControl:
                               relative=relative)
         fut: concurrent.futures.Future = concurrent.futures.Future()
         fut._axes = axes
+        fut._request = (dict(tg), relative, approach, clear_z)  # for retry()
         with self._lock:
             self._moves.append(fut)
 
@@ -523,7 +524,7 @@ class StageControl:
                 if clear_z:
                     res = self._run_clear(tg, approach, gen, started)
                 else:
-                    res = self._run_move(tg, relative, approach, gen, started)
+                    res = self._run_move(tg, relative, approach, gen, started, fut)
             except BaseException as e:  # noqa: BLE001 - delivered to the caller
                 res, err = None, e
             else:
@@ -540,6 +541,17 @@ class StageControl:
 
         threading.Thread(target=run, name="easyebl-stage-move", daemon=True).start()
         return fut
+
+    def retry(self, fut) -> concurrent.futures.Future:
+        """The move of *fut* (a Future of :meth:`move` that ended) again, to the same targets: a relative
+        move goes to where it was to end, not by its distance once more."""
+        tg, relative, approach, clear_z = fut._request
+        return self.move(tg, relative=relative, approach=approach, clear_z=clear_z)
+
+    @property
+    def stop_count(self) -> int:
+        """Incremented by every :meth:`stop`."""
+        return self._stop_gen
 
     def _job(self, fn, what: str, timeout: float = 60.0):
         """One request of a move on the stage link (between the polls); waits for it."""
@@ -591,7 +603,7 @@ class StageControl:
             self._run_move(group, False, approach, gen, started)
         return {a: self.positions[a] for a in AXES}
 
-    def _run_move(self, tg: dict, relative: bool, approach: bool, gen: int, started: set) -> dict:
+    def _run_move(self, tg: dict, relative: bool, approach: bool, gen: int, started: set, fut=None) -> dict:
         """The move (on its own thread): start positions, legs, final positions.  *started*
         collects the controllers a C0 went to."""
         for u in sorted({_CONTROLLER[a] for a in tg}):  # where the axes are now
@@ -607,6 +619,8 @@ class StageControl:
         if "R" in absolute and abs(absolute["R"]) > R_SOFT_LIMIT_DEG - self.r_backlash_deg:
             raise ValueError(f"R: target {absolute['R']:.1f}° (controller coordinate) is beyond the "
                              f"soft limits ±{R_SOFT_LIMIT_DEG:g}°")
+        if fut is not None and relative:  # tried again: to the same place, not by the same distance
+            fut._request = (dict(absolute), False, approach, False)
         near = [a for a, v in absolute.items()
                 if cur.get(a) is not None and abs(_offset(a, cur[a], v)) < SKIP_BELOW.get(a, 0.0)]
         moving = {_CONTROLLER[a] for a in absolute if a not in near}

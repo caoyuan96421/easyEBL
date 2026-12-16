@@ -304,6 +304,13 @@ class LithoHardware:
         reading; None: not known – then :meth:`read_stage` is asked)."""
         raise NotImplementedError
 
+    #: how far X / Y may end from a move's target (µm): the runner's, set with it
+    stage_tolerance_um = 1.0
+
+    def move_notes(self) -> list:
+        """What the moves since the last call had to say (failures and the user's answers), for the log."""
+        return []
+
     def read_stage(self) -> tuple | None:
         """The stage position (X, Y) read fresh from the instrument (after a move)."""
         return self.stage_position()
@@ -907,6 +914,7 @@ class ScheduleRunner:
         self.fs_name = self.fset.field_size if self.fset is not None else ""
         self.positions = {k: replace(v) for k, v in (positions or {}).items()}
         self.tolerance = float(stage_tolerance_um)
+        self.hw.stage_tolerance_um = self.tolerance
         self.review = review
         self.review_beam = review_beam
         self.beamcals = list(beamcals or [])
@@ -2265,6 +2273,14 @@ class ScheduleRunner:
             self.log(f"step {i + 1}, {where}: resumed at {point.start / rate:.3f} s")
             write = partial(self.hw.resume_exposure, point)
 
+    def _hw_move(self, *target):
+        """The hardware's move (it asks Retry / Abort itself when it fails); its notes to the log."""
+        try:
+            return self.hw.move_stage(*target)
+        finally:
+            for t in self.hw.move_notes():
+                self.log(t)
+
     def move_stage(self, x: float, y: float, z: float | None = None, z_limit: bool = True) -> tuple:
         """Move and check the position the move ended with (its own last reading – no second read)
         against the target: ``StageError`` when X or Y is off by more than the tolerance; returns
@@ -2272,7 +2288,7 @@ class ScheduleRunner:
         refused (``StageError``) before anything moves (*z_limit* False: not – the column set to the
         field size's Z)."""
         if z is None:
-            pos = self.hw.move_stage(float(x), float(y))
+            pos = self._hw_move(float(x), float(y))
         else:
             z = float(z)
             if z < 0:
@@ -2284,7 +2300,7 @@ class ScheduleRunner:
             if z_limit and abs(z - z0) > limit:
                 raise StageError(f"Z would move by {z - z0:+.1f} µm (from {z0:.1f} to {z:.1f}), more than the "
                                  f"schedule allows ({limit:g} µm): check Z_cal")
-            pos = self.hw.move_stage(float(x), float(y), z)
+            pos = self._hw_move(float(x), float(y), z)
             zr = self.hw.stage_z()
             if zr is None or abs(zr - z) > max(self.tolerance, 1.0):
                 raise StageError(f"the stage Z reads {zr} µm after the move, not {z:.1f}")

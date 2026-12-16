@@ -835,7 +835,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         """Every move: the modal Stage moving window (live positions, STOP) until it has ended."""
         from .movewait import StageMoveDialog
 
-        if fut.done():
+        if fut.done() and (fut.cancelled() or fut.exception() is None):
             return
         d = StageMoveDialog(self.stage, fut, desc, self.b_stop.window())  # the window showing the Stage panel
         d.setWindowModality(QtCore.Qt.ApplicationModal)

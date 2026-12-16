@@ -131,6 +131,7 @@ class BackendHardware(LithoHardware):
         self.status = lambda text: None  # set by the window (what the run waits for)
         self.move_dialog = None  # the "Stage moving" dialog while a programmed move runs
         self.move_dialogs = 0  # how many were shown
+        self._move_notes: list = []  # see move_notes
         self.focus_prompt = None  # the "focus and stigmate" prompt while it waits
         self.on_focus_prompt = lambda on: None  # (GUI thread) True: the prompt shows, False: answered
 
@@ -278,7 +279,9 @@ class BackendHardware(LithoHardware):
     def move_stage(self, x, y, z=None):
         """One programmed move (one-way approach in X / Y; Z too when given), behind the modal "Stage moving" dialog of
         the microscope module: it blocks the user's interaction until the move ends and has STOP.
-        A move already in progress (e.g. the user's) is waited for first.  Abort stops the stage."""
+        A move already in progress (e.g. the user's) is waited for first.  Abort stops the stage.
+        A move that fails, or ends farther from the target than :attr:`stage_tolerance_um`, is asked about in that
+        dialog (Retry / Abort); only after Abort there its error is raised."""
         from ...microscope import StageBusy
 
         st = self.stage
@@ -294,8 +297,17 @@ class BackendHardware(LithoHardware):
             fut = st.move(targets)
         except StageBusy as e:
             raise RuntimeError(f"stage busy: {e}") from e
-        self.bridge.call(lambda done: self._show_move(st, fut, f"lithography: to {where}", done), on_cancel=st.stop)
-        final = fut.result(st.move_timeout_s + 30)  # the positions the move ended with, or its error
+
+        def off(final):
+            """Why where the move ended is not good enough (as ScheduleRunner.move_stage checks it), or None."""
+            lim = {"X": self.stage_tolerance_um, "Y": self.stage_tolerance_um, "Z": max(self.stage_tolerance_um, 1.0)}
+            bad = {a: final[a] - v for a, v in targets.items() if final.get(a) is not None and abs(final[a] - v) > lim[a]}
+            return None if not bad else ("the stage is " + ", ".join(f"{a} {d:+.2f} µm" for a, d in bad.items())
+                                         + f" from the target (tolerance {self.stage_tolerance_um:g} µm)")
+
+        last = self.bridge.call(lambda done: self._show_move(st, fut, f"lithography: to {where}", done, off),
+                                on_cancel=st.stop)
+        final = (last or fut).result(st.move_timeout_s + 30)  # the positions the move ended with, or its error
         x_, y_ = (final or {}).get("X"), (final or {}).get("Y")
         return None if x_ is None or y_ is None else (float(x_), float(y_))
 
@@ -313,18 +325,25 @@ class BackendHardware(LithoHardware):
             threading.Event().wait(0.1)
             t += 0.1
 
-    def _show_move(self, st, fut, description, done):
-        """(GUI thread) The modal wait dialog until *fut* is done; then resolves *done*."""
+    def _show_move(self, st, fut, description, done, check=None):
+        """(GUI thread) The modal wait dialog until *fut* is done – after a failure until the user chose Abort or a
+        Retry worked; then resolves *done* with the last try's Future."""
         from ...microscope.movewait import StageMoveDialog
 
-        if not fut.done():
-            d = StageMoveDialog(st, fut, description, self.parent)
-            self.move_dialog = d
-            self.move_dialogs += 1
+        d = StageMoveDialog(st, fut, description, self.parent, check=check, cancelled=self.bridge.cancelled.is_set)
+        self.move_dialog = d
+        self.move_dialogs += 1
+        try:
             d.exec()
+        finally:
             self.move_dialog = None
+            self._move_notes += d.notes
             d.deleteLater()
-        done.set_result(True)
+        done.set_result(d.future)
+
+    def move_notes(self):
+        out, self._move_notes = self._move_notes, []
+        return out
 
     # ---------------------------------------------------------------- column
     def set_image_lag(self, lag_us):

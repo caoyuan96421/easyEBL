@@ -1933,6 +1933,60 @@ def test_sem_center_with_stage_in_the_program(ui, qtbot):
     assert st.positions["Y"] == pytest.approx(y0 - 3.0, abs=1.0)
 
 
+def test_a_programmed_move_that_misses_is_asked_about_in_its_dialog(ui, qtbot, monkeypatch):
+    """A lithography move that ends beyond the tolerance: Retry in the Stage moving dialog moves again, the caller sees
+    nothing of it; Abort hands it on."""
+    import threading
+
+    w = ui.open("litho")
+    w.ask_on_close = False
+    hw, st = w.hw, ui.backend.microscope.stage
+    st.refresh(("X", "Y")).result(30)
+    x, y = st.positions["X"] + 200.0, st.positions["Y"] + 200.0
+    real, misses = st._run_move, []
+
+    def run_move(*a, **kw):
+        end = dict(real(*a, **kw))
+        if misses:
+            end["Y"] -= misses.pop(0)
+        return end
+
+    monkeypatch.setattr(st, "_run_move", run_move)
+
+    def move(answer):
+        out, asked = {}, []
+
+        def job():
+            try:
+                out["pos"] = hw.move_stage(x, y)
+            except Exception as e:  # noqa: BLE001
+                out["error"] = e
+
+        t = threading.Thread(target=job, daemon=True)
+        t.start()
+
+        def step():
+            d = hw.move_dialog
+            if d is not None and d.problem is not None:
+                asked.append(d.problem)
+                (d.b_retry if answer == "retry" else d.b_abort).click()
+            return not t.is_alive()
+
+        timer = QtCore.QTimer(interval=50, timeout=step)
+        timer.start()
+        qtbot.waitUntil(lambda: not t.is_alive(), timeout=60000)
+        timer.stop()
+        return out, asked
+
+    misses[:] = [2.5]
+    out, asked = move("retry")
+    assert out["pos"] == pytest.approx((x, y), abs=1.0) and len(asked) == 1 and "tolerance 1 µm" in asked[0]
+    assert [n.split(":")[0] for n in hw.move_notes()] == ["stage move failed", "stage move"] and not hw.move_notes()
+    misses[:] = [2.5]
+    out, asked = move("abort")
+    assert len(asked) == 1 and abs(out["pos"][1] - y) > 1.0  # (the runner refuses that position: StageError)
+
+
 def test_a_click_right_after_the_magnification_was_turned(ui, qtbot):
     """The magnification turned on the SEM itself and not polled yet: Center with stage / beam read it and
     move by the clicked share of the field now."""

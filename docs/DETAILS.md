@@ -240,7 +240,9 @@ Stage move checks (`ScheduleRunner.move_stage`):
 | X, Y after the move (each axis) | ≤ `stage_tolerance_um` (default **1.0** µm; Stage → Stage settings…) |
 | Z after the move | ≤ max(tolerance, 1 µm) |
 
-`easyebl/microscope/stage.py:StageControl` itself waits until X/Y/Z read within 1 µm of the setpoint, at most 30 s. `BackendHardware.stage_z` returns the microscope module's last reading, not a fresh one.
+A move that fails, or ends beyond these X / Y / Z limits, first asks in the *Stage moving* dialog (`StageMoveDialog`): **Retry** (`StageControl.retry`: the same targets; a relative move to where it was to end) or **Abort**. Only Abort hands the error to the step, which then asks by itself (its own Retry / …). Not asked: STOP, a refused target, an aborted run. The failures and answers are in the run's log. After the step's stage moves during *Focus at the chips' WD*, back to Z_cal and back to the cup, the step's Retry repeats that move only.
+
+`easyebl/microscope/stage.py:StageControl` itself waits until X/Y/Z read within 1 µm of the setpoint and steady, at most 30 s. `BackendHardware.stage_z` returns the microscope module's last reading, not a fresh one.
 
 ### Focus by hand
 

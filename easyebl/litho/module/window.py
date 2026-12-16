@@ -1813,6 +1813,9 @@ class LithoWindow(QtWidgets.QMainWindow):
                 self.sig.event.emit("log", {"text": f"stage at {where}"})
             except Exception as e:  # noqa: BLE001
                 self.sig.event.emit("log", {"text": f"ERROR stage move: {type(e).__name__}: {e}"})
+            finally:
+                for t in self.hw.move_notes():
+                    self.sig.event.emit("log", {"text": t})
 
         threading.Thread(target=job, name="litho-goto", daemon=True).start()
 

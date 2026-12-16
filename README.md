@@ -550,7 +550,8 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   X / Y / Z / T are read until they are **within 1 µm** (T 0.01°) of the target and no longer closing in
   (two readings within 0.2 µm; they may still move after reporting stopped) – up to 30 s, then the move fails; R does not correct: its one reading after stopped must be within 0.01°.  Then `S2`
   (motors free – the worm gears hold the stage) – also when it fails or is stopped.  A second move
-  meanwhile is refused (`StageBusy`).  Subsystems that move the stage on their own show the modal
+  meanwhile is refused (`StageBusy`).  A move that fails asks in the wait dialog: **Retry** (the same targets) or
+  **Abort**; only then does the error reach the step or command that moved.  Subsystems that move the stage on their own show the modal
   wait dialog of `easyebl.microscope.movewait` (`run_blocking_move`, `StageMoveDialog`, with STOP).
 * **Wiring.** Imaging and EDS use the column through `MicroscopeControl`.  `FieldScale`
   (`microscope/coupling.py`) keeps the DAQ field at `K / magnification` (the global field calibration,
