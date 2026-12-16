@@ -89,7 +89,8 @@ class DAQConfig:
     #: whole field of a few seconds fits; nothing is changed during an exposure, so the latency costs
     #: nothing.  Memory: about 8 bytes a sample in the driver (10 s at 2 MS/s ≈ 160 MB)
     litho_buffer_s: float = 10.0
-    start_fill_s: float = 1.0  # a long buffer: the clock starts with this much queued, the rest fills while it runs
+    start_fill_s: float = 10.0  # the clock starts with this much queued (at most the buffer less one piece): a
+    # litho exposure has its whole buffer from the first point on
     max_piece_s: float = 0.125  # the largest single write (s): abort and progress stay prompt with a long buffer
     #: abort with more than this queued (s): the clock stopped at once, then the static safe state (blank
     #: first) – else the clocked safe tail plays after what is queued

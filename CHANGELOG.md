@@ -2,6 +2,8 @@
 
 ## After 0.9.5
 
+- Lithography: the 10 s output buffer is filled before the beam starts writing a field (before: the beam started with
+  1 s queued). A field shorter than that is queued whole. Abort works during the fill, and nothing is written then.
 - Lithography: the beam monitor is cleared when a field's write starts, so it shows that field's pattern only.
 - Marker alignment: a green crosshair across the whole SEM image marks the centre (before: a small cross).
 - Stage: **Exchange Position**, a green button that takes X, Y, Z, T and R to where the sample is exchanged, lowering

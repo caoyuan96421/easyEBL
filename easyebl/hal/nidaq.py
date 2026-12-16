@@ -18,9 +18,10 @@ Timing model
   buffer stays nearly full and AI is read every piece – a steady, low-jitter
   data flow.  The AI buffer (≥ 4 s) is drained into one preallocated array
   between writes.
-* The clock starts once the buffer is full, or once ``start_fill_s`` is queued
-  (a long buffer – lithography's – then fills up while the beam writes, as the
-  host runs ahead), so a stream can never block on its own prefill.
+* The clock starts once the buffer is full (less one piece), once
+  ``start_fill_s`` is queued (10 s: lithography's whole buffer) or once the
+  whole stream is, so a stream can never block on its own prefill.  An abort
+  during the prefill plays nothing: the clock is never started.
 * Every stream ends with a clocked safe tail: blank while holding the last
   position (``tail_hold_s``, covers blanker latency), then park.  An abort
   plays the same tail instead of freezing the lines – when at most
@@ -590,7 +591,7 @@ class NIDAQBackend(DAQBackend):
 
             # ---- prefill (all but one piece of the buffer, at most start_fill_s) before starting the clock
             exhausted = False
-            while st["queued"] + piece <= start_n:
+            while st["queued"] + piece <= start_n and not (abort is not None and abort.is_set()):
                 try:
                     c = next(it)
                 except StopIteration:
@@ -598,15 +599,17 @@ class NIDAQBackend(DAQBackend):
                     break
                 write(c)
                 st["written"] += len(c)
-                st["n_real"] = st["written"]
-            mon.written = st["written"]
-            if exhausted:
-                write(self._safe_tail(last_xy, n_tail_park, rate))
-            if not st["started"]:
-                start_tasks()
+                st["n_real"] = mon.written = st["written"]
+            if abort is not None and abort.is_set() and not st["started"]:
+                aborted = hard_stop = True  # nothing has been played: the clock is not started at all
+            else:
+                if exhausted:
+                    write(self._safe_tail(last_xy, n_tail_park, rate))
+                if not st["started"]:
+                    start_tasks()
 
             # ---- stream
-            while not exhausted:
+            while not exhausted and not hard_stop:
                 if abort is not None and abort.is_set():
                     aborted = True
                     backlog = st["queued"] - int(ao.out_stream.total_samp_per_chan_generated)
@@ -637,7 +640,7 @@ class NIDAQBackend(DAQBackend):
             target = 0 if hard_stop else n_real + (n_hold + n_tail_park // 2 if aborted else 0)
             timeout = cfg.abort_drain_timeout_s if aborted else cfg.write_timeout_s + buf / rate
             deadline = time.perf_counter() + timeout
-            while True:
+            while st["started"]:
                 drain()
                 gen = int(ao.out_stream.total_samp_per_chan_generated)
                 mon.generated = gen
@@ -657,7 +660,9 @@ class NIDAQBackend(DAQBackend):
             mon.running = False
             # stop the clock master first so DO/AI freeze together, then release everything;
             # safe_state() (blank first, then park) runs only after the tasks are closed.
-            if hard_stop and ao is not None:
+            if hard_stop and not st["started"]:
+                st["generated"] = 0
+            elif hard_stop and ao is not None:
                 try:
                     st["generated"] = int(ao.out_stream.total_samp_per_chan_generated)
                 except Exception:  # noqa: BLE001

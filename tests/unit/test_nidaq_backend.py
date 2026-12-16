@@ -125,7 +125,7 @@ def test_abort_plays_safe_tail(fake):
 
     def gen():
         for k in range(100):
-            if k == 30:
+            if k == 80:  # the clock runs (the prefill: 200 000 samples)
                 h.abort()
             yield OutputChunk(np.full(3000, 2.0), np.zeros(3000), np.zeros(3000, bool))
 
@@ -146,8 +146,8 @@ def test_abort_with_a_long_buffer_queued_stops_at_once(fake):
     fake.gen_lag = int(5 * rate)  # 5 s written but not yet generated
 
     def gen():
-        for k in range(300):
-            if k == 200:
+        for k in range(500):
+            if k == 400:  # after the prefill
                 h.abort()
             yield OutputChunk(np.full(3000, 2.0), np.zeros(3000), np.zeros(3000, bool))
 
@@ -160,17 +160,34 @@ def test_abort_with_a_long_buffer_queued_stops_at_once(fake):
     assert "stop" in log and len(fake.static_do) > n_static and mgr.beam_state.blank
 
 
-def test_long_buffer_starts_early_in_small_pieces(fake):
-    """A 10 s buffer: the clock starts with start_fill_s queued, the writes stay ≤ max_piece_s."""
+def test_abort_during_the_prefill_plays_nothing(fake):
+    mgr, be = make(fake)
+    h = mgr.get_handle("t")
+
+    def gen():
+        for k in range(1000):
+            if k == 100:  # 3 s of the 10 s queued
+                h.abort()
+            yield OutputChunk(np.full(3000, 2.0), np.zeros(3000), np.zeros(3000, bool))
+
+    r = h.run_stream(100e3, gen(), latency_s=10.0)
+    assert r.aborted and r.samples_written == 0
+    assert "easyebl_ao" not in [v for ev, v in fake.log if ev == "start"]
+    assert mgr.beam_state.blank and not mgr.is_busy
+
+
+def test_long_buffer_is_full_before_the_clock_starts(fake):
+    """A 10 s buffer: filled (less one piece) before the clock starts, the writes stay ≤ max_piece_s."""
     mgr, be = make(fake)
     rate = 100e3
-    n = 600_000
+    n = 1_500_000
     r = mgr.get_handle("t").run_stream(rate, [OutputChunk(np.zeros(n), np.zeros(n), np.zeros(n, bool))],
                                        latency_s=10.0)
     cfg = mgr.config
     assert r.info["buffer_samples"] == int(10 * rate) and not r.info["hard_stop"]
     assert r.info["piece_samples"] == int(cfg.max_piece_s * rate)
-    assert fake.max_prestart_queue <= cfg.start_fill_s * rate
+    piece = int(cfg.max_piece_s * rate)
+    assert 10 * rate - 2 * piece < fake.max_prestart_queue <= 10 * rate
     assert max(v for ev, v in fake.log if ev == "ao_write") <= int(cfg.max_piece_s * rate) + 2000  # (+ the tail)
     assert r.samples_written == n and r.info["max_write_gap_s"] >= 0.0
 

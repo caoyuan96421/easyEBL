@@ -988,7 +988,7 @@ Global magnification model (`microscope/coupling.py:FieldScale`):
 | `min_buffer_s` | 1.0 s | same | default-stream buffer floor in time |
 | `min_latency_samples` | 16 384 | same | floor when `latency_s` is given |
 | `litho_buffer_s` | 10.0 s | same | `latency_s` of lithography exposures |
-| `start_fill_s` | 1.0 s | same | queued before the clock starts (long buffers) |
+| `start_fill_s` | 10.0 s | same | queued before the clock starts (at most the buffer less one piece) |
 | `max_piece_s` | 0.125 s | same | largest single write |
 | `abort_tail_max_s` | 1.0 s | same | more than this queued at an abort → hard stop |
 | `usb_xfer_req_size` | None | None | optional USB transfer request size |
@@ -1218,7 +1218,7 @@ Buffer arithmetic:
 - AI buffer `max(4·buf, 4 s·rate)` samples per channel, read after every piece.
 - Write timeout per call `max(2 s, 4·piece/rate)`.
 - Imaging, 2 MS/s, 250 ms: buf 500 000, piece 62 500 (31 ms), clock start at 437 500.
-- Lithography: 10 s buffer, clock start with 1 s queued, the rest fills while writing.
+- Lithography: 10 s buffer, filled (9.875 s) before the clock starts; a shorter field is queued whole. An abort during the fill plays nothing.
 
 End of a stream:
 
