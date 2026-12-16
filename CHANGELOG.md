@@ -17,6 +17,10 @@
   magnification from the SEM and always move (before: refused until a new scan).
 - SEM: *Tool → Analyze vibration pattern…* shows the spectrum of the vibration along X in the latest image, in nm, with
   mains multiples named, to look for interference and mechanical vibration.
+- Lithography, beam calibration, first focus: auto focus and auto stigmation alternate, as by hand: after the first
+  focus, a stigmation; a focus only if that improved the image (stigmator moved > 64 counts, > 5 % sharper); another
+  stigmation only if the focus improved it (> 4 counts, > 5 % sharper). Usually 2–3 searches (before: whole rounds of
+  stigmation and focus until settled).
 - Lithography, beam calibration: the focus on the grid is automatic. The first one is an auto focus (±1 mm of WD)
   with auto stigmation; the later ones, at the chips' WD, an auto focus (±0.3 mm), with auto stigmation only when the
   image is more than 10 % less sharp than at the first one. You are asked when they fail, or after *Focus tries*

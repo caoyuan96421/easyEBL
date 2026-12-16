@@ -1465,7 +1465,7 @@ Recording (`sem/recorder.py`):
 | `near_mm`, `range_mm`, `step_mm` | 0.3, 1.0, 0.1 |
 | `focus_contrast`, `stig_contrast` | 1.5, 1.1 |
 | `stig_step`, `stig_step_max` | 64, 512 |
-| `stig_settled`, `stig_gain`, `stig_rounds` (`run_far`) | 32, 1.02, 6 |
+| `stig_settled`, `stig_gain`, `focus_settled`, `focus_gain`, `stig_rounds` (`run_far`) | 64, 1.05, 4, 1.05, 6 |
 | `sharpness_drop` (`run_near`) | 0.10 |
 | `min_sharpness` | 0 |
 | `timeout_s` | 10 s per setting, 15 s per image |
@@ -1479,7 +1479,7 @@ One procedure, `_Ctx.seek` then `_Ctx.refine`, also used by the stigmation:
 
 Focus offsets, in mm of WD (kV-aware table): d₁ = 2 focus steps (focus step = the defocus that blurs the test image by 2 px), ≤ `step_mm`; gap ≤ max(4 focus steps, 0.03 mm), beyond `near_mm` ≤ max(4 focus steps, `step_mm`); limit ±`range_mm`. ×10k: 0.03–0.04, 0.06–0.09 … then ≈ 0.1 mm. Tolerance `focus_tolerance_counts`: 2·α·Δz = max(live pixel, 0.61 λ/α), ≥ 1 count. All with FOCUS F while it reaches; else FOCUS C is moved so that FOCUS F is mid-range, and the nearer of the open settings is taken next instead of the other side.
 
-- `run_far()` (the beam calibration's first focus): the focus within ±`range_mm`; then stigmator X and Y over the whole range and the focus within ±`near_mm`, repeated until the stigmator moves ≤ `stig_settled` counts or the best sharpness is ≤ `stig_gain` × the round's before. With a strong astigmatism the first focus is close to a line focus, and one stigmation goes only part of the way. Not settled after `stig_rounds` → fails. What was found before a failure is kept.
+- `run_far()` (the beam calibration's first focus): the focus within ±`range_mm`, then – as by hand – the stigmation (X and Y over the whole range) and the focus within ±`near_mm` in turn, each only while the one before improved the image. A stigmation improved it when the stigmator moved > `stig_settled` counts and the image got > `stig_gain` × sharper; a focus, when it moved > `focus_settled` FOCUS F counts and got > `focus_gain` × sharper. Each is judged against the sharpness where it started, in its own test images. Typical: AF → AS (stop), or AF → AS → AF (stop). Still improving after `stig_rounds` stigmations → fails. What was found before a failure is kept. Fast first: with a strong astigmatism far from the focus the first focus is near a line focus, and the sequence may stop there – the run's manual focus prompt is the fallback.
 - `run_near(reference)` (its rounds): the focus within ±`near_mm`. Best sharpness < (1 − `sharpness_drop`) × *reference* → stigmator X and Y, then the focus again, once. What was found before a failure is kept.
 - FOCUS C never moves more than 0.1 mm of WD per write, also when restoring.
 - A result is kept when a peak was found. Otherwise, on cancel and on any error all start values are set again.
