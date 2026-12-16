@@ -267,6 +267,10 @@ def test_one_way_approach_plan():
     assert plan_({"X": 300.0}, {"X": 280.0}) == [{"X": 250.0}, {"X": 300.0}]
     assert plan_({"X": 20.0}, {"X": 300.0}) == [{"X": 0.0}, {"X": 20.0}]
     assert plan_({"Z": 10.0}, {"Z": 300.0}) == [{"Z": 10.0}]
+    # X and Y both: always the same diagonal last leg, wherever they come from
+    for cur in ({"X": 100.0, "Y": 100.0}, {"X": 100.0, "Y": 900.0}, {"X": 900.0, "Y": 400.0}, {"X": None, "Y": None}):
+        assert plan_({"X": 300.0, "Y": 400.0}, cur) == [{"X": 250.0, "Y": 350.0}, {"X": 300.0, "Y": 400.0}]
+    assert plan_({"X": 300.0, "Y": 400.0}, {"X": 250.0, "Y": 350.0}) == [{"X": 300.0, "Y": 400.0}]  # there already
 
 
 def test_phase_correlation_and_fit():

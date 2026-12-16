@@ -32,7 +32,10 @@ T 3528 /°).
 * **One-way approach (X / Y)** – against backlash every X / Y move ends travelling
   in + for at least :attr:`StageControl.backlash_um` (default 50 µm): a move that
   would end going − (or + by less) first goes to *target − backlash* (not below 0),
-  then to the target.  R likewise ends turning + by at least :attr:`StageControl.r_backlash_deg`
+  then to the target.  A move of **both** always makes this step, diagonally: first to (X − backlash,
+  Y − backlash), then both to the target together – each pulls the other a little (S-3000: reversing one
+  shifts the sample about 3 µm along the other), so the last leg is the same every time.
+  R likewise ends turning + by at least :attr:`StageControl.r_backlash_deg`
   (default 1°), at any angle.  Z and T move directly; ``approach=False`` skips it.
 * **R turns endlessly** – endless mode (``O2 1``): the coordinate is signed and does not wrap at
   360° (observed).  An absolute R target is reached the short way (359° → 1° is +2°, through 360°);
@@ -452,15 +455,16 @@ class StageControl:
         """The legs of a move to absolute *targets* from *current* positions: ``[targets]`` or
         ``[pre, targets]`` where *pre* puts X / Y at ``target − backlash`` (clamped at 0) for those
         whose final travel would not be at least ``+backlash``; R likewise at ``target − r_backlash``
-        (any angle: R's coordinate is signed)."""
+        (any angle: R's coordinate is signed).  X and Y both: always both, the same diagonal last leg."""
         b = self.backlash_um
         pre = {}
+        both = all(a in targets for a in APPROACH_AXES)
         for a in APPROACH_AXES:
             if a not in targets or b <= 0:
                 continue
             cur = current.get(a)
             t = float(targets[a])
-            if cur is None or t - float(cur) < b - 1e-6:
+            if both or cur is None or t - float(cur) < b - 1e-6:
                 p = max(0.0, t - b)
                 if cur is None or abs(p - float(cur)) > 1e-6:
                     pre[a] = p

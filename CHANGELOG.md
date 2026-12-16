@@ -2,6 +2,9 @@
 
 ## After 0.9.5
 
+- Stage: a move of X and Y always ends with the same diagonal step, from (X − approach, Y − approach) to the target
+  (before: an axis that travelled far enough in + skipped it). The two axes pull on each other, so this is more
+  repeatable. Some moves take one step more.
 - Lithography: its questions (errors during a run, Global Align, pattern outside the field, Run's confirmations) stay on
   top but no longer block the program: the Litho view can be panned and zoomed while they wait. Those of a run bring
   the Lithography tab forward. Moving the stage while Global Align asks is noticed: the field is then aligned again
