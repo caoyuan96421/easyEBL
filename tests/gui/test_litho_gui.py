@@ -2624,3 +2624,46 @@ def test_a_runs_notice_is_an_information_box_that_does_not_block(win, qtbot):
     assert box.windowModality() == QtCore.Qt.NonModal
     box.button(QtWidgets.QMessageBox.Ok).click()
     qtbot.waitUntil(lambda: not win.notices)
+
+
+def test_the_resume_button_of_the_error_dialog(qtbot):
+    from easyebl.litho.module.hardware import BackendHardware, GuiBridge
+    from easyebl.litho.runner import ERROR_CHOICES, RunError
+
+    hw = BackendHardware(None, None, None, GuiBridge())
+    rep = RunError(3, "Exposure", "field F2 (2/4)", "StreamUnderflowError: dry", ("resume",) + ERROR_CHOICES,
+                   written=True, resume="stopped after 1 s of 4 s")
+    out = []
+    threading.Thread(target=lambda: out.append(hw.ask_error(rep)), daemon=True).start()
+    qtbot.waitUntil(lambda: getattr(hw, "error_box", None) is not None)
+    b = hw.error_box.defaultButton()
+    assert b.text() == "Resume from the break point" and "stopped after 1 s" in hw.error_box.text()
+    b.click()
+    qtbot.waitUntil(lambda: out == ["resume"])
+
+
+def test_the_backend_resumes_an_exposure():
+    """BackendHardware on the simulated DAQ: the output dry part way, the rest written by resume_exposure."""
+    import types
+
+    from easyebl.core import FieldCalibration
+    from easyebl.hal import DAQConfig, DAQManager, SimulatedBackend, StreamUnderflowError
+    from easyebl.litho import ExposureParameters, Pattern, VectorScanSettings, rectangle
+    from easyebl.litho.module.hardware import BackendHardware, GuiBridge
+
+    mgr = DAQManager(SimulatedBackend(DAQConfig())).open()
+    try:
+        eng = types.SimpleNamespace(calibration=FieldCalibration(100.0), stop=lambda: None, wait_idle=lambda t: None)
+        hw = BackendHardware(eng, mgr, None, GuiBridge())
+        checked = []
+        hw.before_stream, hw.compile_progress = (lambda: checked.append(1)), None
+        mgr.backend.underflow_at = 5000
+        with pytest.raises(StreamUnderflowError) as e:
+            hw.expose(Pattern([rectangle(-2, -2, 2, 2)]), ExposureParameters(beam_current_a=1e-9, area_step_um=0.05), None,
+                      VectorScanSettings(rate=500e3))
+        p = e.value.resume_point
+        assert p.start == 5000 and hw.stream_monitor() is None and not getattr(e.value, "nothing_written", False)
+        rep = hw.resume_exposure(p)
+        assert not rep.aborted and rep.samples_written == rep.stats.total_samples and len(checked) == 2
+    finally:
+        mgr.close()

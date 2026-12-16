@@ -27,6 +27,7 @@ __all__ = [
     "VoltageRangeError",
     "StreamAborted",
     "StreamUnderflowError",
+    "StreamStop",
     "StreamOverflowError",
     "DeviceLostError",
     "StreamMonitor",
@@ -73,11 +74,24 @@ class StreamUnderflowError(HALError):
 
     The hardware stopped generating; the HAL has already returned the beam to
     the safe state.  Retrying with a larger ``latency_s`` usually helps.
+    :attr:`stop` says how far the output got (None: not known).
     """
+
+    stop: "StreamStop | None" = None
 
 
 class StreamOverflowError(HALError):
     """Acquired samples were overwritten before the host read them (AI buffer full)."""
+
+
+@dataclass
+class StreamStop:
+    """Where a stream stopped by itself: *played* samples were certainly generated, at most
+    *uncertain* more (0: the count is exact)."""
+
+    played: int
+    uncertain: int = 0
+    info: dict = field(default_factory=dict)  # as StreamResult.info
 
 
 @dataclass
@@ -101,10 +115,29 @@ class StreamMonitor:
     running: bool = False
     t_start: float = 0.0
     t_update: float = 0.0  # perf_counter of the last update (stall detection)
+    #: set by the caller when the stream is (the rest of) a job: the job's length (samples) and the job
+    #: sample the stream's first one stands for
+    job_samples: int = 0
+    job_first: int = 0
 
     @property
     def latency_s(self) -> float:
         return self.buffer_samples / self.rate if self.rate else 0.0
+
+    @property
+    def fill_samples(self) -> int:
+        """Samples queued now and not generated yet."""
+        return max(0, self.written - self.generated)
+
+    @property
+    def job_done(self) -> int:
+        """The job's samples generated so far (0 without :attr:`job_samples`)."""
+        return min(self.job_samples, max(0, self.job_first + self.generated))
+
+    @property
+    def job_queued(self) -> bool:
+        """Everything is in the buffer: it only runs empty from here."""
+        return self.job_samples > 0 and self.job_first + self.written >= self.job_samples
 
     @property
     def margin_s(self) -> float | None:

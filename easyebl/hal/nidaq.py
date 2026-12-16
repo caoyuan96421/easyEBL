@@ -60,6 +60,7 @@ from .backend import (
     StreamMonitor,
     StreamOverflowError,
     StreamResult,
+    StreamStop,
     StreamUnderflowError,
 )
 from .config import DAQConfig
@@ -68,6 +69,7 @@ __all__ = ["NIDAQBackend"]
 
 #: DAQmx error codes: output ran dry (host too slow) …
 _UNDERFLOW_CODES = {-200016, -200018, -200019, -200290, -200621}
+_RAN_DRY = -200290  # … because every sample in the buffer had been generated
 #: … and input overwritten before it was read.
 _OVERFLOW_CODES = {-200279, -200361, -200010}
 
@@ -382,6 +384,27 @@ class NIDAQBackend(DAQBackend):
             return int(max(cfg.buffer_samples, cfg.min_buffer_s * rate))
         return int(max(cfg.min_latency_samples, round(latency_s * rate)))
 
+    @staticmethod
+    def _stream_stop(e, ao, do, st: dict, mon: StreamMonitor) -> StreamStop:
+        """How much of the pattern was generated when the stream underflowed (tasks still open)."""
+        most = min(st["queued"], st["written"])
+        if not st["started"]:
+            return StreamStop(0)
+        counts = []
+        for t in (ao, do):  # X / Y and the blanker: a sample counts when both were played
+            try:
+                n = int(t.out_stream.total_samp_per_chan_generated)
+            except Exception:  # noqa: BLE001 - not readable after the error
+                continue
+            if n >= mon.generated:  # (less than at the last poll: the count was reset)
+                counts.append(n)
+        if counts:
+            return StreamStop(min(most, *counts))
+        if getattr(e, "error_code", None) == _RAN_DRY:  # the buffer ran dry: everything queued was played
+            return StreamStop(most)
+        played = min(most, mon.generated)
+        return StreamStop(played, most - played)
+
     def _set_usb_xfer(self, chans, attr: str) -> None:
         n = self.config.usb_xfer_req_size
         if not n:
@@ -415,6 +438,8 @@ class NIDAQBackend(DAQBackend):
             mapped = _classify_daq_error(e)
             if mapped is None:
                 raise
+            if isinstance(mapped, StreamUnderflowError):
+                mapped.stop = getattr(e, "stream_stop", None)
             raise mapped from e
 
     def _run_stream(self, rate, chunks, ai_channels, on_ai, abort, progress, latency_s, monitor, ai_range_v):
@@ -642,7 +667,12 @@ class NIDAQBackend(DAQBackend):
             deadline = time.perf_counter() + timeout
             while st["started"]:
                 drain()
-                gen = int(ao.out_stream.total_samp_per_chan_generated)
+                try:
+                    gen = int(ao.out_stream.total_samp_per_chan_generated)
+                except Exception as e:  # noqa: BLE001
+                    if getattr(e, "error_code", None) != _RAN_DRY or not exhausted or aborted or reader is not None:
+                        raise
+                    gen = st["queued"]  # dry after the safe tail: all of it was played, blanked at the end
                 mon.generated = gen
                 self._tap("set_generated", gen)
                 mon.t_update = time.perf_counter()
@@ -656,6 +686,11 @@ class NIDAQBackend(DAQBackend):
                 time.sleep(0.002)
             if progress is not None:
                 progress(st["written"])
+        except Exception as e:  # noqa: BLE001 - where the output stopped, read before the tasks are closed
+            if getattr(e, "error_code", None) in _UNDERFLOW_CODES:
+                e.stream_stop = self._stream_stop(e, ao, do, st, mon)
+                e.stream_stop.info.update(info, out_fill_min=mon.out_fill_min, max_write_gap_s=gap["max"])
+            raise
         finally:
             mon.running = False
             # stop the clock master first so DO/AI freeze together, then release everything;

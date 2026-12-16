@@ -313,6 +313,8 @@ class _Block:
 SUB_BLOCK_POINTS = 8192
 #: about the samples expanded at a time for the stream (a run is never split)
 PIECE_SAMPLES = 1 << 18
+#: a resumed exposure: the beam held blanked this long, then led back along the path for at least as long (s)
+RESUME_LEAD_S = 1e-3
 #: from this many points a job is compiled in the worker processes (:mod:`easyebl.litho.parallel`)
 PARALLEL_POINTS = 1_000_000
 
@@ -709,11 +711,16 @@ class CompiledJob:
             room = np.where(dv != 0, (cal.v_full_scale - np.sign(dv) * v) / np.abs(dv), np.inf).min(axis=1)
         return np.minimum(n, np.floor(np.clip(room, 0, want))).astype(np.int64)
 
-    def _raw_pieces(self) -> Iterator[tuple]:
-        """(points_um (n,2), blank (n,)) pieces before delay compensation/chunking: some runs at a time."""
+    def _raw_pieces(self, skip: int = 0) -> Iterator[tuple]:
+        """(points_um (n,2), blank (n,)) pieces before delay compensation/chunking: some runs at a time.
+        Pieces wholly within the first *skip* samples are not made: (their length, None) instead."""
         s = self.settings
         n_lead = s.lead_samples
-        if n_lead:
+        k_set = s.n(s.point_settle_s) if s.blank_between_points else 0
+        pos = n_lead
+        if n_lead and n_lead <= skip:
+            yield n_lead, None
+        elif n_lead:
             yield np.repeat(self.start_um[None], n_lead, 0), np.ones(n_lead, bool)
         jump_next = np.r_[self._jump[1:], True]
         g = 0
@@ -721,9 +728,18 @@ class CompiledJob:
             size = np.add.reduceat(b.ns, b.off[:-1]) + self._wait[g:g + len(b)] + n_lead
             cum = np.cumsum(size)
             cuts = np.unique(np.searchsorted(cum, np.arange(PIECE_SAMPLES, int(cum[-1]), PIECE_SAMPLES)) + 1)
+            if pos < skip:  # the runs' exact lengths (as _expand makes them), to leave pieces out
+                w = slice(g, g + len(b))
+                end = pos + np.cumsum(np.add.reduceat(b.ns, b.off[:-1]) + k_set * np.diff(b.off)
+                                      + np.where(self._jump[w], self._wait[w], 0) + np.where(jump_next[w], n_lead, 0))
             for r0, r1 in zip(np.r_[0, cuts], np.r_[cuts, len(b)]):
                 if r1 > r0:
                     w = slice(g + int(r0), g + int(r1))
+                    if pos < skip and int(end[r1 - 1]) <= skip:
+                        yield int(end[r1 - 1]) - pos, None
+                        pos = int(end[r1 - 1])
+                        continue
+                    skip = 0  # from here on everything is made
                     yield self._expand(b, int(r0), int(r1), self._jump[w], self._wait[w], jump_next[w])
             g += len(b)
         if s.park_um is not None:
@@ -766,7 +782,36 @@ class CompiledJob:
         cnt[to] = np.where(j == n_out[seg] - 1, (n_lead - (n_out - 1) * ns1)[seg], ns1[seg])
         return np.repeat(pos, cnt, axis=0), np.repeat(blank, cnt)
 
-    def chunks(self) -> Iterator[OutputChunk]:
+    def resume_lead(self, start: int) -> tuple:
+        """(hold, run-in) samples a stream resumed at job sample *start* plays, blanked, before it."""
+        if start <= 0:
+            return 0, 0
+        n = max(1, self.settings.n(RESUME_LEAD_S))
+        return n, min(int(start), max(n, 4 * abs(self.settings.delay_samples)))
+
+    def chunks(self, start: int = 0) -> Iterator[OutputChunk]:
+        """The job's samples.  *start*: from this one on (an exposure resumed where it stopped), after a
+        blanked lead (:meth:`resume_lead`): the beam waits a little way back on the path, then follows it
+        as it did, unblanked again at *start* – the settling and the beam delay as in the whole job."""
+        if start <= 0:
+            yield from self._stream(0)
+            return
+        hold, left = self.resume_lead(start)
+        waiting = True
+        for c in self._stream(start - left):
+            if waiting:
+                waiting = False
+                yield OutputChunk(np.full(hold, c.x[0]), np.full(hold, c.y[0]), np.ones(hold, bool))
+            if left:
+                k = min(left, len(c))
+                left -= k
+                bl = np.array(c.blank, bool)
+                bl[:k] = True
+                c = OutputChunk(c.x, c.y, bl)
+            yield c
+
+    def _stream(self, first: int) -> Iterator[OutputChunk]:
+        """The samples from job sample *first* on."""
         s = self.settings
         cal = self.calibration
         d = s.delay_samples
@@ -799,7 +844,19 @@ class CompiledJob:
             v = volts(pts)
             return OutputChunk(v[:, 0], v[:, 1], bl)
 
-        for pts, bl in self._raw_pieces():
+        drop = int(first)  # samples still to leave out (those not made are off it already)
+
+        def cut(c: OutputChunk) -> OutputChunk:
+            nonlocal drop
+            k = min(drop, len(c))
+            drop -= k
+            return c.slice(k, len(c)) if k else c
+
+        # (late samples more are made: what is late comes from them)
+        for pts, bl in self._raw_pieces(max(0, int(first) - late)):
+            if bl is None:
+                drop -= pts
+                continue
             if len(pts) == 0:
                 continue
             buf_p.append(pts)
@@ -807,14 +864,20 @@ class CompiledJob:
             n_buf += len(pts)
             while n_buf >= size:
                 P, B = np.vstack(buf_p), np.concatenate(buf_b)
-                yield emit(P[:size], B[:size])
+                c = cut(emit(P[:size], B[:size]))
+                if len(c):
+                    yield c
                 buf_p, buf_b = [P[size:]], [B[size:]]
                 n_buf -= size
         if n_buf:
-            yield emit(np.vstack(buf_p), np.concatenate(buf_b))
+            c = cut(emit(np.vstack(buf_p), np.concatenate(buf_b)))
+            if len(c):
+                yield c
         if d and last is not None:  # what is still late: the rest of X / Y (blanked), of the blank states (held)
             v = volts(carry_p if d < 0 else np.repeat(last, d, 0))
-            yield OutputChunk(v[:, 0], v[:, 1], np.ones(late, bool) if d < 0 else carry_b)
+            c = cut(OutputChunk(v[:, 0], v[:, 1], np.ones(late, bool) if d < 0 else carry_b))
+            if len(c):
+                yield c
 
     def preview_arrays(self, max_samples: int = 2_000_000) -> OutputChunk:
         """Whole stream as one chunk (refuses very long jobs)."""

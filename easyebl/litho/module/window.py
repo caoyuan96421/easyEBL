@@ -2006,6 +2006,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._update_status()
             if data.get("map") is not None:
                 self.last_map = data["map"]
+        elif kind == "resumed":
+            self._run_msg = None  # (answered: the rest of the field is written)
+            self._update_status()
         elif kind == "alignment":
             self.chips[data["chip"]] = data["transform"]
             self._update_status()

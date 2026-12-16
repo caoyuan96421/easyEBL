@@ -114,7 +114,7 @@ class GuiBridge(QtCore.QObject):
 
 class BackendHardware(LithoHardware):
     def __init__(self, engine, manager, bundle, bridge: GuiBridge, open_sem=None, parent_widget=None,
-                 owner: str = "litho", progress=None, axes=None, beam_current=None):
+                 owner: str = "litho", axes=None, beam_current=None):
         from ..coords import S3000_AXES
 
         #: () -> the global :class:`~easyebl.hal.picoammeter.BeamCurrentMonitor` (or None)
@@ -126,7 +126,7 @@ class BackendHardware(LithoHardware):
         self.bridge = bridge
         self.open_sem = open_sem  # () -> SEMWindow
         self.parent = parent_widget
-        self.progress = progress
+        self._monitor = None  # the stream of the exposure being written
         self.handle = manager.get_handle(owner) if manager is not None else None
         self.status = lambda text: None  # set by the window (what the run waits for)
         self.move_dialog = None  # the "Stage moving" dialog while a programmed move runs
@@ -437,14 +437,16 @@ class BackendHardware(LithoHardware):
                 f"Z {p.get('Z', float('nan')):.1f} µm")
 
     def ask_error(self, report):
-        """Retry / Ignore / Abort (of ``report.choices``) for an error during a run; window-modal, the run
+        """Resume / Retry / Ignore / Abort (of ``report.choices``) for an error during a run; window-modal, the run
         waits.  The run's Abort answers it with Abort."""
-        self.status("an error: waiting for you (Retry / Ignore / Abort)")
+        self.status("an error: waiting for you")
 
         def show(fut):
             box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Critical, "Lithography – error during the run",
                                         report.text(), parent=self.parent)
             buttons = {}
+            if "resume" in report.choices:
+                buttons["resume"] = box.addButton("Resume from the break point", QtWidgets.QMessageBox.AcceptRole)
             if "retry" in report.choices:
                 buttons["retry"] = box.addButton("Reconnect and retry" if report.link else "Retry",
                                                  QtWidgets.QMessageBox.AcceptRole)
@@ -455,7 +457,9 @@ class BackendHardware(LithoHardware):
                 buttons["ignore"] = box.addButton("Ignore and continue", QtWidgets.QMessageBox.DestructiveRole)
             if "abort" in report.choices:
                 buttons["abort"] = box.addButton("Abort the run", QtWidgets.QMessageBox.RejectRole)
-            if "retry" in buttons and not report.written:
+            if "resume" in buttons:
+                box.setDefaultButton(buttons["resume"])
+            elif "retry" in buttons and not report.written:
                 box.setDefaultButton(buttons["retry"])
             elif "abort" in buttons:
                 box.setDefaultButton(buttons["abort"])
@@ -708,14 +712,33 @@ class BackendHardware(LithoHardware):
         except Exception as e:
             e.nothing_written = True  # (the run's question says so)
             raise
+        return self._stream_job(w, job, 0, f"exposing {len(pattern)} element(s)")
+
+    def resume_exposure(self, point):
+        self.engine.stop()
+        self.engine.wait_idle(5.0)
+        if self.before_stream is not None:
+            self.before_stream()
+        return self._stream_job(point.writer, point.job, point.start, "resuming the exposure")
+
+    def stream_monitor(self):
+        return self._monitor
+
+    def _stream_job(self, w, job, start: int, text: str):
+        from ...hal import StreamMonitor
+
         # The DAQ reserved for the exposure (the imaging engine cannot scan over the resist meanwhile)
         # and the SEM on external scan for it (the HAL blanks the beam before switching; the previous
         # scan source comes back when the lease ends, also on failure).  The writer refuses to stream
         # if the SEM is not on external scan.
         with self._reads_held(), self.handle.exclusive("lithography exposure", timeout=30.0,
                                                         external_control=True):
-            self.status(f"exposing {len(pattern)} element(s)")
-            return w.expose_job(job, progress=self.progress)
+            self.status(text)
+            self._monitor = StreamMonitor()
+            try:
+                return w.expose_job(job, start=start, monitor=self._monitor)
+            finally:
+                self._monitor = None
 
     def measure_beam_delay(self, config=None, progress=None, abort=None):
         """On the pattern under the beam now, at the field's centre and the present magnification, with the

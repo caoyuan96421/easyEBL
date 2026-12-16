@@ -266,3 +266,31 @@ def test_the_writer_streams_with_the_sem_on_external_scan(make_manager, calibrat
     h.run_stream = stream
     w.write_polygon(rectangle(-2, -2, 2, 2), PARAMS)
     assert seen == [(True, False)] and h.external_control is True and "external_control" in other.claimed
+
+
+def test_an_exposure_that_ran_dry_is_resumed(make_manager, calibration):
+    """Stopped twice part way and resumed: the pattern's samples are each written once."""
+    from easyebl.hal import StreamMonitor, StreamUnderflowError
+
+    m, w = setup(make_manager, calibration)
+    job = w.compile(Pattern([rectangle(-2, -2, 2, 2)]), PARAMS)
+    n = job.stats.total_samples
+    m.backend.record = True
+    m.backend.recorded.clear()
+    m.backend.underflow_at = n // 3
+    with pytest.raises(StreamUnderflowError) as e:
+        w.expose_job(job)
+    p = e.value.resume_point
+    assert p.start == n // 3 and p.uncertain == 0 and "stopped after" in p.describe()
+    m.backend.underflow_at = n // 3
+    with pytest.raises(StreamUnderflowError) as e:
+        p.writer.expose_job(p.job, start=p.start)
+    q = e.value.resume_point
+    assert q.start == p.start + n // 3 - sum(job.resume_lead(p.start))
+    mon = StreamMonitor()
+    rep = q.writer.expose_job(q.job, start=q.start, monitor=mon)
+    assert rep.samples_written == n and not rep.aborted and mon.job_done == n and mon.job_queued
+    lit = np.concatenate([np.column_stack([c.x, c.y])[~np.asarray(c.blank, bool)] for c in m.backend.recorded])
+    whole = job.preview_arrays(10**8)
+    on = ~np.asarray(whole.blank, bool)
+    np.testing.assert_array_equal(lit, np.column_stack([whole.x, whole.y])[on])

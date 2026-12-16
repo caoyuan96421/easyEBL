@@ -20,6 +20,7 @@ from easyebl.litho import (
     rectangle,
     regular_polygon,
 )
+from easyebl.core.waveform import concat_chunks
 from easyebl.litho import dose as D
 
 CAL = FieldCalibration(100.0, 10.0)
@@ -623,3 +624,26 @@ class TestFieldColours:
         old = self._rings(pts, np.arange(len(pts)) % 10, 0.0, 150.0)
         assert not new[0].any() and old[0].any()
         assert new[1].min() > 2 * min(old[1].min(), 0.06)
+
+
+@pytest.mark.parametrize("kw", [{}, {"blank_between_points": True, "point_settle_s": 30e-6}, {"beam_delay_s": 60e-6},
+                                {"beam_delay_s": -60e-6}])
+def test_a_job_resumed_anywhere_is_the_rest_of_it(kw, monkeypatch):
+    """chunks(start): a blanked lead, then exactly the job's samples from *start* on."""
+    from easyebl.litho import compiler as C
+
+    monkeypatch.setattr(C, "PIECE_SAMPLES", 100)
+    rng = np.random.default_rng(3)
+    job = compile_runs([ExposureRun(rng.uniform(-5, 5, (int(n), 2)), 30e-6) for n in rng.integers(1, 30, 40)], **kw)
+    whole = job.preview_arrays()
+    n = job.stats.total_samples
+    for start in [0, 1, 2, 5, 99, 100, 101, 777, n // 2, n - 20, n - 1]:
+        got = concat_chunks(job.chunks(start))
+        hold, back = job.resume_lead(start)
+        assert len(got) == hold + back + n - start
+        lead = got.slice(0, hold + back)
+        assert lead.blank.all()
+        np.testing.assert_array_equal(lead.x[:hold], whole.x[start - back])
+        np.testing.assert_array_equal(lead.x[hold:], whole.x[start - back:start])
+        for k in ("x", "y", "blank"):
+            np.testing.assert_array_equal(getattr(got, k)[hold + back:], getattr(whole, k)[start:])

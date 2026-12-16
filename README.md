@@ -1081,7 +1081,9 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
   **An error never ends a run by itself**: the run pauses (the step ⚠, magenta) and asks –
   *Retry* (the step again; in an Exposure only the **field** that failed, so the fields already
   written are not written twice – when the error came while the field was being written the question
-  says that part of it may be written, and Retry writes all of it again), *Ignore and continue* (the
+  says that part of it may be written, and Retry writes all of it again), *Resume from the break point*
+  (only when the DAQ's output ran dry while writing: the rest of the field, from where it stopped; do
+  not move the stage before), *Ignore and continue* (the
   step / field marked failed, the run goes on; the run ends *done (N errors ignored)*, each listed in
   the log) or *Abort the run*.  The checks at the start offer Retry / Abort, the park at the Faraday
   cup Retry / Ignore; the run's Abort answers an open question with Abort.  A **microscope link

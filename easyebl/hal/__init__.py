@@ -18,6 +18,7 @@ from .backend import (
     StreamMonitor,
     StreamOverflowError,
     StreamResult,
+    StreamStop,
     StreamUnderflowError,
     VoltageRangeError,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "StreamOverflowError",
     "StreamResult",
     "StreamUnderflowError",
+    "StreamStop",
     "VoltageRangeError",
     "DAQConfig",
     "AI_TERMINALS",

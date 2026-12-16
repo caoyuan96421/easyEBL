@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, replace
+from functools import partial
 import math
 import os
 import threading
@@ -135,7 +136,17 @@ class _Decided(Exception):
         self.error = error
 
 
+class _Answered(Exception):
+    """The user was asked about :attr:`error` already and chose :attr:`answer`."""
+
+    def __init__(self, error: BaseException, answer: str):
+        super().__init__(str(error))
+        self.error, self.answer = error, answer
+
+
 _IGNORED = "ignored"
+#: the stage may not have moved more than this before an exposure is resumed (µm)
+RESUME_STAGE_TOL_UM = 1.0
 
 
 def _mag_text(mag) -> str:
@@ -162,6 +173,7 @@ class RunError:
     link_log: str | None = None
     written: bool = False
     fallback: str = ""
+    resume: str = ""  # where the exposure stopped ("resume" is a choice: go on from there)
 
     def text(self) -> str:
         head = (f"Step {self.index + 1} ({self.step})" if self.index >= 0 else self.step) + (
@@ -173,7 +185,12 @@ class RunError:
                     "the stage back.")
             if self.link_log:
                 out += f"\nLink log: {self.link_log}"
-        if self.written:
+        if self.resume:
+            out += (f"\n\nThe field {self.resume}.\n\nResume goes on from there: the same pattern, stage position "
+                    "and alignment, nothing written twice. If the beam was on when the output stopped, that "
+                    "spot got too much dose.\nRetry writes the WHOLE field again (the written part twice); "
+                    "Ignore leaves the rest of it unwritten.\n\nDo not move the stage before Resume.")
+        elif self.written:
             out += ("\n\nPART OF THIS FIELD MAY BE ALREADY WRITTEN (the error came while writing): Retry "
                     "writes all of it again (that part twice); Ignore leaves the rest of it unwritten.")
         return out
@@ -421,6 +438,15 @@ class LithoHardware:
     def expose(self, pattern, params: ExposureParameters, transform, settings: VectorScanSettings) -> object:
         """Write *pattern* (FCS) through *transform* (``apply``: FCS → XCS)."""
         raise NotImplementedError
+
+    def resume_exposure(self, point) -> object:
+        """Write the rest of an exposure that stopped at *point* (the error's ``resume_point``, a
+        :class:`~easyebl.litho.writer.ResumePoint`)."""
+        raise NotImplementedError
+
+    def stream_monitor(self):
+        """The :class:`~easyebl.hal.StreamMonitor` of the exposure streaming now (None: none)."""
+        return None
 
     def abort(self) -> None:
         pass
@@ -793,6 +819,11 @@ class SimulatedHardware(LithoHardware):
         self._maybe_fail("expose_after")
         return rec
 
+    def resume_exposure(self, point):
+        self.calls.append(("resume", point))
+        self._maybe_fail("resume")
+        return self.exposures[-1]
+
     def placement_error(self, rec, centre_ccs, chip_nominal: ChipTransform) -> float:
         """Max distance (true stage µm) between where an exposure was written and where its FCS really
         is (*centre_ccs*: the field centre, *chip_nominal*: the chip's nominal CCS → SCS map)."""
@@ -1037,7 +1068,7 @@ class ScheduleRunner:
         return "before the steps" if i < 0 else "after the steps"
 
     def _ask_error(self, i: int, err: BaseException, where: str, choices: tuple, written: bool = False,
-                   fallback: str = "") -> str:
+                   fallback: str = "", resume: str = "") -> str:
         """Pause and ask the user (Retry / Ignore / Abort / the *fallback*, of *choices*); Retry with the
         link not connected reconnects it first."""
         link = None
@@ -1052,7 +1083,8 @@ class ScheduleRunner:
             except Exception:  # noqa: BLE001
                 pass
         text = f"{type(err).__name__}: {err}"
-        rep = RunError(i, self._step_name(i), where, text, tuple(choices), link, log_path, bool(written), fallback)
+        rep = RunError(i, self._step_name(i), where, text, tuple(choices), link, log_path, bool(written), fallback,
+                       resume)
         here = (f"step {i + 1}" if i >= 0 else self._step_name(i)) + (f", {where}" if where else "")
         self.log(f"{here}: ERROR {text} – waiting for you ("
                  + " / ".join(fallback if c == "fallback" else c.capitalize() for c in choices) + ")")
@@ -1067,7 +1099,7 @@ class ScheduleRunner:
         if ans not in choices:
             ans = "abort" if "abort" in choices else choices[-1]
         self.log(f"{here}: {ans}")
-        if ans == "retry" and link:
+        if ans in ("retry", "resume") and link:
             try:
                 found = self.hw.resync_link()
                 self.log("microscope link reconnected" + (f": {found}" if found else ""))
@@ -1087,7 +1119,11 @@ class ScheduleRunner:
             except (RunAborted, _Decided):
                 raise
             except Exception as e:  # noqa: BLE001 - the user decides
-                ans = self._ask_error(i, e, where, choices, written() and not getattr(e, "nothing_written", False))
+                if isinstance(e, _Answered):
+                    e, ans = e.error, e.answer
+                else:
+                    ans = self._ask_error(i, e, where, choices,
+                                          written() and not getattr(e, "nothing_written", False))
                 if ans == "retry":
                     self._check()
                     continue
@@ -2105,7 +2141,7 @@ class ScheduleRunner:
         self.hw.before_stream = lambda: self._set_magnification(f"step {i + 1}")  # … and written at it
         self._writing = True  # from here on part of the field may be written
         try:
-            rep = self.hw.expose(pat, params, fm, settings)
+            rep = self._expose(i, where, lambda: self.hw.expose(pat, params, fm, settings), settings.rate)
         finally:
             self.hw.compile_progress = self.hw.before_stream = None
             self._idle()
@@ -2116,6 +2152,33 @@ class ScheduleRunner:
         if (isinstance(rep, dict) and rep.get("aborted")) or getattr(rep, "aborted", False):
             raise RunAborted("exposure aborted")
         return "done"
+
+    def _expose(self, i: int, where: str, write: Callable, rate: float):
+        """``write()``; when its output ran dry part way (the error has a ``resume_point``) the user decides:
+        Resume writes the rest from there, the other answers as for every error."""
+        at = np.asarray(self.hw.stage_position(), float)[:2]
+        while True:
+            try:
+                return write()
+            except Exception as e:  # noqa: BLE001
+                point = getattr(e, "resume_point", None)
+                if point is None or self._abort.is_set():
+                    raise
+                text = point.describe()
+                line = stream_summary(point.info, rate)
+                self.log(f"step {i + 1}, {where}: {text}" + (f"; {line}" if line else ""))
+                ans = self._ask_error(i, e, where, ("resume",) + ERROR_CHOICES, True, resume=text)
+                if ans != "resume":
+                    raise _Answered(e, ans) from e
+            self._check()
+            self._link_ok(i, where)
+            now = np.asarray(self.hw.stage_position(), float)[:2]
+            if not np.all(np.abs(now - at) <= RESUME_STAGE_TOL_UM):
+                raise StageError(f"the stage is at ({now[0]:.1f}, {now[1]:.1f}) µm now, the field was written at "
+                                 f"({at[0]:.1f}, {at[1]:.1f}) µm: not resumed, the rest would not line up")
+            self._emit("resumed", index=i)
+            self.log(f"step {i + 1}, {where}: resumed at {point.start / rate:.3f} s")
+            write = partial(self.hw.resume_exposure, point)
 
     def move_stage(self, x: float, y: float, z: float | None = None, z_limit: bool = True) -> tuple:
         """Move and check the position the move ended with (its own last reading – no second read)

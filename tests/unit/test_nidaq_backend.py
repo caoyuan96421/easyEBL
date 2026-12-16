@@ -493,3 +493,52 @@ def test_static_ai_read_touches_no_output(fake):
     assert len(fake.static_ao) + len(fake.static_do) == n_out and not fake.ao_running
     assert h.read_ai("video", samples=1).shape == (1, 1)  # one on-demand sample
     m.close()
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_an_underflow_says_how_far_the_output_got(fake, monkeypatch, readable):
+    """StreamUnderflowError.stop: the generated samples, read before the tasks are closed; the buffer dry and
+    the count not readable: everything that was queued."""
+    from easyebl.hal import StreamUnderflowError
+
+    from .fake_nidaqmx import DaqError
+
+    mgr, be = make(fake)
+    fake.fail_on_write = (150, -200290)
+    if not readable:
+        cls = type(_probe_out_stream(fake))
+        orig = cls.total_samp_per_chan_generated
+
+        def count(self):
+            if fake.ao_writes >= 150:
+                raise DaqError("no count", -200290)
+            return orig.fget(self)
+
+        monkeypatch.setattr(cls, "total_samp_per_chan_generated", property(count))
+    with pytest.raises(StreamUnderflowError) as e:
+        mgr.get_handle("t").run_stream(
+            100e3, (OutputChunk(np.ones(3000), np.zeros(3000), np.zeros(3000, bool)) for _ in range(700)), latency_s=10.0)
+    s = e.value.stop
+    assert s.uncertain == 0 and s.played == len(fake.ao_x) == 149 * s.info["piece_samples"]
+    assert mgr.beam_state.blank and not mgr.is_busy
+
+
+def _probe_out_stream(fake):
+    import nidaqmx
+
+    return nidaqmx.Task("probe").out_stream
+
+
+def test_running_dry_after_the_last_sample_is_not_an_error(fake, monkeypatch):
+    """The safe tail was played too before the end was noticed (a host stall): all of it is written."""
+    from .fake_nidaqmx import DaqError
+
+    mgr, be = make(fake)
+    cls = type(_probe_out_stream(fake))
+
+    def count(self):
+        raise DaqError("dry", -200290)
+
+    monkeypatch.setattr(cls, "total_samp_per_chan_generated", property(count))
+    r = mgr.get_handle("t").run_stream(100e3, stream(3), latency_s=10.0)
+    assert r.samples_written == 9000 and not r.aborted

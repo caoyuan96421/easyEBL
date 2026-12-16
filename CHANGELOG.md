@@ -2,6 +2,8 @@
 
 ## After 0.9.5
 
+- Lithography: an exposure whose output ran dry (`StreamUnderflowError`) can be **resumed from the break point**: a new
+  button in the error box writes the rest of the field, nothing twice (before: Retry wrote the whole field again).
 - Lithography: the 10 s output buffer is filled before the beam starts writing a field (before: the beam started with
   1 s queued). A field shorter than that is queued whole. Abort works during the fill, and nothing is written then.
 - Lithography: the beam monitor is cleared when a field's write starts, so it shows that field's pattern only.

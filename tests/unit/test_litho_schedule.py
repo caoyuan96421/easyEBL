@@ -1888,3 +1888,56 @@ def test_the_beam_monitor_is_cleared_as_each_field_is_written(demo):
     seq = [c[0] for c in hw.calls if c[0] in ("clear_monitor", "expose", "align")]
     writes = [c for c in seq if c == "expose"]
     assert writes and [c for c in seq if c != "align"] == ["clear_monitor", "expose"] * len(writes)
+
+
+class _Point:
+    start, info = 1000, {}
+
+    def describe(self):
+        return "stopped after 1 s of 4 s (25 % of the field)"
+
+
+def _dry(point):
+    from easyebl.hal import StreamUnderflowError
+
+    e = StreamUnderflowError("output underflow")
+    e.resume_point = point
+    return e
+
+
+def test_an_exposure_is_resumed_from_the_break_point(frac_gds):
+    _, hw, r, _ = _frac_run(frac_gds)
+    assert r.run(N_FIXED) == "done"
+    n = len(hw.exposures)
+    # Resume, dry again, Resume: no field written twice
+    _, hw, r, logs = _frac_run(frac_gds)
+    p, q = _Point(), _Point()
+    hw.fail["expose_after"] = [None, _dry(p)]
+    hw.fail["resume"] = [_dry(q)]
+    hw.error_answers = ["resume", "resume"]
+    assert r.run(N_FIXED) == "done" and len(hw.exposures) == n
+    assert [c[1] for c in hw.calls if c[0] == "resume"] == [p, q]
+    assert hw.errors[0].choices == ("resume", "retry", "ignore", "abort")
+    assert "25 % of the field" in hw.errors[0].text() and "Resume goes on from there" in hw.errors[0].text()
+    assert any("resumed at" in m for m in logs) and not r.ignored
+    # the other answers, asked once only
+    for ans, state, k in (("retry", "done", n + 1), ("ignore", "done", n), ("abort", "failed", 2)):
+        _, hw, r, _ = _frac_run(frac_gds)
+        hw.fail["expose_after"] = [None, _dry(p)]
+        hw.error_answers = [ans]
+        assert r.run(N_FIXED) == state and len(hw.exposures) == k and len(hw.errors) == 1
+        assert not any(c[0] == "resume" for c in hw.calls)
+
+
+def test_an_exposure_is_not_resumed_after_the_stage_moved(frac_gds):
+    _, hw, r, _ = _frac_run(frac_gds)
+    hw.fail["expose_after"] = [_dry(_Point())]
+
+    def moved(_report):
+        hw.readback = hw.readback + 5.0
+        return "resume"
+
+    hw.error_answers = [moved, "abort"]
+    assert r.run(N_FIXED) == "failed"
+    assert "not resumed" in hw.errors[1].error and hw.errors[1].written
+    assert not any(c[0] == "resume" for c in hw.calls)

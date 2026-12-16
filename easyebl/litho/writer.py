@@ -12,13 +12,14 @@ import numpy as np
 
 from ..core.calibration import FieldCalibration
 from ..core.transforms import AffineTransform
+from ..hal.backend import StreamUnderflowError
 from ..hal.priority import feeding_thread
 from . import dose as dosemod
 from .compiler import CompiledJob, CompileStats, RunTable, VectorScanCompiler, VectorScanSettings
 from .fill import line_points, raster_spans_arrays, span_points
 from .geometry import Dot, Pattern, Polygon, Polyline, Shapes, as_shapes
 
-__all__ = ["ExposureParameters", "LithoWriter", "ExposureReport", "build_runs", "build_table", "order_elements",
+__all__ = ["ExposureParameters", "LithoWriter", "ExposureReport", "ResumePoint", "build_runs", "build_table", "order_elements",
            "ORDERS", "order_mode", "entry_exit", "shot_points", "element_bounds", "STEP_WARN_RATIO", "order_index"]
 
 #: the point step actually written is this many times off the nominal one (either way): a warning
@@ -101,6 +102,26 @@ class ExposureReport:
     elapsed_s: float
     deposited_charge_c: float = float("nan")  # filled by callers that can measure it
     info: dict = field(default_factory=dict)
+
+
+@dataclass
+class ResumePoint:
+    """Where an exposure's output stopped by itself (``error.resume_point``): its *job* goes on from
+    sample *start* with ``writer.expose_job(job, start=start)``; up to *uncertain* samples from there may
+    be written already (0: the count is exact)."""
+
+    writer: "LithoWriter"
+    job: CompiledJob
+    start: int
+    uncertain: int = 0
+    info: dict = field(default_factory=dict)  # as ExposureReport.info
+
+    def describe(self) -> str:
+        n, rate = max(1, self.job.stats.total_samples), self.job.settings.rate
+        s = f"stopped after {self.start / rate:.3f} s of {n / rate:.3f} s ({100 * self.start / n:.2f} % of the field)"
+        if self.uncertain:
+            s += f", up to {self.uncertain / rate * 1e3:.0f} ms more may be written (the DAQ's count was not readable)"
+        return s
 
 
 #: the writing orders of the shapes in a field: mode → label
@@ -480,19 +501,40 @@ class LithoWriter:
         job: CompiledJob,
         progress: Callable[[float], None] | None = None,
         timeout: float = 0.0,
+        start: int = 0,
+        monitor=None,
     ) -> ExposureReport:
+        """Stream *job*, from its sample *start* on (an exposure resumed).  *monitor*: a
+        :class:`~easyebl.hal.StreamMonitor` to follow the buffer and the job with.  Output that runs dry
+        raises ``StreamUnderflowError`` with a :class:`ResumePoint` as ``resume_point`` (when the DAQ
+        knows how far it got)."""
         total = max(1, job.stats.total_samples)
-        cb = (lambda n: progress(min(1.0, n / total))) if progress else None
+        first = int(start) - sum(job.resume_lead(start))  # the job sample of the stream's first one
+        cb = (lambda n: progress(min(1.0, max(0, first + n) / total))) if progress else None
+        kw = {}
+        if monitor is not None:
+            monitor.job_samples, monitor.job_first = total, first
+            kw["monitor"] = monitor
         # a long output buffer (the DAQ's litho_buffer_s): nothing changes during an exposure, so the host
         # may run far ahead – a stall (the GUI busy) does not starve the output
         buffer_s = getattr(getattr(self.handle, "config", None), "litho_buffer_s", None)
         t0 = time.perf_counter()
         # this thread makes the samples (job.chunks()) and feeds them: ahead of the GUI, COM polling, …
-        with self._external_scan(), feeding_thread():
-            res = self.handle.run_stream(job.settings.rate, job.chunks(), progress=cb, timeout=timeout,
-                                         latency_s=buffer_s)
+        try:
+            with self._external_scan(), feeding_thread():
+                res = self.handle.run_stream(job.settings.rate, job.chunks(start), progress=cb, timeout=timeout,
+                                             latency_s=buffer_s, **kw)
+        except StreamUnderflowError as e:
+            if e.stop is None:
+                raise
+            at = min(total, max(int(start), first + e.stop.played))
+            if at >= total and not e.stop.uncertain:  # dry after the last sample: all of it is written
+                return ExposureReport(job.stats, False, at, time.perf_counter() - t0, info=dict(e.stop.info))
+            e.resume_point = ResumePoint(self, job, at, e.stop.uncertain, dict(e.stop.info))
+            raise
         info = dict(getattr(res, "info", None) or {})
-        return ExposureReport(job.stats, res.aborted, res.samples_written, time.perf_counter() - t0, info=info)
+        return ExposureReport(job.stats, res.aborted, max(0, first + res.samples_written), time.perf_counter() - t0,
+                              info=info)
 
     @contextlib.contextmanager
     def _external_scan(self):

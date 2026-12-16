@@ -26,7 +26,8 @@ from scipy import ndimage, signal
 
 from ..core.transforms import AffineTransform
 from ..core.waveform import OutputChunk
-from .backend import AIConsumer, BackendCapabilities, DAQBackend, DeviceBusyError, StreamMonitor, StreamResult
+from .backend import (AIConsumer, BackendCapabilities, DAQBackend, DeviceBusyError, StreamMonitor, StreamResult, StreamStop,
+                      StreamUnderflowError)
 from .config import DAQConfig
 
 __all__ = [
@@ -262,6 +263,7 @@ class SimulatedBackend(DAQBackend):
         self._stream_pos = 0
         self.fail_delay_s = 0.0
         self._unplug_at: int | None = None
+        self.underflow_at: int | None = None  # the next stream's output runs dry after this many samples
         self.unplug_count = 0
         #: fault injection: open() refuses with DeviceBusyError naming this holder (None = free)
         self.held_by: str | None = None
@@ -616,6 +618,18 @@ class SimulatedBackend(DAQBackend):
                         self.present = False
                         self.unplug_count += 1
                     self._require_present("stream write")
+                    cut = self.underflow_at
+                    if cut is not None and written + len(c) > cut:
+                        self.underflow_at = None
+                        c = c.slice(0, max(0, cut - written))
+                        if len(c):
+                            if self.record:
+                                self.recorded.append(c)
+                            self._process(c, rate, n_ai, ai_range_v)
+                            self._tap_output(c.x, c.y, c.blank)
+                        err = StreamUnderflowError("output underflow (simulated)")
+                        err.stop = StreamStop(written + len(c))
+                        raise err
                     if self.record:
                         self.recorded.append(c)
                     ai = self._process(c, rate, n_ai, ai_range_v)

@@ -469,6 +469,7 @@ Box title *Lithography – error during the run*. Log: `step {n}[, field {f} ({k
 
 | Button | Effect |
 |---|---|
+| Resume from the break point | only after `StreamUnderflowError` in a field: the rest of it (see below); the default button then |
 | Retry | the step again; in an Exposure only the field that failed |
 | Reconnect and retry | a microscope link is down: reconnects (nothing resent), reads X, Y, Z back, then retries |
 | Ignore and continue | step / field marked failed; the run goes on and ends `done ({n} error(s) ignored)` |
@@ -485,6 +486,10 @@ Box title *Lithography – error during the run*. Log: `step {n}[, field {f} ({k
 
 - Esc / closing the box = Abort (parking: Ignore). The run's Abort button answers it too.
 - Error after compiling, i.e. from reserving the DAQ on: the box adds `PART OF THIS FIELD MAY BE ALREADY WRITTEN (the error came while writing): Retry writes all of it again (that part twice); Ignore leaves the rest of it unwritten.` and the default button is Abort.
+- **Resume** (`ScheduleRunner._expose`, `BackendHardware.resume_exposure`): the same compiled job from the first sample not played. Before it, blanked: 1 ms hold a little way back on the path, then that path followed (1 ms, at least 4 beam delays), so settling and beam delay are as in an uninterrupted field. It can be resumed again if it runs dry again.
+- Resume is refused (`the stage is at (…) µm now, the field was written at (…) µm: not resumed, …`, then Retry / Ignore / Abort) when the stage moved more than 1 µm meanwhile.
+- The break point comes from the DAQ's count of generated samples. Count not readable: after −200290 (buffer empty) everything queued counts as played; after another code the last polled count is used and the box says how many ms more may be written.
+- A resumed field can have one overdosed spot: where the beam stood, if it was on, from the stop until the error was noticed.
 - *Ignore* at the Global Align field: the later fields are written with the previous (nominal) chip map and that field is missing.
 - *Ignore* at Beam current: the following Exposures fail with "no beam current: …".
 - Pattern outside the field is not an error box: `on_out_of_field` = skip / abort, or ask: `… Skip this field and continue? (No aborts the schedule.)`.
@@ -1247,7 +1252,7 @@ Hazard: at an underflow AO stops and the blanker line **stays at its last level*
 - Warning text: "`StreamUnderflowError: restarting with 500 ms buffer`" (also `StreamOverflowError`).
 - The raised latency stays for the session. Applying the same nominal value does not lower it (`set_options` compares with the option, not with the raised value); apply a different value.
 - Status bar: `buffer N ms, margin M ms` (M = smallest backlog seen; near 0 = close to an underflow), `underruns n`.
-- Lithography exposures have no such recovery at this level: the error ends the stream.
+- Lithography: the error ends the stream; `StreamUnderflowError.stop` (`StreamStop`: samples played, uncertainty) says where, and the run offers *Resume from the break point*. Dry only after the safe tail, or after the last sample: not an error, the field is complete.
 
 ### Simulator
 
