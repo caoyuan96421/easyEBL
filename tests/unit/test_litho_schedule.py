@@ -1870,3 +1870,20 @@ def test_the_magnification_is_asked_of_the_sem_not_taken_from_the_last_reading()
     hw = BackendHardware.__new__(BackendHardware)
     hw.bundle = SimpleNamespace(sem=Sem(), connected=True, field_scale=SimpleNamespace(apply=lambda: applied.append(1)))
     assert hw.magnification() == 500 and hw.read_magnification() == 800 and applied
+
+
+def test_the_beam_monitor_is_cleared_as_each_field_is_written(demo):
+    """Just before each field's write (after its stage move and markers) the beam monitor is cleared; a field
+    with nothing to write (alignment only) leaves it."""
+    hw, r, logs = _mag_run(demo)
+    real = type(hw).expose
+
+    def expose(pattern, params, transform, settings):
+        hw.calls.append(("expose",))
+        return real(hw, pattern, params, transform, settings)
+
+    hw.expose = expose
+    assert r.run() == "done", logs
+    seq = [c[0] for c in hw.calls if c[0] in ("clear_monitor", "expose", "align")]
+    writes = [c for c in seq if c == "expose"]
+    assert writes and [c for c in seq if c != "align"] == ["clear_monitor", "expose"] * len(writes)

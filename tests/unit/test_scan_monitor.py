@@ -162,6 +162,20 @@ def test_worker_step_applies_settings():
     assert st.total == 3
 
 
+def test_a_clear_request_on_the_tap_clears_the_screen():
+    """(A field's write starts: the lithography asks the tap; the monitor's worker clears its screen once.)"""
+    tap = ScanTap(1000)
+    tap.enabled = True
+    w = ScanMonitorWorker(tap, lambda f, s: None, resolution=32, retention_s=0)
+    tap.push(*chunk(5))
+    assert w.step(now=0)[1].total == 5
+    tap.request_screen_clear()
+    tap.push(*chunk(2))
+    assert w.step(now=0)[1].total == 2
+    tap.push(*chunk(1))
+    assert w.step(now=0)[1].total == 3  # once per request
+
+
 def test_worker_thread_delivers_frames():
     tap = ScanTap(1 << 14)
     frames = []

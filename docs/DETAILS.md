@@ -1326,6 +1326,7 @@ Every connect (≈ 4 s):
 - Rendered every 0.1 s while the widget is shown. Resolution 64–1024 (default 256), persistence 2 s, fade on; saved in `system.json` → `monitor`.
 - Text: kS/s generated over about 1 s, `% unblanked`, `beam ON` / `beam blanked`, position in V, "`no stream`" when idle. Solid dot = beam on, ring = blanked.
 - It shows commanded outputs, not measured voltages (those: Hardware Debug).
+- Cleared like its *Clear* button when a lithography field's write starts (after the field's stage move and markers; not for a field with nothing to write): `LithoHardware.clear_beam_monitor` → `ScanTap.request_screen_clear`, which the monitor's worker sees on its next frame.
 
 ### Raster geometry
 

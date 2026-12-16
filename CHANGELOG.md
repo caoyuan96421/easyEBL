@@ -2,6 +2,7 @@
 
 ## After 0.9.5
 
+- Lithography: the beam monitor is cleared when a field's write starts, so it shows that field's pattern only.
 - Stage: **Exchange Position**, a green button that takes X, Y, Z, T and R to where the sample is exchanged, lowering
   the sample first or raising it last. Set the position in Lithography, *Stage → Exchange position…* (default X 10000,
   Y 25000, Z 27000 µm, T 0°, R 0°). *STOP ALL AXES* is now the red square button beside it (Esc as before).

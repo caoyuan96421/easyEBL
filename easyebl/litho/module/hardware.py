@@ -244,6 +244,12 @@ class BackendHardware(LithoHardware):
         except Exception:  # noqa: BLE001
             return None
 
+    def clear_beam_monitor(self):
+        """The beam monitor (main window) shows the scan outputs' tap: ask it to clear its screen."""
+        tap = getattr(getattr(self.manager, "backend", None), "output_tap", None)
+        if tap is not None and hasattr(tap, "request_screen_clear"):
+            tap.request_screen_clear()
+
     def set_working_distance(self, wd_mm):
         """The focus to *wd_mm* through FOCUS C / F (read back: :meth:`working_distance_mm` follows)."""
         sem = getattr(self.bundle, "sem", None) if self.bundle is not None else None

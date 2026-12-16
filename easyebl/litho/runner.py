@@ -309,6 +309,9 @@ class LithoHardware:
         """Set the focus to the working distance *wd_mm* (and wait until it is read back)."""
         raise NotImplementedError
 
+    def clear_beam_monitor(self) -> None:
+        """Clear the beam monitor's screen (a field's write starts; nothing without one)."""
+
     #: the beam preset this program recalled last (None: not known)
     last_preset = None
 
@@ -602,6 +605,9 @@ class SimulatedHardware(LithoHardware):
     def set_working_distance(self, wd_mm):
         self.calls.append(("wd", float(wd_mm)))
         self.wd = float(wd_mm)
+
+    def clear_beam_monitor(self):
+        self.calls.append(("clear_monitor",))
 
     def scan_rotation(self):
         return self.rotation
@@ -2042,6 +2048,7 @@ class ScheduleRunner:
                 self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="done", map=fm.copy(),
                            written=False)
                 return "aligned"
+            self.hw.clear_beam_monitor()  # the monitor shows this field's pattern only
             r = self._write(i, op, f, fm, field_um, params, settings, f"field {f.name} ({k_i + 1}/{n})")
             self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state=r, map=fm.copy(), written=True)
             return r
