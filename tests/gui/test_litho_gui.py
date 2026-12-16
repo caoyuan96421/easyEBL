@@ -2642,6 +2642,42 @@ def test_the_resume_button_of_the_error_dialog(qtbot):
     qtbot.waitUntil(lambda: out == ["resume"])
 
 
+def test_the_output_buffer_in_the_status_bar_and_the_saved_run_log(qtbot, tmp_path):
+    from easyebl.hal import StreamMonitor
+    from easyebl.litho.module.window import LithoWindow
+
+    win = LithoWindow(SimulatedHardware(), LithoSettings(path=str(tmp_path / "litho.json")))
+    qtbot.addWidget(win)
+    win.ask_on_close = False
+    win.show()
+    m = StreamMonitor(rate=2e6, buffer_samples=20_000_000, job_samples=80_000_000)
+    win.hw.stream_monitor = lambda: m
+    m.written = 10_000_000
+    win._stream_tick()
+    assert win.buffer_bar.isVisible() and win.buffer_bar.value() == 500 and win.buffer_bar.text() == "Filling 5.0 / 10 s"
+    m.running, m.written, m.generated = True, 40_000_000, 20_000_000
+    win._stream_tick()
+    assert win.buffer_bar.text() == "Buffer 10.0 / 10 s" and win._write_frac == pytest.approx(0.25)
+    green = win.buffer_bar.styleSheet()
+    m.generated = 38_000_000  # 1 s left: low
+    win._stream_tick()
+    assert win.buffer_bar.value() == 100 and win.buffer_bar.styleSheet() != green
+    m.written, m.generated = 80_000_000, 78_000_000  # all queued: it only runs empty
+    win._stream_tick()
+    assert win.buffer_bar.text() == "Last 1.0 / 10 s" and win.buffer_bar.styleSheet() == green
+    m = None
+    win._stream_tick()
+    assert not win.buffer_bar.isVisible()
+    # the run's log
+    win._open_run_log()
+    win.log("hello")
+    win._close_run_log()
+    win.log("after")
+    (f,) = (tmp_path / "litho logs").iterdir()
+    text = f.read_text(encoding="utf-8")
+    assert "hello" in text and "after" not in text
+
+
 def test_the_backend_resumes_an_exposure():
     """BackendHardware on the simulated DAQ: the output dry part way, the rest written by resume_exposure."""
     import types

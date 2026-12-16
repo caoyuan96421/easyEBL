@@ -24,7 +24,7 @@ from ..runner import LithoHardware, ScheduleRunner
 from ..schedule import (FIXED_STEPS, ColumnSetting, Exposure, PatternLibrary, Schedule, ScheduleError,
                         assign_markers, beam_current_for, calibration_problem, exposure_fields, field_size_of,
                         find_beamcal, format_duration, plan)
-from ..settings import LithoSettings
+from ..settings import LithoSettings, default_litho_settings_path
 from ..beamdelay import beam_delay_us, image_lag_us
 from .beamcal_window import BeamCalWindow
 from .beamdelay_window import BeamDelayWindow
@@ -43,7 +43,6 @@ GDS_FILTER = "GDSII (*.gds *.gds2 *.gdsii);;All files (*)"
 
 class _RunSignals(QtCore.QObject):
     event = QtCore.Signal(str, object)
-    progress = QtCore.Signal(float)
     loaded = QtCore.Signal(object, object)  # (load token, error | None): GDS files read in the background
 
 
@@ -53,6 +52,10 @@ BACKGROUND_GDS_BYTES = 20_000_000
 #: a run's calculation (reading the GDS, preparing / compiling a field) shows the progress dialog when it
 #: lasts longer than this (ms)
 BUSY_DELAY_MS = 500
+#: how often the output buffer's fill and the write progress are shown (ms)
+STREAM_MS = 200
+#: the run logs kept in the folder "litho logs"
+RUN_LOGS_KEPT = 200
 #: the stage this close to the calibration sample's position is on it: its WD is noted (µm)
 GRID_RADIUS_UM = 3000.0
 
@@ -88,8 +91,6 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.hw: LithoHardware = hardware or LithoHardware()
         if hasattr(self.hw, "status"):
             self.hw.status = lambda text: self.sig.event.emit("status", {"text": text})
-        if hasattr(self.hw, "progress"):
-            self.hw.progress = self.sig.progress.emit
         if hasattr(self.hw, "on_focus_prompt"):  # the focus prompt (GUI thread): focus and stigmation free
             self.hw.on_focus_prompt = lambda on: self._set_run_lock("focus" if on else "run")
         self.run_lock = ""
@@ -126,6 +127,10 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.view.pickCancelled.connect(self._pick_cancelled)
         self._picking = None  # marker picking on the plot: {op, kind, k, n}
         self.setCentralWidget(self.view)
+        self._run_log = None  # the run's log file, open while it runs
+        self._stream_timer = QtCore.QTimer(self)  # while a run is on: the output buffer and the write progress
+        self._stream_timer.setInterval(STREAM_MS)
+        self._stream_timer.timeout.connect(self._stream_tick)
 
         # --- the schedule (side dock)
         # the stage positions are edited in the microscope's Stage tab (the same settings)
@@ -194,7 +199,12 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.progress = QtWidgets.QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setMaximumWidth(180)
-        self.sig.progress.connect(self._write_progress)
+        self.buffer_bar = QtWidgets.QProgressBar()
+        self.buffer_bar.setRange(0, 1000)
+        self.buffer_bar.setFixedWidth(150)
+        self.buffer_bar.setToolTip("The DAQ's output buffer while a field is written: the seconds of pattern queued ahead "
+                                   "of the beam. It fills before the beam starts and runs empty at the end of the "
+                                   "field; empty before that, the exposure stops (and can be resumed)")
         self._writing = None
         ld = QtWidgets.QDockWidget("Messages")
         ld.setObjectName("litho-log")
@@ -400,12 +410,13 @@ class LithoWindow(QtWidgets.QMainWindow):
         for w in (self.l_chip, self.l_counts, self.l_time):
             sb.addWidget(w)
             w.setContentsMargins(6, 0, 10, 0)
-        for w in (self.l_run, self.progress):
+        for w in (self.l_run, self.progress, self.buffer_bar):
             sb.addPermanentWidget(w)
-        sp = self.progress.sizePolicy()
-        sp.setRetainSizeWhenHidden(True)  # shown / hidden: the status bar (and the plot above it) not resized
-        self.progress.setSizePolicy(sp)
-        self.progress.hide()
+        for w in (self.progress, self.buffer_bar):
+            sp = w.sizePolicy()
+            sp.setRetainSizeWhenHidden(True)  # shown / hidden: the status bar (and the plot above it) not resized
+            w.setSizePolicy(sp)
+            w.hide()
         self.status_details: list = []  # the tooltip's lines (alignment, field size, WD, calibrations, …)
         self._stage_text = "stage ?"
         self._run_msg = None  # a message needing the user (an error, focus by hand): shown until the next field
@@ -416,7 +427,63 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._summary = (None, None, None)  # (the plans, (chip, steps), the chip's summary)
 
     def log(self, text: str) -> None:
-        self.log_box.appendPlainText(time.strftime("%H:%M:%S  ") + text)
+        line = time.strftime("%H:%M:%S  ") + text
+        self.log_box.appendPlainText(line)
+        self._write_log(line)
+
+    def _write_log(self, line: str) -> None:
+        if self._run_log is not None:
+            try:
+                self._run_log.write(line + "\n")
+                self._run_log.flush()  # (there after a crash too)
+            except OSError:
+                self._run_log = None
+
+    def _open_run_log(self) -> None:
+        """A log file for the run, ``litho logs/litho_<date>_<time>.log`` next to the settings; the last
+        :data:`RUN_LOGS_KEPT` are kept."""
+        self._close_run_log()
+        try:
+            folder = os.path.join(os.path.dirname(os.path.abspath(self.settings.path or default_litho_settings_path())), "litho logs")
+            os.makedirs(folder, exist_ok=True)
+            old = sorted(f for f in os.listdir(folder) if f.startswith("litho_") and f.endswith(".log"))
+            for f in old[:max(0, len(old) + 1 - RUN_LOGS_KEPT)]:
+                os.remove(os.path.join(folder, f))
+            path = os.path.join(folder, time.strftime("litho_%Y%m%d_%H%M%S.log"))
+            self._run_log = open(path, "a", encoding="utf-8")
+        except OSError as e:
+            self.log(f"WARNING the run's log is not saved: {e}")
+            return
+        self.log(f"log: {path}")
+
+    def _close_run_log(self) -> None:
+        f, self._run_log = self._run_log, None
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+
+    def _stream_tick(self) -> None:
+        """The output buffer of the field being written, and how much of the field the beam has written."""
+        try:
+            m = self.hw.stream_monitor()
+        except Exception:  # noqa: BLE001
+            m = None
+        if m is None or not m.rate or not m.buffer_samples:
+            self.buffer_bar.hide()
+            return
+        fill, size = m.fill_samples, m.buffer_samples
+        frac = min(1.0, fill / size)
+        state = ("Filling" if not m.running else "Last" if m.job_queued else "Buffer")
+        self.buffer_bar.setValue(int(round(1000 * frac)))
+        self.buffer_bar.setFormat(f"{state} {fill / m.rate:.1f} / {size / m.rate:.3g} s")
+        low = m.running and not m.job_queued
+        color = "#c0392b" if low and frac < 0.2 else "#b9770e" if low and frac < 0.5 else "#2e7d4f"
+        _set_style(self.buffer_bar, "QProgressBar{text-align:center} QProgressBar::chunk{background:%s}" % color)
+        self.buffer_bar.show()
+        if m.job_samples:
+            self._write_progress(m.job_done / m.job_samples)
 
     def _field(self) -> float:
         try:
@@ -1942,7 +2009,9 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._done_fields, self._expose_t0, self._run_msg, self._write_frac = set(), {}, None, 0.0
         self.progress.setValue(0)
         self._set_run_text("running")
+        self._open_run_log()
         self.log(f"run from step {start + 1}" + (f" to {stop}" if stop is not None else ""))
+        self._stream_timer.start()
         self._thread = threading.Thread(target=self.runner.run, args=(start, stop), name="litho-run", daemon=True)
         self._thread.start()
         return True
@@ -2086,6 +2155,9 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._run_msg = f"focus and stigmate by hand at ×{data['magnification']:,}"
             self._update_status()
         elif kind == "finished":
+            self._stream_timer.stop()
+            self.buffer_bar.hide()
+            self._close_run_log()
             self._end_busy()
             for w in (self.fieldcal_window, self.beamcal_window):
                 if w is None:
@@ -2152,6 +2224,8 @@ class LithoWindow(QtWidgets.QMainWindow):
             ev.ignore()
             return
         self._timer.stop()
+        self._stream_timer.stop()
+        self._close_run_log()
         self._save_grid_focus()
         self.view.simulator.shutdown()
         close = getattr(self.hw, "close", None)

@@ -500,6 +500,8 @@ States: pending, running ▶, waiting ⚠, done ✓, skipped –, failed ✗, ab
 
 - **Pause** (`ScheduleRunner._check`) holds at the next checkpoint: before a step, before each **field**, before compiling and while compiling, after marker picks, between beam-current / map points, between field-calibration images, during the grid fit. A field already streaming is finished first. Releasing the button continues.
 - **Abort**: sets the flag, releases every wait for the user, stops the DAQ stream (the HAL blanks and parks the beam), stops a stage move. No parking. Accepted calibrations and alignments are kept.
+- Status bar while a field is written (`LithoWindow._stream_tick`, every 200 ms): `Filling 5.0 / 10 s` (before the beam starts), `Buffer 9.9 / 10 s`, `Last 3.2 / 10 s` (all queued: it only runs empty). Amber below 50 %, red below 20 %, not for *Last*.
+- Each run's messages are saved in `litho logs\litho_<date>_<time>.log` next to `litho.json` (the last 200).
 - Which fields were written is not remembered: starting again at the Exposure writes all its fields again.
 - Closing the window while running: "A schedule is running. Abort it and close?".
 
