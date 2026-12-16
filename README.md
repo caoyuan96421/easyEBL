@@ -1137,7 +1137,10 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
   the scan centre, its offset from the prediction and the clicks; **Confirm** (Enter) takes the
   scan centre as the marker position, *Reset* goes back to the prediction, *Cancel* (Esc) aborts
   the run.  Then the SEM scan stops and the pattern is written through the chain.  A pattern
-  outside the field is skipped or aborts, as set in *Schedule settings*.
+  outside the field is asked about, skipped or aborts, as set in *Schedule settings*; its vertices outside are red
+  dots in the Litho view until the next run.  Asked, *Retry* moves the stage by the offset the markers showed (when
+  the pattern then fits) and aligns again: all Global Align passes, or the field's Local marker, starting from the
+  alignment just made.
 * **Demo files**: `python -m easyebl.litho.demo` writes them to `examples/litho/`:
   `multifield_demo.gds` (3 × 3 fields of 80 µm on a 100 µm pitch; layer 1 the pattern, its dose in
   the datatype – 1000, the rings 1200 –, layer 2 alignment crosses at (±45, ±45) µm), `multifield_demo.ebls.json` (field size 250 µm, chip at

@@ -2703,3 +2703,51 @@ def test_the_backend_resumes_an_exposure():
         assert not rep.aborted and rep.samples_written == rep.stats.total_samples and len(checked) == 2
     finally:
         mgr.close()
+
+
+def test_the_out_of_field_dialog(qtbot):
+    from easyebl.litho.module.hardware import BackendHardware, GuiBridge
+
+    hw = BackendHardware(None, None, None, GuiBridge())
+    out = []
+
+    def ask(retry):
+        threading.Thread(target=lambda: out.append(hw.ask_out_of_field("outside", retry)), daemon=True).start()
+        qtbot.waitUntil(lambda: getattr(hw, "field_box", None) is not None)
+        return {b.text().split()[0]: b for b in hw.field_box.buttons()}
+
+    b = ask(True)
+    assert set(b) == {"Retry", "Skip", "Abort"} and hw.field_box.defaultButton() is b["Retry"]
+    b["Retry"].click()
+    qtbot.waitUntil(lambda: out == ["retry"])
+    b = ask(False)
+    assert not b["Retry"].isEnabled()
+    b["Skip"].click()
+    qtbot.waitUntil(lambda: out == ["retry", "skip"])
+    ask(True)
+    hw.abort()  # the run's Abort
+    qtbot.waitUntil(lambda: out == ["retry", "skip", "abort"])
+
+
+def test_the_vertices_outside_the_field_are_red_dots(win, tmp_path):
+    gdstk = pytest.importorskip("gdstk")
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    lib.new_cell("F").add(gdstk.rectangle((-10, -10), (10, 10), layer=1))
+    path = str(tmp_path / "f.gds")
+    lib.write_gds(path)
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path)],
+                          chips=[Chip("A", (5000.0, 5000.0))])
+    win.set_schedule(s)
+    k = len(s) - 1
+    dots = win.view._outside_dots
+    win._on_event("out_of_field", {"index": k, "field": 0, "points": np.array([[10.0, 20.0], [0.0, 0.0]])})
+    want = s.chips[0].nominal(win.axes).to_scs(np.array([[10.0, 20.0], [0.0, 0.0]]))
+    assert np.allclose(np.column_stack(dots.getData()), want)
+    win.replan()
+    assert len(dots.getData()[0]) == 2  # kept as the view is drawn again
+    win._on_event("out_of_field", {"index": k, "field": 0, "points": None})
+    assert len(dots.getData()[0]) == 0
+    win._on_event("out_of_field", {"index": k, "field": 0, "points": np.zeros((20_001, 2))})
+    assert 0 < len(dots.getData()[0]) <= 5000
+    win.set_schedule(Schedule.from_ops([ColumnSetting(field_size="250 µm")]))
+    assert len(dots.getData()[0]) == 0

@@ -492,7 +492,10 @@ Box title *Lithography – error during the run*. Log: `step {n}[, field {f} ({k
 - A resumed field can have one overdosed spot: where the beam stood, if it was on, from the stop until the error was noticed.
 - *Ignore* at the Global Align field: the later fields are written with the previous (nominal) chip map and that field is missing.
 - *Ignore* at Beam current: the following Exposures fail with "no beam current: …".
-- Pattern outside the field is not an error box: `on_out_of_field` = skip / abort, or ask: `… Skip this field and continue? (No aborts the schedule.)`.
+- Pattern outside the field is not an error box: `on_out_of_field` = skip / abort, or ask, box *Pattern outside the field*: Retry (move the stage) / Skip this field / Abort the run. Its vertices outside are red dots in the Litho view (at most 5000 per field), until the field fits, the next run or another schedule.
+- **Retry** there (`ScheduleRunner._refield`, `_out_of_field`): the stage goes to G(c_f) + δ_f, so the beam shift is zero; with less than 5 µm of room left so, the pattern's bounding box is centred instead. Then the field's markers again: Global Align from the start (every marker, two passes or more; the map before is only the first prediction, the result is a new fit) or the Local marker (predicted with its offset). Then checked again, and asked again if still outside.
+- Retry is disabled when the pattern is too large even centred, or a marker would then be outside the field. Without markers on the field, only the stage moves (the position relies on it).
+- Progressive prediction: the third marker is predicted from two with the stretch and shear of the map held before kept (`fit_chip(base=…)`).
 
 States: pending, running ▶, waiting ⚠, done ✓, skipped –, failed ✗, aborted ■.
 

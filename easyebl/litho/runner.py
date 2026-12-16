@@ -147,6 +147,8 @@ class _Answered(Exception):
 _IGNORED = "ignored"
 #: the stage may not have moved more than this before an exposure is resumed (µm)
 RESUME_STAGE_TOL_UM = 1.0
+#: a field moved back into range: the pattern as measured (no offset) when this much room is left, else centred (µm)
+REFIELD_ROOM_UM = 5.0
 
 
 def _mag_text(mag) -> str:
@@ -408,6 +410,11 @@ class LithoHardware:
         or ``"abort"``."""
         return "continue" if self.ask(text + "\n\nContinue anyway? (No aborts.)") else "abort"
 
+    def ask_out_of_field(self, text: str, retry: bool) -> str:
+        """A field's pattern is outside the field of view (*text*): ``"retry"`` (the stage moved, aligned
+        again; only with *retry*), ``"skip"`` the field or ``"abort"``."""
+        return "skip" if self.ask(text + "\n\nSkip this field and continue? (No aborts the schedule.)") else "abort"
+
     def depth_of_focus_mm(self) -> float | None:
         """The largest defocus (mm of WD) that does not blur the live image now (None: not known)."""
         return None
@@ -549,6 +556,7 @@ class SimulatedHardware(LithoHardware):
         self.dof_mm = 0.0002  # depth_of_focus_mm()
         self.fine_step_mm = 0.0005  # fine_focus_step_mm()
         self.alignment_answers: list = []  # what ask_alignment() answers, in turn (then "continue")
+        self.field_answers: list = []  # what ask_out_of_field() answers, in turn (then ask())
         self.scan = None  # what scan_area() reports (None: not known)
         self.calls: list = []
         self._abort = threading.Event()
@@ -790,6 +798,12 @@ class SimulatedHardware(LithoHardware):
     def ask_alignment(self, text):
         self.calls.append(("align", text))
         return self.alignment_answers.pop(0) if self.alignment_answers else "continue"
+
+    def ask_out_of_field(self, text, retry):
+        if self.field_answers:
+            self.calls.append(("out_of_field", text, retry))
+            return self.field_answers.pop(0)
+        return super().ask_out_of_field(text, retry)
 
     #: compile each pattern as the real hardware does (with :attr:`compile_progress`) before "writing" it
     compile_jobs = False
@@ -1924,7 +1938,7 @@ class ScheduleRunner:
                              stage, b, bc, kind: str) -> np.ndarray:
         """:meth:`_measure` one marker at a time, each predicted from the markers measured so far: the
         first from *g*; after one, *g* shifted by how far it was off; after two, the shift, rotation
-        and uniform scale; after three, the full affine (:func:`fit_chip`)."""
+        and uniform scale (on top of *g*'s stretch and shear); after three, the full affine (:func:`fit_chip`)."""
         ccs = np.array([m for _, m in marks], float).reshape(-1, 2)
         got: list = []
         now = g
@@ -1933,7 +1947,7 @@ class ScheduleRunner:
                 now = g.copy()
                 now.offset = g.offset + (got[0] - g.to_scs(ccs[0]))
             elif j >= 2:
-                now, _ = fit_chip(ccs[:j], np.array(got), self.axes)
+                now, _ = fit_chip(ccs[:j], np.array(got), self.axes, base=g.linear)
             got.append(self._measure(i, op, [(name, m)], now, nominal, stage, b, bc, f"{kind}, {name}")[0])
         return np.array(got)
 
@@ -2060,32 +2074,54 @@ class ScheduleRunner:
             wd = chip.wd_at(f.centre_ccs)
             self.log(f"step {i + 1}: field {f.name} ({k_i + 1}/{n}): stage → ({target[0]:.2f}, {target[1]:.2f}) µm"
                      + (f", WD {wd:.4f} mm" if wd is not None else ""))
-            stage = np.asarray(self.move_stage(float(target[0]), float(target[1])), float)
-            if wd is not None:
-                if not 4.0 <= wd <= 60.0:
-                    raise ScheduleError(f"field {f.name}: WD {wd:.3f} mm is outside 4–60 mm (the height map?)")
-                self.hw.set_working_distance(round(wd, 4))
-            if op.global_align and k == asg.global_field:
-                g = self._global_align(i, op, g, nominal, stage, b, bc)
-                g.step = i
-                self.chips[chip.name] = g
-                if g.rms_um is not None:
-                    self.log(f"step {i + 1}: Global Align residuals rms {g.rms_um:.3f} µm")
-                self.log(f"step {i + 1}: chip {chip.name}: {g.describe(self.axes)}")
-                self._emit("alignment", chip=chip.name, transform=g.copy(), index=i)
+            where = f"field {f.name} ({k_i + 1}/{n})"
+            align = op.global_align and k == asg.global_field
+            marks = list(op.global_markers) if align else [asg.local[k]] if k in asg.local else []
             delta = np.zeros(2)
-            if k in asg.local:
-                m = asg.local[k]
-                scs = self._measure(i, op, [("local marker", m)], g, nominal, stage, b, bc, "Local marker")
-                delta = scs[0] - g.to_scs(np.asarray(m, float))
-            fm = FieldMap.make(g, f.centre_ccs, stage, b, delta, bc)
-            self.last_map = fm
-            if op.alignment_only or not f.path:  # nothing to write (alignment only, Field 0)
-                self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="done", map=fm.copy(),
-                           written=False)
-                return "aligned"
+            again = False
+            while True:  # (again: the pattern was outside the field – the stage moved, aligned again)
+                stage = np.asarray(self.move_stage(float(target[0]), float(target[1])), float)
+                if wd is not None:
+                    if not 4.0 <= wd <= 60.0:
+                        raise ScheduleError(f"field {f.name}: WD {wd:.3f} mm is outside 4–60 mm (the height map?)")
+                    self.hw.set_working_distance(round(wd, 4))
+                if align:
+                    g = self._global_align(i, op, g, nominal, stage, b, bc)
+                    g.step = i
+                    self.chips[chip.name] = g
+                    if g.rms_um is not None:
+                        self.log(f"step {i + 1}: Global Align residuals rms {g.rms_um:.3f} µm")
+                    self.log(f"step {i + 1}: chip {chip.name}: {g.describe(self.axes)}")
+                    self._emit("alignment", chip=chip.name, transform=g.copy(), index=i)
+                if k in asg.local:
+                    m = asg.local[k]
+                    near = g.copy()  # predicted with the offset measured before (the first time: none)
+                    near.offset = g.offset + delta
+                    scs = self._measure(i, op, [("local marker", m)], near, nominal, stage, b, bc, "Local marker")
+                    delta = scs[0] - g.to_scs(np.asarray(m, float))
+                fm = FieldMap.make(g, f.centre_ccs, stage, b, delta, bc)
+                self.last_map = fm
+                if op.alignment_only or not f.path:  # nothing to write (alignment only, Field 0)
+                    self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="done", map=fm.copy(),
+                               written=False)
+                    return "aligned"
+                with self._busy_with(f"Preparing {where}"):
+                    pat = field_pattern(f, op, lib, fm, field_um)
+                    fc = check_field(pat, fm, field_um)
+                if fc.ok:
+                    break
+                target = self._out_of_field(i, f, k, where, pat, fc, g, stage, delta, b, bc, marks, field_um)
+                if target is None:
+                    self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="skipped", map=fm.copy(),
+                               written=True)
+                    return "skipped"
+                again = True
+                self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="running", map=None)
+            if again:
+                self.log(f"step {i + 1}: field {f.name}: inside the field now, {fc.room_um:.2f} µm to spare")
+                self._emit("out_of_field", index=i, field=k, points=None)
             self.hw.clear_beam_monitor()  # the monitor shows this field's pattern only
-            r = self._write(i, op, f, fm, field_um, params, settings, f"field {f.name} ({k_i + 1}/{n})")
+            r = self._write(i, where, pat, fm, params, settings)
             self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state=r, map=fm.copy(), written=True)
             return r
 
@@ -2107,21 +2143,70 @@ class ScheduleRunner:
         return (f"{written} of {n} field(s) exposed" + (f", {skipped} skipped" if skipped else "")
                 + (f", {failed} failed (ignored)" if failed else ""))
 
-    def _write(self, i: int, op: Exposure, f, fm: FieldMap, field_um: float, params, settings,
-               where: str = "") -> str:
-        where = where or f"field {f.name}"
-        with self._busy_with(f"Preparing {where}"):
-            pat = field_pattern(f, op, self.library, fm, field_um)
-            fc = check_field(pat, fm, field_um)
+    @staticmethod
+    def _refield(pat, f, g, delta, b, bc, marks, field_um: float) -> tuple:
+        """Where the stage brings a pattern that is outside the field back into it: (stage position, its
+        :class:`FieldCheck` there, "" or why not).  The offset measured goes to the stage (the beam shift is
+        zero); with less than :data:`REFIELD_ROOM_UM` left so, the pattern's bounding box is centred."""
+        on = g.to_scs(np.asarray(f.centre_ccs, float)) + delta  # where the field's centre is on the stage
+
+        def at(stage):
+            fm = FieldMap.make(g, f.centre_ccs, stage, b, delta, bc)
+            return fm, check_field(pat, fm, field_um)
+
+        target = on
+        fm, fc = at(on)
+        if fc.room_um < REFIELD_ROOM_UM:
+            t, fm1, fc1 = on, fm, fc
+            for _ in range(5):  # (more than once: the beam calibration may be nonlinear)
+                x0, y0, x1, y1 = fc1.bbox_xcs
+                mid = np.ravel(fm1.xcs_to_bcs(np.array([(x0 + x1) / 2, (y0 + y1) / 2])) - fm1.xcs_to_bcs(np.zeros(2)))
+                t = t + np.linalg.solve(b, mid)
+                fm1, fc1 = at(t)
+            if fc1.room_um > fc.room_um:
+                target, fm, fc = t, fm1, fc1
+        why = ""
         if not fc.ok:
-            msg = f"step {i + 1}, field {f.name}: {fc.message()}"
-            self.log("WARNING " + msg)
-            policy = self.schedule.settings.on_out_of_field
-            if policy == "abort":
-                raise RunAborted("pattern outside the field of view")
-            if policy == "ask" and not self.hw.ask(msg + "\n\nSkip this field and continue? (No aborts the schedule.)"):
-                raise RunAborted("pattern outside the field of view")
-            return "skipped"
+            why = f"it is too large for the field: centred, it is still {-fc.room_um:.2f} µm outside"
+        elif marks:
+            m = np.atleast_2d(fm.apply(np.asarray(marks, float).reshape(-1, 2) - np.asarray(f.centre_ccs, float)))
+            if np.any(np.abs(m) > field_um / 2.0):
+                why = "an alignment marker would then be outside the field"
+        return target, fc, why
+
+    def _out_of_field(self, i: int, f, k: int, where: str, pat, fc, g, stage, delta, b, bc, marks: list,
+                      field_um: float):
+        """The pattern of a field is outside the field of view: None – the field is skipped – or the stage
+        position to try again at.  Aborts the run (``RunAborted``) when the policy or the user says so."""
+        msg = f"step {i + 1}, field {f.name}: {fc.message()}"
+        self.log("WARNING " + msg)
+        self._emit("out_of_field", index=i, field=k, points=fc.outside_fcs + np.asarray(f.centre_ccs, float))
+        policy = self.schedule.settings.on_out_of_field
+        if policy == "skip":
+            return None
+        ans = "abort"
+        if policy == "ask":
+            target, there, why = self._refield(pat, f, g, delta, b, bc, marks, field_um)
+            d = target - stage
+            if why:
+                text = f"Moving the stage does not help: {why}."
+            else:
+                text = (f"Retry moves the stage by ({d[0]:+.1f}, {d[1]:+.1f}) µm to take up the offset: the pattern then "
+                        f"fits with about {there.room_um:.1f} µm to spare. "
+                        + ("The markers are then aligned again, starting from this alignment." if marks else
+                           "This field has no markers: its position then relies on the stage's accuracy."))
+            ans = self.hw.ask_out_of_field(f"{where[:1].upper()}{where[1:]} (step {i + 1}): {fc.message()}.\n\n{text}\n\n"
+                                           "The vertices outside are the red dots in the Litho view.", not why)
+            self._check()
+            if ans == "skip":
+                return None
+            if ans == "retry" and not why:
+                self.log(f"step {i + 1}: {where}: the stage moves by ({d[0]:+.2f}, {d[1]:+.2f}) µm to take up the offset"
+                         + (", then aligned again" if marks else ""))
+                return target
+        raise RunAborted("pattern outside the field of view")
+
+    def _write(self, i: int, where: str, pat, fm: FieldMap, params, settings) -> str:
         self._check()
         text = f"Compiling {where}: {_count_text(len(pat))} shapes"
 

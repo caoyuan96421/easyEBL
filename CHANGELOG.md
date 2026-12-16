@@ -2,6 +2,10 @@
 
 ## After 0.9.5
 
+- Lithography: a pattern that the alignment offset puts outside the field can be brought back in. The box offers
+  **Retry**: the stage moves by the measured offset, then the markers are aligned again in full (Global Align or the
+  field's Local marker), starting from the alignment before. Or skip the field, or abort (before: only these two).
+- Lithography, Litho view: the vertices outside the field are marked with red dots, until the next run.
 - Lithography: an exposure whose output ran dry (`StreamUnderflowError`) can be **resumed from the break point**: a new
   button in the error box writes the rest of the field, nothing twice (before: Retry wrote the whole field again).
 - Lithography, status bar: a bar shows the output buffer while a field is written, in seconds queued ahead of the beam.

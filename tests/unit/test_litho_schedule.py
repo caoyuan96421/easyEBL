@@ -1941,3 +1941,95 @@ def test_an_exposure_is_not_resumed_after_the_stage_moved(frac_gds):
     assert r.run(N_FIXED) == "failed"
     assert "not resumed" in hw.errors[1].error and hw.errors[1].written
     assert not any(c[0] == "resume" for c in hw.calls)
+
+
+#: the sample turned by 0.3° about a point 3 mm away: the chip is ≈ 16 µm off, more than the patterns' 10 µm of room
+OFF_CHIP = dict(pivot=(ORIGIN[0] + 3000.0, ORIGIN[1]), start=ORIGIN, magnification=1000)
+
+
+def _off_run(op, answers, **kw):
+    s = _schedule(op, chips=[Chip("A", ORIGIN)])
+    hw = SimulatedHardware(_rot(0.3), **{**OFF_CHIP, **kw})
+    hw.field_answers = list(answers)
+    ev = []
+    r = ScheduleRunner(s, hw, on_event=lambda k, d: ev.append((k, d)), **_calibrated())
+    return r.run(N_FIXED), hw, r, ev, s
+
+
+def _landed(hw, op, path):
+    nominal = Chip("A", ORIGIN).nominal(S3000_AXES)
+    by = {tuple(np.round(f.centre_ccs, 3)): f for f in exposure_fields(op, None)} if path else {}
+    return [min(hw.placement_error(rec, c, nominal) for c in by) for rec in hw.exposures]
+
+
+def test_a_global_align_offset_out_of_the_field_is_taken_up_by_the_stage(frac_gds):
+    """Retry: the stage moves by the offset, the markers are aligned again in full (two passes), from the
+    alignment before; the pattern is then written where it belongs."""
+    op = Exposure(chip="A", path=frac_gds, field_placement="bbox", layers=[1], global_align=True,
+                  global_markers=[(-30, -30), (30, 30)])
+    state, hw, r, ev, _ = _off_run(op, ["retry"])
+    assert state == "done" and len(hw.exposures) == 3, [d for k, d in ev if k == "log"]
+    (ask,) = [c for c in hw.calls if c[0] == "out_of_field"]
+    assert ask[2] and "outside the field" in ask[1] and "aligned again" in ask[1]
+    labels = [m[0].label for m in hw.measurements]
+    assert len(labels) == 8 and labels[:4] == labels[4:]  # two markers × two passes, twice
+    # the second time they are where they are predicted
+    for req, got in hw.measurements[4:]:
+        assert np.allclose(req.predicted_xcs, got, atol=1e-3)
+    assert max(_landed(hw, op, frac_gds)) < 1e-2
+    assert abs(hw.exposures[0]["transform"].shift).max() < 1e-3  # no beam shift left
+    pts = [d["points"] for k, d in ev if k == "out_of_field"]
+    assert len(pts) == 2 and pts[1] is None and 1 <= len(pts[0]) <= 4
+    assert np.allclose(np.abs(pts[0]), 40.0)  # the corners of F1, in chip coordinates
+
+
+def test_a_local_marker_offset_out_of_the_field_is_taken_up_too(frac_gds):
+    """Every field with a Local marker: asked, moved and aligned again by itself."""
+    op = Exposure(chip="A", path=frac_gds, field_placement="bbox", layers=[1], local_align=True,
+                  local_markers=[(0, 0), (120, 0), (220, 0)])
+    state, hw, r, ev, _ = _off_run(op, ["retry", "retry", "retry"])
+    assert state == "done" and len(hw.exposures) == 3 and len(hw.measurements) == 6
+    for req, got in hw.measurements[1::2]:
+        assert np.allclose(req.predicted_xcs, got, atol=1e-3)
+    assert all(abs(e["transform"].shift).max() < 1e-3 for e in hw.exposures)
+    # Skip, then Abort
+    state, hw, r, ev, _ = _off_run(op, ["skip", "abort"])
+    assert state == "aborted" and not hw.exposures
+    assert [d["points"] is None for k, d in ev if k == "out_of_field"] == [False, False]  # the dots stay
+
+
+def test_no_retry_for_a_pattern_too_large_for_the_field(frac_gds):
+    op = Exposure(chip="A", path=frac_gds, field_placement="bbox", layers=[1])
+    s = _schedule(op, fs="50 µm", chips=[Chip("A", ORIGIN)])
+    hw = SimulatedHardware(start=ORIGIN, magnification=2000)
+    hw.field_answers = ["retry"]  # not offered: taken as Abort
+    assert ScheduleRunner(s, hw, **_calibrated(mag=2000, fs="50 µm")).run(N_FIXED) == "aborted"
+    (ask,) = [c for c in hw.calls if c[0] == "out_of_field"]
+    assert not ask[2] and "too large for the field" in ask[1] and "15.00 µm outside" in ask[1]
+
+
+def test_a_pattern_off_the_field_centre_is_centred_by_retry(tmp_path):
+    """No offset to take up (the cell's origin as centre): the stage goes to the middle of the pattern."""
+    gdstk = pytest.importorskip("gdstk")
+    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+    lib.new_cell("F").add(gdstk.rectangle((0, -20), (60, 20), layer=1))
+    path = str(tmp_path / "off.gds")
+    lib.write_gds(path)
+    op = Exposure(chip="A", path=path, field_placement="centre")
+    s = _schedule(op, chips=[Chip("A", ORIGIN)])
+    hw = SimulatedHardware(start=ORIGIN, magnification=1000)
+    hw.field_answers = ["retry"]
+    assert ScheduleRunner(s, hw, **_calibrated()).run(N_FIXED) == "done"
+    (ask,) = [c for c in hw.calls if c[0] == "out_of_field"]
+    assert "relies on the stage's accuracy" in ask[1] and "20.0 µm to spare" in ask[1]
+    assert hw.placement_error(hw.exposures[0], (0.0, 0.0), Chip("A", ORIGIN).nominal(S3000_AXES)) < 1e-6
+
+
+def test_the_second_marker_keeps_the_stretch_and_shear_held():
+    """fit_chip(base=): two markers on top of a known linear part give it back exactly."""
+    from easyebl.litho.coords import fit_chip
+
+    lin = np.array([[0.965, -0.03], [0.02, -1.035]])
+    c = np.array([[0.0, 0.0], [500.0, 800.0]])
+    g, _ = fit_chip(c, c @ lin.T + 7.0, S3000_AXES, base=lin)
+    assert np.allclose(g.linear, lin) and np.allclose(g.offset, 7.0)

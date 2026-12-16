@@ -976,6 +976,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.schedule = schedule
         if hasattr(self, "view"):
             self.view.clear_written()  # another schedule: nothing of it written
+            self.view.clear_outside()
         self.chips = {k: v for k, v in self.chips.items() if schedule.chip(k) is not None}
         self.modified = modified
         self.view._fitted = False
@@ -2003,6 +2004,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._cal_in_schedule = True
         self.tab_schedule.reset_states()
         self.view.clear_written()
+        self.view.clear_outside()
         self._writing = None  # (step, field) being written: the write progress fills it
         self.runner = self._make_runner()
         self._set_running_ui(True)
@@ -2075,6 +2077,11 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._update_status()
             if data.get("map") is not None:
                 self.last_map = data["map"]
+        elif kind == "out_of_field":  # points None: inside again
+            self.view.set_outside(data["index"], data["field"], data["points"])
+            if data["points"] is not None:
+                self._run_msg = "pattern outside the field (red dots)"
+                self._update_status()
         elif kind == "resumed":
             self._run_msg = None  # (answered: the rest of the field is written)
             self._update_status()

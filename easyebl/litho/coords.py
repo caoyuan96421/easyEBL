@@ -161,9 +161,10 @@ class ChipTransform:
         return cls(d["linear"], d["offset"], bool(d.get("measured", True)), d.get("rms_um"), d.get("step"))
 
 
-def fit_chip(ccs_points, scs_points, axes: StageAxes) -> tuple[ChipTransform, np.ndarray]:
-    """Global Align: 2 markers – rotation, uniform scale and shift on top of the stage axes;
-    3–4 – full affine (scale and shear too).  Returns (transform, residuals µm (N, 2))."""
+def fit_chip(ccs_points, scs_points, axes: StageAxes, base=None) -> tuple[ChipTransform, np.ndarray]:
+    """Global Align: 2 markers – rotation, uniform scale and shift on top of the stage axes (or of the
+    linear part *base*, whose stretch and shear then stay); 3–4 – full affine (scale and shear too).
+    Returns (transform, residuals µm (N, 2))."""
     c = np.atleast_2d(np.asarray(ccs_points, float))
     s = np.atleast_2d(np.asarray(scs_points, float))
     if not 2 <= len(c) <= 4 or len(c) != len(s):
@@ -171,7 +172,7 @@ def fit_chip(ccs_points, scs_points, axes: StageAxes) -> tuple[ChipTransform, np
     d = np.hypot(*(c[:, None, :] - c[None, :, :]).transpose(2, 0, 1))
     if np.any(d[np.triu_indices(len(c), 1)] < 1e-9):
         raise ValueError("the Global Align markers must be distinct")
-    m = axes.matrix
+    m = axes.matrix if base is None else np.asarray(base, float).reshape(2, 2)
     if len(c) == 2:
         fit = fit_transform(c @ m.T, s, "similarity")  # scs = S·(M·ccs) + t
         lin = fit.transform.linear @ m
@@ -249,10 +250,16 @@ class FieldCheck:
     max_abs_um: float
     half_field_um: float
     bbox_xcs: tuple | None
+    outside_fcs: np.ndarray | None = field(default=None, repr=False, compare=False)  # the vertices outside (N, 2)
 
     @property
     def ok(self) -> bool:
         return self.n_outside == 0
+
+    @property
+    def room_um(self) -> float:
+        """What is left to the field's edge (negative: outside by that much)."""
+        return self.half_field_um - self.max_abs_um
 
     def message(self) -> str:
         if self.ok:
@@ -275,4 +282,4 @@ def check_field(pattern, transform, field_um: float) -> FieldCheck:
     out = np.any(a > half * (1 + 1e-9), axis=1)
     mn, mx = b.min(0), b.max(0)
     return FieldCheck(len(b), int(np.count_nonzero(out)), float(a.max()), half,
-                      (float(mn[0]), float(mn[1]), float(mx[0]), float(mx[1])))
+                      (float(mn[0]), float(mn[1]), float(mx[0]), float(mx[1])), np.array(xy[out], float))

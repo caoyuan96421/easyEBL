@@ -80,6 +80,8 @@ SNAP_PX = 12.0
 
 C_PATTERN = (90, 190, 255)
 C_WARN = (255, 90, 90)
+C_OUTSIDE = (255, 0, 0)  # the vertices outside the field of view
+MAX_OUTSIDE = 5000  # … at most this many drawn per field
 C_SELECTED = (255, 220, 40)
 SEL_WIDTH = 2.6  # the selected Exposure's outlines (its colour stays: plain, Field or Dose)
 C_FOV = (80, 255, 120)
@@ -624,6 +626,11 @@ class StageView(pg.PlotWidget):
         for it in (self._origins, self._global, self._local, self._positions, self._stage, self._chips):
             self.addItem(it)
         # the exposed pattern, filled while it is written (set_written)
+        # the vertices outside the field of view, as the run found them (set_outside)
+        self._outside: dict = {}  # (step, field index) -> CCS points (N, 2)
+        self._outside_dots = pg.ScatterPlotItem(symbol="o", size=7, pen=None, brush=pg.mkBrush(C_OUTSIDE))
+        self._outside_dots.setZValue(15)
+        self.addItem(self._outside_dots)
         self._written: dict = {}  # (step, field index) -> fraction written (0 … 1)
         self._fill_fields: dict = {}  # (step, field index) -> ([polygon SCS], cumulative weight, [colour key])
         self._fill_items: dict = {}  # colour -> Polys (drawn by the frame buffer, under the outlines)
@@ -849,6 +856,7 @@ class StageView(pg.PlotWidget):
             else:
                 it.clear()
         self._draw_chips(chip_pts)
+        self._draw_outside()
         for t in self._field0_labels:
             self.removeItem(t)
         self._field0_labels = []
@@ -1148,6 +1156,34 @@ class StageView(pg.PlotWidget):
             return
         if not self._fill_timer.isActive():
             self._fill_timer.start()
+
+    def set_outside(self, step: int, field: int, points) -> None:
+        """Red dots on the vertices *points* (CCS µm, (N, 2)) of field *field* of Exposure *step* that are
+        outside the field of view (None: no more); at most :data:`MAX_OUTSIDE` of them are drawn."""
+        key = (int(step), int(field))
+        if points is None or not len(points):
+            self._outside.pop(key, None)
+        else:
+            p = np.asarray(points, float).reshape(-1, 2)
+            self._outside[key] = p[::-(-len(p) // MAX_OUTSIDE)]
+        self._draw_outside()
+
+    def clear_outside(self) -> None:
+        self._outside.clear()
+        self._draw_outside()
+
+    def _draw_outside(self) -> None:
+        """The dots, where each Exposure's chip is now."""
+        out = []
+        plans = (self._ctx[2] if self._ctx is not None else None) or []
+        for (step, _), p in self._outside.items():
+            g = getattr(plans[step], "chip", None) if 0 <= step < len(plans) else None
+            if g is not None:
+                out.append(g.to_scs(p))
+        if out:
+            self._outside_dots.setData(pos=np.vstack(out))
+        else:
+            self._outside_dots.clear()
 
     def clear_written(self) -> None:
         self._written.clear()

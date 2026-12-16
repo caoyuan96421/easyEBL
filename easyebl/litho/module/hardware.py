@@ -626,6 +626,37 @@ class BackendHardware(LithoHardware):
 
         return self.bridge.call(show, on_cancel=cancel) or "abort"
 
+    def ask_out_of_field(self, text, retry):
+        """A field's pattern is outside the field of view: Retry (when the stage can help) / Skip / Abort."""
+        self.status("pattern outside the field: waiting for you")
+
+        def show(fut):
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "Pattern outside the field", text,
+                                        parent=self.parent)
+            b_retry = box.addButton("Retry (move the stage)", QtWidgets.QMessageBox.AcceptRole)
+            b_skip = box.addButton("Skip this field", QtWidgets.QMessageBox.DestructiveRole)
+            b_abort = box.addButton("Abort the run", QtWidgets.QMessageBox.RejectRole)
+            b_retry.setEnabled(bool(retry))
+            box.setDefaultButton(b_retry if retry else b_abort)
+            box.setEscapeButton(b_abort)
+            self.field_box = box
+
+            def done(*_):
+                self.field_box = None
+                c = box.clickedButton()
+                if not fut.done():
+                    fut.set_result("retry" if c is b_retry else "skip" if c is b_skip else "abort")
+
+            box.finished.connect(done)
+            box.open()  # window-modal: the Litho view behind it stays in sight
+
+        def cancel():
+            box = getattr(self, "field_box", None)
+            if box is not None:
+                box.reject()
+
+        return self.bridge.call(show, on_cancel=cancel) or "abort"
+
     def prepare_run(self):
         sem = getattr(self.bundle, "sem", None) if self.bundle is not None else None
         if sem is None or not self.bundle.connected:
