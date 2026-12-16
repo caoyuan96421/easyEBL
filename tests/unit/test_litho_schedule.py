@@ -617,6 +617,18 @@ def test_global_align_is_confirmed_by_a_second_pass(demo):
     assert "passes 1 and 2" in asked[0] and "Repeat: one more pass" in asked[0] and "passes 2 and 3" in asked[1]
     assert [m[0].label.endswith("(pass 3)") for m in hw.measurements] == [False] * 4 + [True] * 2
     assert any("continued anyway (override)" in t for t in log) and r.chips["C"].measured
+    # the stage moved while the question waited: the markers do not hold any more
+    hw = SimulatedHardware(_rot(0.3), mark_noise_um=2.0, **DEMO_HW)
+
+    def moved(_text):
+        hw.readback = hw.readback + 5.0
+        return "continue"
+
+    hw.ask_alignment = moved
+    kw = _calibrated(mag=500, fs="250 µm")
+    kw["field_sizes"] = None
+    assert ScheduleRunner(s, hw, **kw).run(N_FIXED) == "failed"
+    assert "the stage was moved during Global Align" in hw.errors[0].error
     # the default hardware answer (ask: No → abort)
     from easyebl.litho.runner import LithoHardware
 

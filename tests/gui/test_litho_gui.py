@@ -601,12 +601,12 @@ def test_a_run_sets_the_schedules_field_size(win, demo, monkeypatch):
     asked = []
 
     def answer(yes):
-        def q(parent, title, text, *a, **k):
+        def q(title, text):
             asked.append(text)
-            return QtWidgets.QMessageBox.Yes if yes else QtWidgets.QMessageBox.No
+            return yes
         return q
 
-    monkeypatch.setattr(QtWidgets.QMessageBox, "question", answer(False))
+    monkeypatch.setattr(win, "_question", answer(False))
     assert win._confirm_column(True) and not asked  # at ×500 and Z_cal already: not asked
     win.hw.mag, win.hw.z = 1200, ZC + 300.0
     assert not win._confirm_column(True)
@@ -615,7 +615,7 @@ def test_a_run_sets_the_schedules_field_size(win, demo, monkeypatch):
     assert not win._confirm_column(True) and "asks you to focus by hand" in asked.pop()
     win.schedule.fields[0].beamcal.mode = "stored"
     assert not win._confirm_column(True) and "focus" not in asked.pop().split("µm")[-1]
-    monkeypatch.setattr(QtWidgets.QMessageBox, "question", answer(True))
+    monkeypatch.setattr(win, "_question", answer(True))
     assert win._confirm_column(True) and len(asked) == 2
     # a chip height recorded at another Z than Z_cal: no run problem
     _set_height(win, "Demo chip", ChipHeight("constant", wd_mm=11.3, z_um=ZC + 40.0))
@@ -2200,6 +2200,10 @@ def test_the_alignment_prompt_in_the_program(ui, qtbot):
                         and w.hw.alignment_box.isVisible(), timeout=10000)
         box = w.hw.alignment_box
         assert "passes differ" in box.text()
+        # on top and not modal, the Lithography tab forward: the Litho view stays usable
+        assert box.windowModality() == QtCore.Qt.NonModal and QtWidgets.QApplication.activeModalWidget() is None
+        assert box.windowFlags() & QtCore.Qt.WindowStaysOnTopHint and ui.main.active_key() == "litho"
+        ui.main.show_tab("sem")  # (the next one brings it forward again)
         box.buttons()[[b.text() for b in box.buttons()].index(("Repeat", "Continue anyway", "Abort")[k])].click()
         qtbot.waitUntil(lambda: "a" in out, timeout=10000)
         assert out["a"] == want
@@ -2776,6 +2780,31 @@ def test_the_backend_resumes_an_exposure():
         mgr.close()
 
 
+def test_runs_questions_do_not_block_the_window(win, demo, qtbot):
+    """Run's question is not modal; Run again only shows it again; the schedule edited meanwhile: not run."""
+    assert win.open_schedule(demo["schedule"])
+    win.hw.mag = 1200  # (Run asks: the magnification changes)
+    seen = []
+
+    def press(button, edit=False):
+        def go():
+            box = win._question_box
+            seen.append((box.isModal(), bool(box.windowFlags() & QtCore.Qt.WindowStaysOnTopHint), win.run(confirm=True)))
+            if edit:
+                win.schedule.settings.max_z_change_um += 1.0
+            box.button(button).click()
+        QtCore.QTimer.singleShot(50, go)
+
+    press(QtWidgets.QMessageBox.No)
+    assert not win.run(confirm=True) and win._question_box is None and win.runner is None
+    win.run_problems = lambda *a: []
+    win.validate = lambda *a: []
+    press(QtWidgets.QMessageBox.Yes, edit=True)
+    assert not win.run(confirm=True) and win.runner is None
+    assert "the schedule was changed while the question was open" in win.log_box.toPlainText()
+    assert seen == [(False, True, False)] * 2
+
+
 def test_the_out_of_field_dialog(qtbot):
     from easyebl.litho.module.hardware import BackendHardware, GuiBridge
 
@@ -2788,6 +2817,7 @@ def test_the_out_of_field_dialog(qtbot):
         return {b.text().split()[0]: b for b in hw.field_box.buttons()}
 
     b = ask(True)
+    assert not hw.field_box.isModal() and hw.field_box.windowFlags() & QtCore.Qt.WindowStaysOnTopHint
     assert set(b) == {"Retry", "Skip", "Abort"} and hw.field_box.defaultButton() is b["Retry"]
     b["Retry"].click()
     qtbot.waitUntil(lambda: out == ["retry"])

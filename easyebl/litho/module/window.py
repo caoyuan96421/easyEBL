@@ -30,7 +30,7 @@ from .beamcal_window import BeamCalWindow
 from .beamdelay_window import BeamDelayWindow
 from .dialogs import FieldCalSetupDialog, FieldSizesDialog, MoveFieldsDialog, MoveStageDialog, StageAxesDialog
 from .fieldcal_window import FieldCalWindow
-from .hardware import GuiBridge
+from .hardware import GuiBridge, show_prompt
 from .tabs import PositionsHub, ScheduleTab, _idx
 from .simulate import SPEEDS as SIM_SPEEDS
 from .view import StageView, snap_targets
@@ -111,6 +111,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         #: the progress dialog of a run's calculation (easyebl.gui.busy.BusyDialog) and its latest state
         self.busy_dialog = None
         self._busy_data: dict | None = None
+        self._question_box = None  # Run's question while it waits (_question)
         self.notices: list = []  # the open information boxes of a run's notices (_notice)
         self._busy_timer = QtCore.QTimer(self)
         self._busy_timer.setSingleShot(True)
@@ -1965,9 +1966,8 @@ class LithoWindow(QtWidgets.QMainWindow):
         if self.schedule.run_start(start) == self.schedule.field_start(f) and f.beamcal.mode == "measure":
             then = ("then focuses and stigmates on the calibration sample (you are asked if that fails).  "
                     if f.beamcal.config.auto_focus else "then asks you to focus by hand.  ")
-        if QtWidgets.QMessageBox.question(self, "Run schedule", f"The run sets field size {fs.describe()}:\n\n"
-                                          + "\n".join(changes) + "\n\n" + then + "Run?") \
-                != QtWidgets.QMessageBox.Yes:
+        if not self._question("Run schedule", f"The run sets field size {fs.describe()}:\n\n"
+                              + "\n".join(changes) + "\n\n" + then + "Run?"):
             self.log(f"run cancelled: field size {fs.name} not set")
             return False
         return True
@@ -1986,6 +1986,11 @@ class LithoWindow(QtWidgets.QMainWindow):
     def run(self, start: int = 0, confirm: bool | None = None, stop: int | None = None) -> bool:
         if self._running():
             return False
+        if self._question_box is not None:  # asked already: that question first
+            self._question_box.raise_()
+            self._question_box.activateWindow()
+            return False
+        schedule, before = self.schedule, self.schedule.to_dict()
         start = self.schedule.run_start(start)
         if not self._confirm_column(self.ask_on_close if confirm is None else confirm, start):
             return False
@@ -1994,15 +1999,19 @@ class LithoWindow(QtWidgets.QMainWindow):
             for w in why:
                 self.log(f"cannot run from step {start + 1}: {w}")
             if self.ask_on_close if confirm is None else confirm:
-                QtWidgets.QMessageBox.warning(self, "Run schedule", f"Cannot run from step {start + 1}:\n\n"
-                                              + "\n".join(why))
+                self._notice("Run schedule", f"Cannot run from step {start + 1}:\n\n" + "\n".join(why),
+                             QtWidgets.QMessageBox.Warning)
             return False
         ws = [(i, w) for i, w in self.validate(start) if i >= start and (stop is None or i < stop)]
         if ws and (self.ask_on_close if confirm is None else confirm):
             text = "\n".join(f"step {i + 1}: {w}" for i, w in ws[:15]) + ("\n…" if len(ws) > 15 else "")
-            if QtWidgets.QMessageBox.question(self, "Run schedule", f"{len(ws)} warning(s):\n\n{text}\n\nRun anyway?") \
-                    != QtWidgets.QMessageBox.Yes:
+            if not self._question("Run schedule", f"{len(ws)} warning(s):\n\n{text}\n\nRun anyway?"):
                 return False
+        if self._running():
+            return False
+        if self.schedule is not schedule or self.schedule.to_dict() != before:  # (editable while asked)
+            self.log("not run: the schedule was changed while the question was open – press Run again")
+            return False
         self.bridge.cancelled.clear()
         self._cal_in_schedule = True
         self.tab_schedule.reset_states()
@@ -2188,14 +2197,28 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._update_status()
             self._replan_soon()
 
-    def _notice(self, title: str, text: str) -> None:
-        """A message for the user that does not stop the run: an information box, closed with OK."""
-        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Information, title, text, QtWidgets.QMessageBox.Ok, self)
-        box.setWindowModality(QtCore.Qt.NonModal)
-        box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+    def _notice(self, title: str, text: str, icon=QtWidgets.QMessageBox.Information) -> None:
+        """A message for the user that stops nothing: a box on top, not modal, closed with OK."""
+        box = QtWidgets.QMessageBox(icon, title, text, QtWidgets.QMessageBox.Ok, self)
         box.finished.connect(lambda _=0, b=box: self.notices.remove(b) if b in self.notices else None)
         self.notices.append(box)
-        box.show()
+        show_prompt(box)
+
+    def _question(self, title: str, text: str) -> bool:
+        """Yes / No, on top and not modal (the schedule and the Litho view can be looked at meanwhile); returns
+        when it is answered (closed: No)."""
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, title, text,
+                                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, self)
+        self._question_box = box
+        loop = QtCore.QEventLoop()
+        out = []
+        box.finished.connect(lambda r: (out.append(r), loop.quit()))
+        show_prompt(box)
+        try:
+            loop.exec()
+        finally:
+            self._question_box = None
+        return bool(out) and out[0] == QtWidgets.QMessageBox.Yes
 
     # ================================================================ calculation progress
     def _open_busy(self) -> None:
@@ -2236,6 +2259,8 @@ class LithoWindow(QtWidgets.QMainWindow):
         elif not self._confirm_discard():
             ev.ignore()
             return
+        if self._question_box is not None:
+            self._question_box.reject()
         self._timer.stop()
         self._stream_timer.stop()
         self._close_run_log()

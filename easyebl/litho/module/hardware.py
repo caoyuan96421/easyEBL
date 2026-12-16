@@ -25,7 +25,18 @@ from PySide6 import QtCore, QtWidgets
 
 from ..runner import LithoHardware
 
-__all__ = ["GuiBridge", "BackendHardware", "FocusPrompt"]
+__all__ = ["GuiBridge", "BackendHardware", "FocusPrompt", "show_prompt"]
+
+
+def show_prompt(box: QtWidgets.QDialog) -> None:
+    """Show a question of the lithography: on top, but not modal – the rest of the program stays usable (the
+    Litho view can be panned and zoomed) while it waits for the answer (``finished``)."""
+    box.setWindowModality(QtCore.Qt.NonModal)
+    box.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, True)
+    box.finished.connect(box.deleteLater)
+    box.show()
+    box.raise_()
+    box.activateWindow()
 
 
 class FocusPrompt(QtWidgets.QDialog):
@@ -129,6 +140,7 @@ class BackendHardware(LithoHardware):
         self._monitor = None  # the stream of the exposure being written
         self.handle = manager.get_handle(owner) if manager is not None else None
         self.status = lambda text: None  # set by the window (what the run waits for)
+        self.show_litho = lambda: None  # (GUI thread) brings the Lithography tab forward (the program sets it)
         self.move_dialog = None  # the "Stage moving" dialog while a programmed move runs
         self.move_dialogs = 0  # how many were shown
         self._move_notes: list = []  # see move_notes
@@ -456,7 +468,7 @@ class BackendHardware(LithoHardware):
                 f"Z {p.get('Z', float('nan')):.1f} µm")
 
     def ask_error(self, report):
-        """Resume / Retry / Ignore / Abort (of ``report.choices``) for an error during a run; window-modal, the run
+        """Resume / Retry / Ignore / Abort (of ``report.choices``) for an error during a run; not modal, the run
         waits.  The run's Abort answers it with Abort."""
         self.status("an error: waiting for you")
 
@@ -494,7 +506,8 @@ class BackendHardware(LithoHardware):
                     fut.set_result(ans)
 
             box.finished.connect(done)
-            box.open()  # window-modal, without a nested event loop
+            self.show_litho()
+            show_prompt(box)
 
         def cancel():
             box = getattr(self, "error_box", None)
@@ -614,10 +627,25 @@ class BackendHardware(LithoHardware):
 
     def ask(self, text):
         def show(fut):
-            r = QtWidgets.QMessageBox.question(self.parent, "Lithography", text)
-            fut.set_result(r == QtWidgets.QMessageBox.Yes)
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, "Lithography", text,
+                                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, self.parent)
+            self.question_box = box
 
-        return bool(self.bridge.call(show))
+            def done(r):
+                self.question_box = None
+                if not fut.done():
+                    fut.set_result(r == QtWidgets.QMessageBox.Yes)
+
+            box.finished.connect(done)
+            self.show_litho()
+            show_prompt(box)
+
+        def cancel():
+            box = getattr(self, "question_box", None)
+            if box is not None:
+                box.reject()
+
+        return bool(self.bridge.call(show, on_cancel=cancel))
 
     def ask_alignment(self, text):
         """The Global Align passes disagree: Repeat / Continue (anyway) / Abort."""
@@ -636,7 +664,8 @@ class BackendHardware(LithoHardware):
                     fut.set_result("repeat" if c is b_rep else "continue" if c is b_cont else "abort")
 
             box.finished.connect(done)
-            box.open()  # window-modal, without a nested event loop
+            self.show_litho()
+            show_prompt(box)
 
         def cancel():
             box = getattr(self, "alignment_box", None)
@@ -667,7 +696,8 @@ class BackendHardware(LithoHardware):
                     fut.set_result("retry" if c is b_retry else "skip" if c is b_skip else "abort")
 
             box.finished.connect(done)
-            box.open()  # window-modal: the Litho view behind it stays in sight
+            self.show_litho()  # the red dots are there
+            show_prompt(box)
 
         def cancel():
             box = getattr(self, "field_box", None)

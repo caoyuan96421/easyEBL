@@ -646,7 +646,9 @@ class EasyEBLApp(QtCore.QObject):
                                        beam_current=lambda: self.backend.beam_current,
                                        parent_widget=win, axes=StageAxes(mc.stage_mirror_x, mc.stage_mirror_y))
 
-            return LithoWindow(hardware)
+            w = LithoWindow(hardware)
+            w.hw.show_litho = lambda: self.main.show_tab("litho")
+            return w
         raise KeyError(key)
 
     def _sem_for_litho(self):

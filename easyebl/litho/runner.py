@@ -2022,6 +2022,12 @@ class ScheduleRunner:
             self.log(f"step {i + 1}: WARNING {text.split(': ', 1)[1]}")
             text += f"\n\nRepeat: one more pass, compared with pass {n_pass} (nothing starts over)."
             ans = self.hw.ask_alignment(text)
+            if ans in ("repeat", "continue"):  # (the stage can be moved while the question waits)
+                self._check()
+                now = np.asarray(self.hw.stage_position(), float)[:2]
+                if not np.all(np.abs(now - stage) <= RESUME_STAGE_TOL_UM):
+                    raise StageError(f"the stage was moved during Global Align: it is at ({now[0]:.1f}, {now[1]:.1f}) µm, "
+                                     f"the markers were measured at ({stage[0]:.1f}, {stage[1]:.1f}) µm")
             if ans == "repeat":
                 self.log(f"step {i + 1}: Global Align: pass {n_pass + 1}, compared with pass {n_pass}")
                 prev = cur

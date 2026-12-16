@@ -2,6 +2,10 @@
 
 ## After 0.9.5
 
+- Lithography: its questions (errors during a run, Global Align, pattern outside the field, Run's confirmations) stay on
+  top but no longer block the program: the Litho view can be panned and zoomed while they wait. Those of a run bring
+  the Lithography tab forward. Moving the stage while Global Align asks is noticed: the field is then aligned again
+  (Retry).
 - Stage: a move that fails asks **Retry** or **Abort** in the *Stage moving* window itself. Retry moves to the same
   target again. Only after Abort does the step that moved the stage (beam calibration, beam current, exposure, …)
   report the error and offer its own choices.

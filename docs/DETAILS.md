@@ -469,6 +469,8 @@ Picking in the SEM window (`BackendHardware.measure_marks`): the scan is centred
 
 ### Errors during a run: choices
 
+Every question of a run (this box, *Global Align*, *Pattern outside the field*) and Run's own confirmations: not modal, on top of all windows (`module/hardware.py:show_prompt`); a run's question also brings the Lithography tab forward (`show_litho`). The stage moved > 1 µm while *Global Align* asks → `the stage was moved during Global Align: …`, Retry does the field again. The schedule changed while Run asks → not run, `press Run again`. Still modal: the *Stage moving* and calculation windows, file dialogs, the settings dialogs and the delete / unsaved-changes questions.
+
 Box title *Lithography – error during the run*. Log: `step {n}[, field {f} ({k}/{N})]: ERROR {Type}: {msg} – waiting for you (Retry / Ignore / Abort)`, then `…: retry` / `ignore` / `fallback` / `abort`.
 
 | Button | Effect |
