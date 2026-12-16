@@ -12,9 +12,10 @@
   is refused before anything moves.
 - Stage: T moves at 4°/s with a 1 s ramp, set at connect (before: the controller's own speed, about 7°/s, at which T
   often stopped part way with an overcurrent). The trackball speed doesn't change it.
-- Lithography, Exposure: **Field placement** replaces the checkbox for the field centre. New Exposures take the cell's
-  origin as the lower left corner of the field (before: the field was centred on the cell's shapes, so a small pattern
-  moved the stage away from where it was aligned). Schedules saved before keep their placement.
+- Lithography, Exposure: **Field placement** replaces the checkbox for the field centre. New Exposures
+  centre the field on the whole cell, all its layers (*Cell center, all layers (BEAMER export)*; before: on the shapes
+  of the chosen layers, so a small layer moved the stage away from where it was aligned). Schedules saved before keep
+  their placement.
 - SEM, *Center with stage* and *Center with beam* work right after the magnification was changed. They read the
   magnification from the SEM and always move (before: refused until a new scan).
 - SEM: *Tool → Analyze vibration pattern…* shows the spectrum of the vibration along X in the latest image, in nm, with

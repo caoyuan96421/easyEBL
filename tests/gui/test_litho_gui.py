@@ -765,24 +765,24 @@ def test_the_field_placement_combo_box(win, tmp_path):
     gdstk = pytest.importorskip("gdstk")
     lib = gdstk.Library(unit=1e-6, precision=1e-9)
     cell = lib.new_cell("Field_0001")
-    cell.add(gdstk.rectangle((40, 60), (60, 80)))
+    cell.add(gdstk.rectangle((40, 60), (60, 80), layer=1), gdstk.rectangle((0, 0), (240, 200), layer=2))
     path = str(tmp_path / "small.gds")
     lib.write_gds(path)
-    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path)],
+    s = Schedule.from_ops([ColumnSetting(field_size="250 µm"), Exposure(chip="A", path=path, layers=[1])],
                           chips=[Chip("A", ORIGIN, _focus())])
     win.set_schedule(s)
     win.tab_schedule.select(3)
     fp = win.tab_schedule.editor.field_placement
     assert [fp.itemText(k) for k in range(fp.count())] == [
-        "Cell origin as lower left (BEAMER export)", "Cell origin as center", "Bounding-box center as center"]
-    want = {"lower_left": (125.0, 125.0), "centre": (0.0, 0.0), "bbox": (50.0, 70.0)}
+        "Cell center, all layers (BEAMER export)", "Cell origin as center", "Bounding-box center as center"]
+    want = {"lower_left": (120.0, 100.0), "centre": (0.0, 0.0), "bbox": (50.0, 70.0)}
     for mode in ("lower_left", "centre", "bbox", "lower_left"):
         fp.setCurrentIndex(fp.findData(mode))
         assert s.exposures[0].field_placement == mode
         win.replan()
         assert win.plans[3].fields[0].centre_ccs == pytest.approx(want[mode])
         assert win._field_centres(s.exposures[0]) == [pytest.approx(want[mode])]
-        assert ("125 µm right of and above the cell origin" in win._fields_info(s.exposures[0])) is (mode == "lower_left")
+        assert ("centred on each cell" in win._fields_info(s.exposures[0])) is (mode == "lower_left")
 
 
 def test_chip_focus_in_the_chip_editor(win, qtbot, demo):

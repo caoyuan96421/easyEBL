@@ -1087,9 +1087,9 @@ class OpEditor(QtWidgets.QWidget):
             for mode, label in FIELD_PLACEMENTS.items():
                 fp.addItem(label, mode)
             fp.setCurrentIndex(max(0, fp.findData(op.field_placement)))
-            fp.setToolTip("where the field lies on each cell.  Lower left: the cell's origin is the field's lower left "
-                          "corner, counted with the size in the field size's name (500 µm: the centre is 250 µm right "
-                          "of and above the origin), as BEAMER places its fields.")
+            fp.setToolTip("where the field's centre (where the stage goes) lies on each cell.  Cell center: where the "
+                          "cell is placed plus the middle of its bounding box, with all its layers – the same for "
+                          "every choice of layers.  Bounding-box center: of the chosen layers only.")
             fp.currentIndexChanged.connect(lambda _: self._set("field_placement", fp.currentData()))
             self.field_placement = fp
             f.addRow("Field placement", fp)

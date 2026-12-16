@@ -778,7 +778,7 @@ class StageView(pg.PlotWidget):
             for m in (op.local_markers if op.local_align else []):
                 loc.append(g.to_scs(np.asarray(m, float)))
             try:
-                defs = exposure_fields(op, library, p.nominal_um)
+                defs = exposure_fields(op, library)
             except Exception:  # noqa: BLE001 - a warning in the list
                 defs = []
             for fp in p.fields:

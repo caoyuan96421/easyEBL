@@ -178,32 +178,33 @@ def test_exposure_fields_centres_and_offset(frac_gds):
     assert a.alignment_only and only.centre_ccs == (20.0, 20.0)
 
 
-def test_the_cell_origin_is_the_fields_lower_left_corner(tmp_path):
-    """As BEAMER places its fields: a 500 µm field's centre is 250 µm right of and above the cell's origin,
-    wherever its shapes are and whatever the field of view; turned with a turned cell."""
-    from easyebl.litho.schedule import nominal_field_um
-
-    assert [nominal_field_um(n, 557.0) for n in ("500 µm", "3000 um", "0.5 mm ×250", "A 62.5µm", "wide", "")] == [
-        500.0, 3000.0, 500.0, 62.5, 557.0, 557.0]
+def test_the_field_is_centred_on_the_whole_cell(tmp_path):
+    """BEAMER export: the field's centre is where the cell is placed + the middle of its bounding box, with all
+    its layers whatever is written; turned with a turned cell; also where the cell's shapes start off its origin."""
     gdstk = pytest.importorskip("gdstk")
     lib = gdstk.Library(unit=1e-6, precision=1e-9)
     f1 = lib.new_cell("Field_0001")
-    f1.add(gdstk.rectangle((443, 443), (457, 457), layer=2))  # small, in a corner of its field
+    f1.add(gdstk.rectangle((0, 40), (500, 460), layer=1), gdstk.rectangle((443, 443), (457, 457), layer=2))
+    part = lib.new_cell("Field_0002")  # partly filled: empty up to its shapes
+    part.add(gdstk.rectangle((1410, 2250), (2060, 3000), layer=2))
     top = lib.new_cell("Field_Root")
-    top.add(gdstk.Reference(f1, (-250, -250)), gdstk.Reference(f1, (1000, 0), rotation=math.pi / 2))
+    top.add(gdstk.Reference(f1, (-250, -250)), gdstk.Reference(f1, (1000, 0), rotation=math.pi / 2),
+            gdstk.Reference(part, (1940, -4000)))
     path = str(tmp_path / "beamer.gds")
     lib.write_gds(path)
     e = Exposure(chip="C", path=path, offset=(10.0, 0.0))
     assert e.field_placement == "lower_left"
-    f = exposure_fields(e, None, 500.0)
-    assert np.allclose([x.centre_ccs for x in f], [(10.0, 0.0), (760.0, 250.0)])
-    with pytest.raises(ScheduleError, match="field size"):
-        exposure_fields(e)
+    for layers in (None, [2]):  # (layer 2 alone: the same centres)
+        e.layers = layers
+        assert np.allclose([x.centre_ccs for x in exposure_fields(e)], [(10.0, 0.0), (760.0, 250.0), (3685.0, -1375.0)])
+    e.field_placement = "bbox"  # … the bounding box of layer 2
+    assert np.allclose(exposure_fields(e)[0].centre_ccs, (210.0, 200.0))
     with pytest.raises(ScheduleError, match="placement"):
         Exposure(field_placement="corner")
     # the markers around the chip's centre are in that field: aligned and written at one stage position
     e = Exposure(chip="C", path=path, global_align=True, global_markers=[(-200, -200), (200, -200), (-200, 200)])
     top.remove(*top.references[1:])
+    lib.remove(part)  # (else a top-level cell of its own)
     lib.write_gds(path)
     s = _schedule(e, fs="500 µm", chips=[Chip("C", ORIGIN, ChipHeight("constant", 15.0, z_um=Z_CAL))])
     hw = SimulatedHardware(_rot(-1.0), pivot=ORIGIN, start=ORIGIN, magnification=180)  # the view: 556 µm
@@ -213,7 +214,7 @@ def test_the_cell_origin_is_the_fields_lower_left_corner(tmp_path):
     assert r.run(N_FIXED) == "done" and len(hw.exposures) == 1
     assert [c[1:3] for c in hw.calls if c[0] == "move"] == [ORIGIN, (CUP.x, CUP.y)]  # the field, then parked
     p = plan(s, 100_000.0, S3000_AXES, field_sizes=kw["field_sizes"])[N_FIXED]
-    assert p.nominal_um == 500.0 and p.fields[0].target == pytest.approx(ORIGIN)
+    assert p.fields[0].target == pytest.approx(ORIGIN)
     # files: the choice kept; one from before it: the checkbox it had
     d = e.to_dict()
     assert Exposure.from_dict(d).field_placement == "lower_left" and "cell_origin" not in d
