@@ -337,7 +337,7 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
     stage moves the clicked point to the image centre – when the Lithography schedule has a field size through the
     beam calibration and stage ↔ beam rotation of the field size at (or closest to) the column's magnification, else through the
     stage mirror of Hardware → Configure… – behind the modal stage dialog; the log says how far it really
-    moved: it ends within 1 µm, and an axis less than 1 µm from its target does not move).  Both first
+    moved: it ends within 1 µm, and does not move when X and Y are both less than 1 µm from their targets).  Both first
     read the magnification, the scan rotation and the stage's X / Y.  They then always move, by the
     clicked share of the field at the magnification just read.  A scan rotation other than the field size's is
     corrected for: +1° turns the field rotation by −1°, *Clear measurement*, *Reset to Full FoV* (the full
@@ -544,12 +544,11 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   is being sent at that moment is halted too.  Negative coordinates stay disabled until their
   encoding is checked on the instrument.
 * **A move**, the same for every move in easyEBL, runs on a thread of its own and sends its requests
-  between the polls: **one read** of the commanded axes (an axis already within 1 µm – R / T 0.01°
-  – is not moved; none left: no move), the legs (backlash clearing included; `M0` per axis, `C0`
+  between the polls: **one read** of the commanded axes (X and Y both already within 1 µm
+  are not moved, one farther: both are told to move; Z with T the same way, R / T 0.01°; none left: no move), the legs (backlash clearing included; `M0` per axis, `C0`
   per controller), each waiting for the controllers to report **stopped**, then the positions:
-  X / Y / Z / T are read until they are **within 1 µm** (T 0.01°) of the target (one reading inside
-  is enough; they may still be closing in after reporting stopped – up to 30 s, then the move
-  fails); R does not correct: its one reading after stopped must be within 0.01°.  Then `S2`
+  X / Y / Z / T are read until they are **within 1 µm** (T 0.01°) of the target and no longer closing in
+  (two readings within 0.2 µm; they may still move after reporting stopped) – up to 30 s, then the move fails; R does not correct: its one reading after stopped must be within 0.01°.  Then `S2`
   (motors free – the worm gears hold the stage) – also when it fails or is stopped.  A second move
   meanwhile is refused (`StageBusy`).  Subsystems that move the stage on their own show the modal
   wait dialog of `easyebl.microscope.movewait` (`run_blocking_move`, `StageMoveDialog`, with STOP).

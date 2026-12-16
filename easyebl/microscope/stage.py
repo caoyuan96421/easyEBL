@@ -41,14 +41,15 @@ T 3528 /°).
   keeps it as read, and :attr:`StageControl.positions` shows it modulo 360 (0 … 360°).  A short way
   that would end beyond ±:data:`R_UNWIND_DEG` turns the long way instead, back towards 0, so the
   coordinate stays well inside the soft limits.
-* **Nothing to move** – the move first reads the commanded axes; an axis less than
-  :data:`SKIP_BELOW` from its target (1 µm; R / T 0.01°) is left where it is, and when no
-  axis is left nothing moves (no motion command, no approach, no settling): the Future
-  resolves with the positions just read.
+* **Nothing to move** – the move first reads the commanded axes.  Per controller (X with Y, Z with T): when
+  every commanded axis is less than :data:`SKIP_BELOW` from its target (1 µm; R / T 0.01°) they are left
+  where they are; when any of them has to move, all of them are told to (C0 starts both motors anyway, and
+  an axis told only to hold can end out of its tolerance).  When nothing is left nothing moves (no motion
+  command, no approach, no settling): the Future resolves with the positions just read.
 * **Settling** – after the completion events the moved controllers are read; X / Y / Z / T may
   still be closing in (Z seen 0.3–0.9 µm short at the event, on target 0.5 s later), so they are
   read every :attr:`StageControl.settle_poll_s` until within :attr:`StageControl.settle_tol` of
-  the target (1 µm; T 0.01°) – one reading inside is enough – for up to
+  the target (1 µm; T 0.01°) and X / Y / Z no longer closing in (:data:`STEADY_STEP_UM`) – for up to
   :attr:`StageControl.settle_timeout_s` (30 s); :attr:`StageControl.settling` holds the offsets
   meanwhile.  R does not correct: its one reading after the event must be within 0.01°.  Otherwise
   the Future raises :class:`MotionError`; it resolves with the last reading.
@@ -130,10 +131,16 @@ def _offset(axis: str, read: float, setpoint: float) -> float:
     return d
 
 
-#: an axis already this close to its target is not moved (µm / deg); nothing left: no move at all
+#: the axes of a controller all this close to their targets are not moved (µm / deg); nothing left: no move at all
 SKIP_BELOW = {"X": 1.0, "Y": 1.0, "Z": 1.0, "R": 0.01, "T": 0.01}
 #: a move ends when each commanded axis reads within this of its setpoint (µm / deg)
 DEFAULT_SETTLE_TOL = {"X": 1.0, "Y": 1.0, "Z": 1.0, "R": 0.01, "T": 0.01}
+#: … and, unless it is this close (µm), no longer closing in: two readings in a row this much apart at most
+#: (µm; what uses the position corrects for where the stage reads).  An axis that keeps moving within the
+#: tolerance is waited for this long (s), then taken as it is
+STEADY_NEAR_UM = 0.3
+STEADY_STEP_UM = 0.2
+STEADY_WAIT_S = 3.0
 #: axes that keep moving after reporting STOPPED (X / Y on their encoders; Z / T seen 17–25 µm
 #: short a second after STOPPED, on target later)
 CORRECTING_AXES = ("X", "Y", "Z", "T")
@@ -602,6 +609,8 @@ class StageControl:
                              f"soft limits ±{R_SOFT_LIMIT_DEG:g}°")
         near = [a for a, v in absolute.items()
                 if cur.get(a) is not None and abs(_offset(a, cur[a], v)) < SKIP_BELOW.get(a, 0.0)]
+        moving = {_CONTROLLER[a] for a in absolute if a not in near}
+        near = [a for a in near if _CONTROLLER[a] not in moving]  # one moves: its commanded partner too
         if near:
             self.link.events.emit("stage", "stage move: " + ", ".join(
                 f"{a} {_offset(a, cur[a], absolute[a]):+.2f} {axis_unit(a)}" for a in near)
@@ -650,10 +659,12 @@ class StageControl:
 
     def _settle(self, setpoints: dict, gen: int) -> None:
         """The axes were just read after the completion events: X / Y / Z / T are read again until
-        each is within :attr:`settle_tol` of its setpoint (one reading inside is enough), for up to
+        each is within :attr:`settle_tol` of its setpoint and steady (:data:`STEADY_STEP_UM`), for up to
         :attr:`settle_timeout_s`; R does not correct – off after the event fails at once."""
         t0 = time.monotonic()
         ctrls = sorted({_CONTROLLER[a] for a in setpoints if a in CORRECTING_AXES})
+        last: dict = {}  # the reading before
+        inside = None  # since when every axis is within its tolerance
         while True:
             with self._lock:
                 pos = {a: self.positions[a] for a in setpoints}
@@ -662,15 +673,23 @@ class StageControl:
             off = {a: _offset(a, pos[a], v) for a, v in setpoints.items()}
             bad = {a: d for a, d in off.items() if abs(d) > self.settle_tol.get(a, 0.0)}
             if not bad:
-                return
+                inside = time.monotonic() if inside is None else inside
+                closing = [a for a in ("X", "Y", "Z") if a in off and abs(off[a]) > STEADY_NEAR_UM
+                           and (a not in last or abs(pos[a] - last[a]) > STEADY_STEP_UM)]
+                if not closing or time.monotonic() - inside > STEADY_WAIT_S:
+                    return
+            else:
+                inside = None
+            last = pos
             self.settling = off
             text = ", ".join(f"{a} {d:+.3g} {axis_unit(a)}" for a, d in bad.items())
-            self.link.events.emit("stage", f"stage settling: {text} off", settling=dict(off))
+            if bad:
+                self.link.events.emit("stage", f"stage settling: {text} off", settling=dict(off))
             stuck = [a for a in bad if a not in CORRECTING_AXES]
             if stuck:
                 raise MotionError("stage did not reach the setpoint: " + ", ".join(
                     f"{a} {bad[a]:+.3g} {axis_unit(a)} off" for a in stuck))
-            if time.monotonic() - t0 > self.settle_timeout_s:
+            if bad and time.monotonic() - t0 > self.settle_timeout_s:
                 raise MotionError(f"stage did not settle within {self.settle_timeout_s:g} s: {text} off")
             if self._stop_gen != gen:
                 raise concurrent.futures.CancelledError("stopped")

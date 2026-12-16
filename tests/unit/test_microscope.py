@@ -435,7 +435,8 @@ def test_a_stop_ends_a_move_clear_of_the_lens(mic):
 
 
 def test_a_move_of_less_than_1_um_is_skipped(mic):
-    """An axis already within 1 µm (0.01°) of its target is not moved; nothing left: no motion at all."""
+    """X and Y both within 1 µm of their targets: not moved (no motion at all when nothing is left); one
+    of them farther: both are told to move.  Z (another controller) is judged by itself."""
     link, sem, stage = mic
     sent = []
     orig = link.session.stage.move
@@ -453,9 +454,11 @@ def test_a_move_of_less_than_1_um_is_skipped(mic):
     events = [ev.message for ev in sub.drain() if ev.kind == "stage"]
     assert any("less than 1 µm: not moved" in t for t in events), events
     assert sim.sem["STAGE"] == "OFF"  # (the position read needed the relay; the SEM PC has it again)
-    pos = stage.move({"X": x0 + 0.5, "Y": y0 + 100.0}).result(30)  # X stays, Y moves
-    assert sent == [["Y"]] and pos["Y"] == pytest.approx(y0 + 100.0, abs=0.05)
-    assert pos["X"] == pytest.approx(x0, abs=0.05)
+    pos = stage.move({"X": x0 + 0.5, "Y": y0 + 200.0, "Z": z0 + 0.9}).result(30)  # Y moves: X too
+    assert len(sent) == 2 and all(a == ["X", "Y"] for a in sent[-1:]) and not any("Z" in a for a in sent)
+    assert pos["Y"] == pytest.approx(y0 + 200.0, abs=0.05) and pos["X"] == pytest.approx(x0 + 0.5, abs=0.05)
+    assert pos["Z"] == pytest.approx(z0, abs=0.05)
+    x0 = pos["X"]
     sent.clear()
     stage.move({"X": 1.5}, relative=True).result(30)  # 1.5 µm: moved
     assert sent and stage.positions["X"] == pytest.approx(x0 + 1.5, abs=0.05)

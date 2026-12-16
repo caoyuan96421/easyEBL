@@ -2,6 +2,11 @@
 
 ## After 0.9.5
 
+- Fixed: "the stage is at …, 1.02 µm from the target". An axis already within 1 µm of its target was told to hold
+  while the other one moved, and could end out of tolerance. Now X and Y both move when either has to; they stay only
+  when both are within 1 µm.
+- Stage: a move also waits until the stage has stopped closing in, so the position used afterwards is where it came to
+  rest.
 - Lithography: a pattern that the alignment offset puts outside the field can be brought back in. The box offers
   **Retry**: the stage moves by the measured offset, then the markers are aligned again in full (Global Align or the
   field's Local marker), starting from the alignment before. Or skip the field, or abort (before: only these two).
