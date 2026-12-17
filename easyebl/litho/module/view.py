@@ -558,12 +558,20 @@ def nice_step(span: float) -> float:
     return 10 * e
 
 
-def _beam_square(centre, half, binv=None) -> np.ndarray:
-    """The deflection field (a square in BCS) on the stage: *centre* + B⁻¹·square."""
-    sq = _square((0.0, 0.0), half)
+def _beam_to_stage(xcs, centre, binv=None, beamcal=None) -> np.ndarray:
+    """Scan positions (XCS, (N, 2)) on the stage at *centre*, as the markers are measured: the beam calibration
+    (*beamcal*, None: XCS = BCS), then B⁻¹."""
+    q = np.asarray(xcs, float)
+    if beamcal is not None:
+        q = np.asarray(beamcal.to_bcs(q), float)
     if binv is not None:
-        sq = sq @ np.asarray(binv, float).T
-    return sq + np.asarray(centre, float)
+        q = q @ np.asarray(binv, float).T
+    return q + np.asarray(centre, float)
+
+
+def _beam_square(centre, half, binv=None, beamcal=None) -> np.ndarray:
+    """The deflection field (a square in XCS) on the stage."""
+    return _beam_to_stage(_square((0.0, 0.0), half), centre, binv, beamcal)
 
 
 def _square(centre, half) -> np.ndarray:
@@ -790,7 +798,7 @@ class StageView(pg.PlotWidget):
                 defs = []
             for fp in p.fields:
                 tgt = np.asarray(fp.target, float)
-                fovs.append(_beam_square(tgt, half, binv))
+                fovs.append(_beam_square(tgt, half, binv, p.beamcal))
                 boxes.append((i, tgt[0] - half, tgt[1] - half, tgt[0] + half, tgt[1] + half))
                 origins.append(tgt)
                 if op.alignment_only or fp.index >= len(defs):
@@ -1411,23 +1419,23 @@ class StageView(pg.PlotWidget):
         item.setPen(pg.mkPen(color, width=2, style=QtCore.Qt.DashLine if inferred else QtCore.Qt.SolidLine))
         label.setText(f"{text} (inferred)" if inferred else text)
 
-    def set_fov(self, stage, field_um: float, binv=None, inferred: bool = False) -> None:
+    def set_fov(self, stage, field_um: float, binv=None, inferred: bool = False, beamcal=None) -> None:
         """The deflection field at the stage, green: solid with a field calibration at this
-        magnification, else dashed and "FoV (inferred)"."""
+        magnification, else dashed and "FoV (inferred)".  *beamcal*: the beam calibration in force (None: none)."""
         if stage is None:
             self._fov.setData([], [])
             self._fov_label.setVisible(False)
             return
         self._inferred_style(self._fov, self._fov_label, C_FOV, "FoV", inferred)
-        sq = _beam_square(stage, field_um / 2.0, binv)
+        sq = _beam_square(stage, field_um / 2.0, binv, beamcal)
         self._fov.setData(sq[:, 0], sq[:, 1])
         self._fov_label.setVisible(True)
         self._fov_label.setPos(sq[3, 0], sq[3, 1])
 
-    def set_scan(self, stage, area, field_um: float, binv=None, inferred: bool = False) -> bool:
+    def set_scan(self, stage, area, field_um: float, binv=None, inferred: bool = False, beamcal=None) -> bool:
         """The SEM imaging scan (*area*: centre XCS, width, height, rotation; see
         ``LithoHardware.scan_area``) on the stage, red – only when it is a part of the field (reduced
-        or shifted); True when drawn.  *inferred*: dashed, as the FoV."""
+        or shifted); True when drawn.  *inferred*: dashed, as the FoV; *beamcal*: the beam calibration in force."""
         self._inferred_style(self._scan, self._scan_label, C_SCAN, "imaging", inferred)
         part = False
         if stage is not None and area is not None:
@@ -1440,9 +1448,8 @@ class StageView(pg.PlotWidget):
             return False
         c, s_ = math.cos(rot), math.sin(rot)
         rect = np.array([[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2], [-w / 2, -h / 2]])
-        xcs = rect @ np.array([[c, -s_], [s_, c]]).T + (cx, cy)  # the scan in XCS ≈ BCS
-        m = np.asarray(binv, float) if binv is not None else np.eye(2)
-        pts = xcs @ m.T + np.asarray(stage, float)
+        xcs = rect @ np.array([[c, -s_], [s_, c]]).T + (cx, cy)
+        pts = _beam_to_stage(xcs, stage, binv, beamcal)
         self._scan.setData(pts[:, 0], pts[:, 1])
         self._scan_label.setVisible(True)
         self._scan_label.setPos(pts[3, 0], pts[3, 1])

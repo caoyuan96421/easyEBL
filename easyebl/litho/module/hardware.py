@@ -620,6 +620,7 @@ class BackendHardware(LithoHardware):
                                                  "predicted at the magenta cross, centre it on the green one",
                                      lambda xy: fut.done() or fut.set_result(xy), targets=[r.predicted_xcs],
                                      width_um=r.view_um)
+                    sem.view.clear()  # the last image is of another place: not mistaken for the prediction
 
                 def cancel():
                     sem = getattr(self, "_sem", None)

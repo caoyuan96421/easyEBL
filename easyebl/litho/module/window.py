@@ -8,6 +8,7 @@ easyEBL backend, or :class:`~easyebl.litho.runner.SimulatedHardware` (tests, dem
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 import os
 import threading
@@ -654,13 +655,14 @@ class LithoWindow(QtWidgets.QMainWindow):
         except Exception:  # noqa: BLE001
             area = None
         # the plot only when something drawn changed (a redraw paints every pattern again)
+        bc = self._beamcal_now()
         key = (None if pos is None else tuple(np.round(np.asarray(pos, float)[:2], 2)), field,
-               tuple(np.round(binv, 9).ravel()), bool(exact), repr(area))
+               tuple(np.round(binv, 9).ravel()), bool(exact), repr(area), getattr(bc, "id", None))
         if key != self._live_key:
             self._live_key = key
             self.view.set_stage(pos)
-            self.view.set_fov(pos, field, binv, inferred=not exact)
-            self.view.set_scan(pos, area, field, binv, inferred=not exact)
+            self.view.set_fov(pos, field, binv, inferred=not exact, beamcal=bc)
+            self.view.set_scan(pos, area, field, binv, inferred=not exact, beamcal=bc)
         self._update_status()
 
     def _note_grid_focus(self, pos) -> None:
@@ -714,6 +716,12 @@ class LithoWindow(QtWidgets.QMainWindow):
         if fs is None:
             return None
         return find_beamcal(self.settings.beamcals, Condition(float(fs.magnification), None, None, fs.name))
+
+    def _beamcal_now(self):
+        """The beam calibration at the column's magnification (a run's: the one it uses; None: none)."""
+        r = self.runner
+        cond = replace(self.condition(), field_size=self._run_field_size() or None)
+        return find_beamcal(r.beamcals if r is not None and self._running() else self.settings.beamcals, cond)
 
     def beamcal(self, condition: Condition | None = None):
         return find_beamcal(self.settings.beamcals, condition or self.condition())

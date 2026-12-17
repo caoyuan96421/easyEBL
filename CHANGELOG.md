@@ -23,6 +23,10 @@
   calibration that is not perfect): the mean of its X and Y axes was used, not the scan's X direction that the beam
   calibration refers to – 13.6 instead of 21 mrad at ×40 once. Fields far from the Global Align markers were off by the
   difference × the distance. The rotation shown is now the one used. Align the chip again after updating.
+- Lithography: the SEM window's old image is cleared when a marker is asked for; it was of another place.
+- Fixed: in the Litho view, the red *imaging* box and the green field outlines ignored the beam calibration. With a large
+  one the box was drawn away from the marker being aligned (120 µm at ×40 with 12 % in Y). Only the drawing was wrong: the
+  beam scanned the predicted place.
 - Lithography: the stage's X and Y motors stay on from the move to a field's centre until the field is written or
   aborted (before: released right after the move). The S-3000's stage was seen to slide 10 µm when released, after its
   position had been read.

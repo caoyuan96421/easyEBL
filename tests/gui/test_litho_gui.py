@@ -1551,6 +1551,30 @@ def test_the_field_sizes_dialog_shows_the_beam_distortion(win, qtbot):
     assert back.cubic == pytest.approx(bc.cubic) and back.residual_um.shape == (3, 2)
 
 
+def test_the_imaging_box_is_where_the_beam_scans(win):
+    """The red imaging scan and the green field go through the beam calibration: a scan centred where a marker is
+    predicted is drawn on that marker (before: off by the calibration's scale × the distance from the centre)."""
+    from easyebl.litho.coords import stage_rotation
+
+    st = win.settings
+    bc = BeamCalibration(sx=0.96, sy=0.88, shear=-0.013, cubic=(4e-7, 0, 0, 0, 0, 0, 0, 0), field_um=200.0,
+                         condition=Condition(500.0, None, WD0, "250 µm"))
+    st.beamcals = [bc]
+    _typed_fieldcal(st, win.axes, rotation_mrad=14.0)
+    stage = win.hw.stage = win.hw.readback = np.array(ORIGIN)
+    marker = stage + (48.0, 51.0)  # on the stage
+    b = stage_rotation(st.fieldcals["250 µm"].stage_to_beam, win.axes)
+    xcs = np.ravel(bc.to_xcs(b @ (marker - stage)))  # the runner's prediction: where the scan is centred
+    win.hw.scan = (tuple(xcs), 4.0, 4.0, 0.0)
+    win._tick()
+    x, y = win.view._scan.getData()
+    assert (np.mean(x[:4]), np.mean(y[:4])) == pytest.approx(tuple(marker), abs=0.1)
+    assert np.hypot(*(np.linalg.inv(b) @ xcs + stage - marker)) > 4.0  # (without it: outside the box)
+    fx, fy = win.view._fov.getData()
+    assert 0.5 * np.ptp(fx[:4]) == pytest.approx(0.5 * 200.0 * 0.96, rel=0.05)
+    assert 0.5 * np.ptp(fy[:4]) == pytest.approx(0.5 * 200.0 * 0.88, rel=0.05)
+
+
 def test_the_fov_is_inferred_without_a_field_calibration_at_this_magnification(win):
     """Solid with the field calibration of this magnification; else dashed, "FoV (inferred)", turned
     by the closest magnification's field calibration (the stage axes when there is none)."""
@@ -1714,6 +1738,7 @@ def test_litho_in_the_program_marks_are_clicked_in_the_sem_window(ui, qtbot):
     sem = ui.main.sem  # the SEM tab
     qtbot.waitUntil(lambda: sem.view.pick_mode, timeout=10000)
     assert not ui.backend.engine.is_scanning  # not started: the user takes a Single image or Loops
+    assert sem.view.frame() is None  # the last image (of another place) is gone
     cfg = ui.backend.engine.config
     assert cfg.width_um == pytest.approx(10.0) and cfg.center_um == pytest.approx((3.0, -2.0))  # zoomed on the mark
     assert sem.view._pick_targets == [(3.0, -2.0)] and sem.view._pick_centre_cross and sem.pick_bar.isVisibleTo(sem)

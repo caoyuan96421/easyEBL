@@ -504,7 +504,8 @@ class SEMImageView(QtWidgets.QWidget):
                 p.restore()
         else:
             p.setPen(QtGui.QColor(120, 120, 120))
-            p.drawText(self.rect().adjusted(0, 0, 0, -BAR_H), QtCore.Qt.AlignCenter, "No image – press Run")
+            p.drawText(self.rect().adjusted(0, 0, 0, -BAR_H), QtCore.Qt.AlignCenter,
+                       "No image – press Run" if self._pick_prompt is None else "Press Single or Loop to see the mark")
         if self._pick_prompt is not None:
             font = QtGui.QFont("Segoe UI", 11, QtGui.QFont.Bold)
             p.setFont(font)
