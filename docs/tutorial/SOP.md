@@ -69,7 +69,7 @@ This starts **after the sample is loaded and the chamber is under vacuum**. Samp
 ## 6. Afterwards
 
 - [ ] The run ends with the stage at the Faraday cup and the beam blanked.
-- [ ] For long writes, measure the current again: select the Field setting and press **Ctrl+K**. A large change means the last fields have a different dose. (Ctrl+K also runs the beam calibration unless that is set to *Use stored*.)
+- [ ] For long writes, measure the current again: untick **Enabled** on every exposure (or the schedule would write them again) and press **Run**. A large change means the last fields have a different dose. (This also runs the beam and field calibrations unless they are set to *Use stored*. Tick the exposures again afterwards.)
 - [ ] Save the schedule and note the date, sample, preset, measured current, dose, fit rms and alignment rms.
 - [ ] Unload and shut down as in your lab's microscope SOP.
 
@@ -77,7 +77,7 @@ This starts **after the sample is loaded and the chamber is under vacuum**. Samp
 
 | You want to | Do this |
 |---|---|
-| Only calibrate and measure the current | Select the Field setting, press **Ctrl+K** |
+| Only calibrate and measure the current | Untick **Enabled** on every exposure, press **Run**. Tick them again afterwards |
 | Continue from one chip or exposure | Select it, press **Run from selected**. It uses the last measured current and the stored calibration **without checking them again** |
 | Change only the dose | Edit the exposure, then **Run from selected** on it |
 

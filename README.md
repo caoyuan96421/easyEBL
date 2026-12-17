@@ -864,8 +864,8 @@ Every **Field setting** has four steps, each shown as a group when the Field set
 selected: **Beam setting** (a beam preset; its check box off: the beam
 kept as it is), **Beam calibration**, **Field calibration** and **Beam current**, each with a menu that says whether it
 is measured or a stored / typed one is used.  Its field size is set first (the
-magnification and Z).  *Calibration → Run the selected Field setting's steps only* (Ctrl+K) runs
-just these.  A new Field setting forgets the beam current in force (its own measurement gives the
+magnification and Z).  To run just these, untick *Enabled* of its Exposures.
+A new Field setting forgets the beam current in force (its own measurement gives the
 new one).
 
 * **Beam calibration** – one menu:

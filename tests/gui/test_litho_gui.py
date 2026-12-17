@@ -401,10 +401,7 @@ def test_menu_bar(win):
     menus = [a.text().replace("&", "") for a in win.menuBar().actions()]
     assert menus == ["Schedule", "Step", "Calibration", "View", "Stage"]
     cal = [a.text() for a in win.menuBar().actions()[2].menu().actions() if a.text()]
-    assert cal == ["Run the selected Field setting's steps only (field size, beam setting, beam calibration, beam "
-                   "current)",
-                   "Field sizes…", "Beam delay…", "Forget the beam calibration of this field size",
-                   "Forget the field calibration of this field size"]
+    assert cal == ["Field sizes…", "Beam delay…"]
     step = [a.text() for a in win.menuBar().actions()[1].menu().actions() if a.text()]
     assert "Add Beam calibration" not in step and "Add Chip" in step and "Add Field setting" in step
     assert not win.a_abort.isEnabled() and win.a_run.isEnabled()
@@ -543,11 +540,17 @@ def _beam_schedule(win):
     return s
 
 
+def _forget_beamcal(win):
+    """As NaN in Field sizes… does."""
+    assert win.settings.forget_beamcal(win.beamcal().condition)
+    win._sizes_stored()
+
+
 def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     assert _detail(win, "Beam calibration").startswith("Beam calibration: none for 250 µm ×500")
     _beam_schedule(win)
     win.hw.stage_noise = 0.0
-    assert win.run_calibration_steps()
+    assert win.run(0, stop=4)
     bw = _waits(qtbot, lambda: win.beamcal_window)
     assert bw.isVisible() and "X scale" in bw.numbers.text() and "+2" in bw.numbers.text()
     assert bw._img.image.shape == (800, 800)  # the full image, not binned
@@ -572,15 +575,21 @@ def test_the_fixed_steps_and_the_beam_calibration(win, qtbot):
     win.hw.z, win.hw.mag = ZC + 5.0, 1000.0  # Z and × moved: a run from step 4 sets them again (no problem)
     assert win.run_from_problem(4) is None
     win.hw.z, win.hw.mag = ZC, 1200.0
-    win.forget_beamcal()
+    _forget_beamcal(win)
     assert win.beamcal() is None and "no beam calibration" in win.run_from_problem(4)
     assert not win.run(4, confirm=False) and "cannot run from step 5" in win.log_box.toPlainText()
+    # no Exposure enabled: Run does the Field setting's steps only
+    win.schedule[1].mode, win.schedule[4].enabled = "off", False
+    n = len(win.hw.exposures)
+    assert win.run(0, confirm=False), win.run_problems(0)
+    assert win.wait(30) and win.tab_schedule.states[:4] == ["done"] * 4 and len(win.hw.exposures) == n, win.log_box.toPlainText()
+    win.schedule[1].mode, win.schedule[4].enabled = "measure", True
     # Discard, and Abort while it waits
-    assert win.run_calibration_steps()
+    assert win.run(0, stop=4)
     _waits(qtbot, lambda: win.beamcal_window).b_discard.click()
     assert not win.beamcal_window.isVisible()
     assert win.wait(30) and win.beamcal() is None and "discarded" in win.log_box.toPlainText()
-    assert win.run_calibration_steps()
+    assert win.run(0, stop=4)
     _waits(qtbot, lambda: win.beamcal_window)
     win.abort()
     assert win.wait(30) and not win.beamcal_window.awaiting
@@ -591,7 +600,7 @@ def test_the_focus_by_hand_is_not_kept(win, qtbot):
     _beam_schedule(win)
     win.hw.refocus_wd = 11.08
     win.hw.stage_noise = 0.0
-    assert win.run_calibration_steps()
+    assert win.run(0, stop=4)
     _waits(qtbot, lambda: win.beamcal_window).b_accept.click()
     assert win.wait(30)
     assert win.hw.wd == pytest.approx(11.08) and not hasattr(win.settings.calibration, "wd_mm")
@@ -741,7 +750,8 @@ def test_the_field_calibration_is_in_the_field_sizes_dialog(win, qtbot, monkeypa
     assert cw.result.problem and cw.b_accept.text() == "Use anyway"
     cw.b_accept.click()
     assert win.wait(30) and win.calibration is cw.result and "override" in win.log_box.toPlainText()
-    win.forget_calibration()
+    win.settings.fieldcals.pop("250 µm")
+    win.settings.save()
     assert win.calibration is None and LithoSettings.load(win.settings.path).fieldcal("250 µm") is None
     # at another magnification: the field size's set first, then measured
     win.hw.mag = 1000.0
@@ -804,7 +814,7 @@ def test_the_beam_calibration_settings_of_a_field_size(win, qtbot, monkeypatch):
     assert "beam calibration finished" in win.log_box.toPlainText()
     # a calibration forgotten meanwhile: shown, an edit kept
     sizes.table.item(1, 2).setText("12.5")
-    win.forget_beamcal()
+    _forget_beamcal(win)
     assert sizes.table.item(0, sizes.C_SX).text() == "NaN" and sizes.table.item(1, 2).text() == "12.5"
     # a new field size's settings: kept with it on OK
     sizes._add_row("new", 1000, 15.0)

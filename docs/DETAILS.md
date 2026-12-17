@@ -243,7 +243,7 @@ See *Beam current and map*. Z is not moved.
 
 #### End
 
-- State `done` → `_park`: stage to the Faraday cup X/Y at `Z_cal`, focus stays; a failure offers Retry / Ignore. Also after Ctrl+K.
+- State `done` → `_park`: stage to the Faraday cup X/Y at `Z_cal`, focus stays; a failure offers Retry / Ignore.
 - State `failed` / `aborted`: stage stays.
 - Magnification, WD, scan rotation and SEM scan mode stay as the run left them.
 
@@ -551,7 +551,7 @@ Everything after it runs too. From an Exposure (`_resume_column`) its Field sett
 - a beam current: mode typed → the typed one; else the one measured last in this session;
 - mode `map` → the map measured last, none → no correction, silently; mode `saved_map` → the saved map.
 
-The beam preset is assumed to be in force, not recalled. Later Field settings run their steps normally. *Calibration → Run the selected Field setting's steps only* (Ctrl+K) runs the 3 steps, then parks.
+The beam preset is assumed to be in force, not recalled. Later Field settings run their steps normally. To run only a Field setting's 4 steps, untick *Enabled* of its Exposures (they are skipped).
 
 ### Schedule file (`*.ebls.json`)
 
@@ -833,7 +833,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 |---|---|
 | Schedule | New Ctrl+N; Open… Ctrl+O; Save Ctrl+S; Save as… (platform shortcut); Validate F7; Run F5; Run from the selected step Shift+F5; Pause after this step; Abort; Reset the alignment of all chips |
 | Step | Add Exposure Ctrl+E; Add Exposure of a GDS file… Ctrl+I; Add Chip; Add Field setting; Duplicate Ctrl+D; Delete; Move up Ctrl+Up; Move down Ctrl+Down; Move pattern… Ctrl+M |
-| Calibration | Run the selected Field setting's steps only Ctrl+K; Field sizes… (with Field calibration setting…, Field calibration result…, Beam calibration setting…); Forget the beam calibration of this field size; Forget the field calibration of this field size |
+| Calibration | Field sizes… (with Field calibration setting…, Field calibration result…, Beam calibration setting…); Beam delay… |
 | View | Zoom to all Ctrl+0; Zoom to the selected step Ctrl+9; Show as the SEM image (flip mirrored stage axes) |
 | Stage | Move stage…; Go to the selected step's first field; Sample stages…; Exchange position…; Stage settings… |
 | Toolbar | Zoom to pattern; Move pattern; Move stage; Show Stage; Color by Field; Color by Dose; Simulate write (1×, 10×, 100× default, 1000×); Show dots |
@@ -855,7 +855,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 6. **Measured current and map not tied to a field size.** `LithoWindow.measured_pa` / `measured_map` are single values: after measuring in Field setting A, *Run from selected* at an Exposure of B uses A's current (and map in mode `map`), and B's planned dwell shows it. Workaround: run B from its Field setting.
 7. **Faraday cup / calibration sample never set is not detected.** Both exist from the start at (0, 0); `faraday_problem` tests only for None, `calibration_problem` only for a missing entry. The run drives to X 0, Y 0: for the grid, for the current, and for parking after **every** successful run.
 8. **The chip focus does not follow a field size change** (`ScheduleTab._field_size_chosen`) nor a chip moved to another Field setting. `plan` and `run_problems` do not check `z_um`; only the chip editor warns. The run then uses the old WD, or stops in the beam calibration with "Z would move by …". Re-record with *Set* at the new Z_cal (typing a WD keeps the old `z_um` and the warning).
-9. **"Forget the beam calibration of this field size" works only with the column at that field size's magnification** (`LithoWindow.forget_beamcal` uses the present magnification); otherwise nothing happens, without a message. Use Field sizes… → NaN in sx, sy, shear.
+9. *(Gone after 0.9.5.)* The menu entries that forgot a calibration: type NaN in Field sizes… (sx, sy, shear; the rotation).
 10. **A changed Scan rotation does not invalidate the field calibration.** `Condition` has no rotation; the old stage ↔ beam rotation stays in force although the scan is turned. Repeat the field calibration after changing it.
 11. **Unreadable GDS ≥ 20 MB: endless retry.** `_gds_loaded` plans again after a read error, finds the file unread and starts again: repeated `reading … failed: …`. Fix or remove the file / Exposure.
 12. **Pause acts earlier than its menu text "Pause after this step" says**: between fields, after picks, while compiling.
@@ -883,7 +883,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 |---|---|---|
 | Refused: "no field calibration for field size …" | none for that name and magnification | set the Field setting's Field calibration to Measure, or type the rotation in Field sizes… |
 | Run from selected refused: "no beam calibration for … run its Field setting first" | nothing stored, or mode Off (bug 5) | run from the Field setting; or type 1 / 1 / 0 |
-| "no beam current measured yet …" | run from an Exposure in a new session or after Clear Measured Current | Ctrl+K first, or *Use typed value* |
+| "no beam current measured yet …" | run from an Exposure in a new session or after Clear Measured Current | run from the Field setting, or *Use typed value* |
 | "schedule file version 3 is not supported …" | old format | build it again; there is no converter |
 | An old schedule suddenly measures grid and current | bug 2 | set both modes, save |
 | Stage goes to X 0, Y 0 | Faraday cup or calibration sample never set (bug 7) | set both in the Microscope's Stage tab |

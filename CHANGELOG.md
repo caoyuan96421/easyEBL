@@ -5,6 +5,8 @@
 - **A new DP5 works without setting up its driver by hand.** When a DP5 is connected that Windows has no driver for (a "?" in
   Device Manager), or whose interface GUID is missing, easyEBL offers to set it up: Windows' own WinUSB driver and the GUID
   that Amptek's programs look for. Windows asks for administrator permission. It may be asked once more on another USB port.
+- Lithography: the *Calibration* menu has only *Field sizes…* and *Beam delay…* now. Gone are *Run the selected Field setting's steps only*
+  (Ctrl+K; untick *Enabled* of the Exposures instead) and the two *Forget …* entries (type NaN in *Field sizes…*).
 - **Fixed: R often turned nearly a full round instead of the short way.** The stage controller now keeps R within 0 … 360°
   itself. R *to* takes any value, modulo 360°, the nearest way; *by* turns exactly that much, whole turns too.
 - Stage group: *Exchange Position* is now **Exchange Out**, and **Exchange In** is new: the stage to the Faraday cup (Z 27000 µm, T 0°),

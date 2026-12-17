@@ -23,7 +23,7 @@ from ..coords import SCAN_ROTATION_SIGN, stage_rotation
 from ..height import Z_MATCH_UM
 from ..fieldcal import Condition
 from ..runner import LithoHardware, ScheduleRunner
-from ..schedule import (FIXED_STEPS, ColumnSetting, Exposure, FieldSetting, PatternLibrary, Schedule, ScheduleError,
+from ..schedule import (ColumnSetting, Exposure, FieldSetting, PatternLibrary, Schedule, ScheduleError,
                         assign_markers, beam_current_for, calibration_problem, exposure_fields, field_size_of,
                         find_beamcal, format_duration, plan)
 from ..settings import LithoSettings, default_litho_settings_path
@@ -285,13 +285,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                               self.a_del, self.a_up, self.a_down, self.a_move]
 
         m = mb.addMenu("&Calibration")
-        self.a_run_cal = act(m, "Run the selected Field setting's steps only (field size, beam setting, beam "
-                                "calibration, beam current)", self.run_calibration_steps, "Ctrl+K")
         self.a_sizes = act(m, "Field sizes…", lambda: self.field_sizes_dialog())
         self.a_beamdelay = act(m, "Beam delay…", self.beam_delay_dialog)
-        m.addSeparator()
-        self.a_forget_beam = act(m, "Forget the beam calibration of this field size", self.forget_beamcal)
-        self.a_forget_cal = act(m, "Forget the field calibration of this field size", self.forget_calibration)
 
         m = mb.addMenu("&View")
         act(m, "Zoom to all", self.view.zoom_all, "Ctrl+0")
@@ -1529,8 +1524,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         if on and self._picking is not None:
             self.stop_pick()
         self.tab_schedule.set_running(on)
-        for a in [self.a_new, self.a_open, self.a_reset, self.a_run, self.a_run_from, self.a_run_cal,
-                  self.a_forget_cal, self.a_forget_beam, self.a_sizes] + self.field_actions:
+        for a in [self.a_new, self.a_open, self.a_reset, self.a_run, self.a_run_from, self.a_sizes] + self.field_actions:
             a.setEnabled(not on)
         self.a_pause.setEnabled(on)
         self.a_abort.setEnabled(on)
@@ -1589,17 +1583,6 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._replan_soon()
 
     # ================================================================ field calibration
-    def forget_calibration(self):
-        if self._running():
-            return
-        name = self._field_size()
-        if name and self.settings.fieldcals.pop(name, None) is not None:
-            self._save_settings()
-            self.log(f"field calibration of field size {name} forgotten (nominal stage ↔ beam rotation)")
-            self._sizes_stored()
-        self._update_status()
-        self._replan_soon()
-
     def field_sizes_dialog(self, show: bool = True):
         """Calibration → Field sizes…: edit the list, see and measure each one's calibrations.  Not modal: it stays
         open while a calibration started in it runs (*show* False: made, not shown)."""
@@ -1790,20 +1773,6 @@ class LithoWindow(QtWidgets.QMainWindow):
                  f"{image_lag_us(measured):.2f} µs")
 
     # ================================================================ beam calibration
-    def forget_beamcal(self):
-        if self._running():
-            return
-        cond = self.condition()
-        if cond.field_size is None:
-            fs = field_size_of(self._field_size(), self.settings.field_sizes)
-            cond = Condition(fs.magnification if fs else cond.magnification, None, None, fs.name if fs else None)
-        if self.settings.forget_beamcal(cond):
-            self._save_settings()
-            self.log(f"beam calibration for {cond.describe()} forgotten")
-            self._sizes_stored()
-        self._update_status()
-        self._replan_soon()
-
     def _make_runner(self) -> ScheduleRunner:
         return ScheduleRunner(self.schedule, self.hw, self.axes, self.library, self.chips,
                               on_event=lambda kind, data: self.sig.event.emit(kind, data),
@@ -2057,12 +2026,6 @@ class LithoWindow(QtWidgets.QMainWindow):
         """The first of :meth:`run_problems` (None: it can run)."""
         ps = self.run_problems(start)
         return ps[0] if ps else None
-
-    def run_calibration_steps(self) -> bool:
-        """Only the selected Field setting's steps: the field size (focus by hand), the beam setting, the
-        beam and field calibration and the beam current."""
-        s0 = self.schedule.field_start(self._selected_field())
-        return self.run(s0, stop=s0 + len(FIXED_STEPS))
 
     def run(self, start: int = 0, confirm: bool | None = None, stop: int | None = None) -> bool:
         if self._running():
