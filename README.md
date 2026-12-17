@@ -567,7 +567,7 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   become one `MAG` with the final value.
 * **`StageControl`** (stage HAL, on the stage's port): X, Y, Z in µm and R, T in degrees.
   **Start-up settings** when it connects (the SEM PC sent them at its own start-up): R endless mode
-  (`10O2 1`), R's soft limits ±720°, T's soft limits −0.5° … 60° (the controller's own lower one,
+  (`10I2 0A2827`, `10I3 000000`, `10O2 1`), T's soft limits −0.5° … 60° (the controller's own lower one,
   above 18°, kept T from tilting down), T's speed 4°/s with a 1 s ramp (faster, T stopped part way
   with an overcurrent), and the trackball (X / Y gain and speed factor of the
   *Trackball* slider's step).  **Polling**: X/Y, Z/T and R are read back to back (a read 0.13–0.19 s:
@@ -1028,12 +1028,10 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
   or aborted: a released stage can slide after its position was read.  R likewise ends turning + by at least the
   *R approach* (default 1°), at any angle.  **Z ends going −, the sample travelling up**, by at least the *Z approach*
   (default 50 µm): a move down, or up by less, first goes that much below the target, never above it towards the
-  lens.  R turns endlessly (the SEM leaves it in its
-  endless mode: the coordinate is signed and does not wrap at 360°): an absolute R target is reached
-  the short way (359° → 1° is +2°), and R is shown modulo 360.  The controller's coordinate is never
-  renamed (C2 on R isn't reliable); a short way that would take it beyond ±360° turns the long way
-  instead, back towards 0.  R's soft limits are opened to ±720° once at connect (the
-  SEM's lower one, about 32°, refuses any turn down below it).  Every move then waits until each moved axis
+  lens.  R turns endlessly: at
+  connect easyEBL puts the controller in the endless mode its manual describes, where it keeps R within 0 … 360° itself.
+  R moved *to* any value, modulo 360°, turns the nearest way there (359° → 1° is +2°), never more than half a
+  turn (plus the approach); *by* turns exactly that much, whole turns too.  Every move then waits until each moved axis
   reads within 1 µm of its setpoint (R / T 0.01°); the lithography checks that same last reading
   against its *stage tolerance* (default 1 µm, per axis) – no second read – and the field
   calibration fits the stage shifts the moves really ended at.

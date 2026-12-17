@@ -898,9 +898,8 @@ def test_scan_rotation(mic):
 
 
 def test_r_is_endless(mic):
-    """R (endless, signed): an absolute target the short way – across 0° too – always ending turning + by
-    r_backlash_deg (1°), below 0° included; the coordinate is never renamed (no C2), positions show it
-    modulo 360, and a short way ending beyond ±360° turns the long way back towards 0."""
+    """R *to* any value, modulo 360, the nearest way – across 0° too – always ending turning + by r_backlash_deg; *by*
+    exactly that much.  The controller keeps its coordinate within 0 … 360° itself: each leg starts from what it reads."""
     from easyebl.microscope.s3000 import from_pulses
 
     link, sem, stage = mic
@@ -928,31 +927,48 @@ def test_r_is_endless(mic):
     stage.move({"R": 24.8}).result(60)  # up by less than 1°: still from below
     assert sent == [{"R": 23.8}, {"R": 24.8}]
     sent.clear()
-    pos = stage.move({"R": 0.4}).result(60)  # from below 0°: −0.6°, then 0.4°
-    assert sent == [{"R": -0.6}, {"R": 0.4}] and pos["R"] == pytest.approx(0.4, abs=0.02)
+    pos = stage.move({"R": 0.4}).result(60)  # from below 0°: −0.6°, where it reads 359.4°; then on by 1°
+    assert sent == [{"R": -0.6}, {"R": 360.4}] and coord() == 0.4 and pos["R"] == pytest.approx(0.4, abs=0.02)
     sent.clear()
-    pos = stage.move({"R": 359.0}).result(60)  # the short way: to −1° (shown 359°)
-    assert sent == [{"R": -2.0}, {"R": -1.0}] and coord() == -1.0
+    pos = stage.move({"R": 359.0}).result(60)  # the nearest way: down through 0
+    assert sent == [{"R": -2.0}, {"R": 359.0}] and coord() == 359.0
     assert pos["R"] == pytest.approx(359.0, abs=0.02) and stage.positions["R"] == pytest.approx(359.0, abs=0.02)
     sent.clear()
     pos = stage.move({"R": 1.0}).result(60)  # +2° back up through 0
-    assert sent == [{"R": 1.0}] and pos["R"] == pytest.approx(1.0, abs=0.02)
+    assert sent == [{"R": 361.0}] and coord() == 1.0 and pos["R"] == pytest.approx(1.0, abs=0.02)
     sent.clear()
     pos = stage.move({"R": -5.0}, relative=True).result(60)  # relative: by what it says
-    assert sent == [{"R": -5.0}, {"R": -4.0}] and pos["R"] == pytest.approx(356.0, abs=0.02)
-    for t, c in ((200.0, -160.0), (100.0, -260.0), (10.0, -350.0)):  # down the short ways
+    assert sent == [{"R": -5.0}, {"R": 356.0}] and pos["R"] == pytest.approx(356.0, abs=0.02)
+    for t in (200.0, 100.0, 10.0):
         stage.move({"R": t}).result(60)
-        assert coord() == c
+        assert coord() == t
     sent.clear()
-    pos = stage.move({"R": 300.0}).result(60)  # short way would end at −420°: the long way, up to −60°
-    assert sent == [{"R": -60.0}] and coord() == -60.0 and pos["R"] == pytest.approx(300.0, abs=0.02)
+    stage.move({"R": 300.0}).result(60)
+    assert sent == [{"R": -61.0}, {"R": 300.0}] and coord() == 300.0
     sent.clear()
+    stage.move({"R": -360.0}, relative=True).result(60)  # a whole turn down, the last degree up
+    assert sent == [{"R": -61.0}, {"R": 300.0}] and coord() == 300.0
     stage.r_backlash_deg = 0.0  # off: directly
-    stage.move({"R": 350.0}).result(60)
-    assert sent == [{"R": -10.0}]
+    for t, rel, want, shown in ((350.0, False, 350.0, 350.0), (1082.0, False, 362.0, 2.0),  # to: any value, modulo 360
+                                (-725.0, False, -5.0, 355.0), (350.0, True, 705.0, 345.0),  # by: exactly that much
+                                (360.0, True, 705.0, 345.0), (720.0, True, 1065.0, 345.0)):
+        sent.clear()
+        pos = stage.move({"R": t}, relative=rel).result(60)
+        assert sent == [{"R": want}] and pos["R"] == pytest.approx(shown, abs=0.02)
     assert not c2  # never renamed
-    with pytest.raises(ValueError, match="soft limits"):
-        stage.move({"R": 800.0}, relative=True).result(60)
+    with pytest.raises(ValueError, match="too far at once"):
+        stage.move({"R": 5000.0}, relative=True).result(60)
+
+
+def test_r_takes_the_nearest_way():
+    """The coordinate read on the S-3000 was 355.66°: every move across 0° turned nearly a full round back."""
+    from easyebl.microscope.stage import r_target
+
+    for cur in (355.66, 359.992, 0.0, 180.5):
+        for target in (0.0, 1.0, 5.0, 90.0, 200.0, 359.0, -1000.0, 4321.0):
+            t = r_target(cur, target)
+            assert abs(t - cur) <= 180.0 and (t - target) / 360.0 == pytest.approx(round((t - target) / 360.0), abs=1e-9)
+    assert r_target(355.66, 1.0) == pytest.approx(361.0)
 
 
 def test_the_simulated_stage_never_jumps_away_from_a_near_target():

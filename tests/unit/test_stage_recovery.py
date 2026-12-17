@@ -128,11 +128,8 @@ def test_start_up_settings_are_sent_when_the_stage_starts():
     try:
         stage = StageControl(link, polling=False, trackball_speed=2)
         assert stage.started.result(10) is True
-        from easyebl.microscope.s3000 import to_pulses
-
-        lim = to_pulses("R", 720.0)
         sent = [ln.lstrip("#") for ln in link.session.stage_simulator.received]  # (the port unframes them)
-        assert sent[:9] == ["10O2 1", f"10I2 {lim:06X}", f"10I3 {(1 << 24) - lim:06X}",
+        assert sent[:9] == ["10I2 0A2827", "10I3 000000", "10O2 1",  # R: 360° less one pulse, 0, endless
                             "21I2 033AE0", "21I3 FFF91C",  # T: 60°, −0.5° (as tried on the stage)
                             "21I1 003720 000064",  # T: 4°/s, 1 s ramp (faster: overcurrent)
                             "00I0 FF0008", "01I0 FF0008", "00O1 2"]  # fast: gain 8 (the SEM PC's 4, doubled)
@@ -148,7 +145,7 @@ def test_start_up_settings_are_sent_when_the_stage_starts():
 
 def test_r_soft_limits_are_opened_at_start():
     """The SEM PC left R's lower soft limit at about 32°: a turn down below it is refused (E1); the
-    start-up settings open R's limits to ±720°."""
+    start-up settings make R endless."""
     from easyebl.microscope.s3000 import to_pulses
 
     link = MicroscopeLink.simulated(command_delay_s=0.01, settle_error_um=0.0)
@@ -157,7 +154,7 @@ def test_r_soft_limits_are_opened_at_start():
         sim.r_limits[1] = to_pulses("R", 32.0)
         stage = StageControl(link, polling=False)
         assert stage.started.result(10) is True
-        assert sim.r_limits == [to_pulses("R", 720.0), to_pulses("R", -720.0)]
+        assert sim.r_limits == [360 * 1849 - 1, 0] and sim.r_endless
         stage.move({"R": 40.0}).result(60)
         assert stage.move({"R": 10.0}).result(60)["R"] == pytest.approx(10.0, abs=0.02)
         sim.r_limits[1] = to_pulses("R", 32.0)  # (someone set it back): refused again

@@ -2,6 +2,8 @@
 
 ## After 0.9.5
 
+- **Fixed: R often turned nearly a full round instead of the short way.** The stage controller now keeps R within 0 … 360°
+  itself. R *to* takes any value, modulo 360°, the nearest way; *by* turns exactly that much, whole turns too.
 - Lithography: the **field calibration is a step of each Field setting** again: Off (no rotation), Measure or Use stored, between
   Beam calibration and Beam current. Older schedules use the stored one, as before; a new Field setting measures.
 - Field calibration: focused first, as the beam calibration is, because scale and shear depend on the WD: Z is moved until the

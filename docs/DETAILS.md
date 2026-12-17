@@ -2341,12 +2341,12 @@ Driver timeouts: acknowledgement 2.0 s; query 2.0 s; E0 expected after R0/R4 1.5
 
 Start-up settings (sent at start and after every reconnect):
 1. `10O2 1`: R endless mode.
-2. `10I2 145050`, `10I3 EBAFB0`: R soft limits ±720° (`R_SOFT_LIMIT_DEG`). The SEM leaves the lower limit at ≈ 30–35°, which refuses turns below it with E1 (doc).
+2. (part of 1.) `10I2 0A2827`, `10I3 000000`, then `10O2 1`: the manual's rotary enhance mode (`configure_rotary_enhance`). The controller keeps R within 0 … 360° itself and takes targets beyond it either way: turn = target − present coordinate (observed 2026-12-17: 350° → 370° turned +20°, read 10°; 20° → −10° turned −30°, read 350°; 5° → 725° two turns). The SEM leaves I3 at ≈ 30–35°, which refuses turns below it with E1.
 3. `21I2 033AE0`, `21I3 FFF91C`: T soft limits −0.5° … 60° (`T_SOFT_LIMITS_DEG`). The controller kept its own lower limit above 18°, so T could not tilt down (every lower target E1, R0 `21C`; seen 2026-12-15). T's coordinate is signed, like R's: `M0 FFFC8E` took T to −0.25° and it read back `FFFC8E`.
 4. `21I1 003720 000064`: T speed 4°/s, ramp 1 s (`T_SPEED_DEG_S`, `T_RAMP_S`). At the controller's own speed (≈ 7°/s, short ramp) T stopped part way up with event `218` (overcurrent), while slowing down: 0 → 55° stopped at 27.7°, 27.7 → 55° at 54.3°. 3°/s and 5°/s ran clean. Set only here; the trackball speed doesn't change it.
 5. `00I0 FF00gg`, `01I0 FF00gg`, `00O1 n`: trackball. Slow (n 0, gain 4), Medium (1, 4), Fast (2, 8).
 
-Success: `stage: start-up settings sent (R endless, R soft limits ±720°, T soft limits -0.5 … 60°, T speed 4°/s, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `R soft limits ±720°`, `T soft limits -0.5 … 60°`, `T speed 4°/s, ramp 1 s`, `trackball medium`.
+Success: `stage: start-up settings sent (R endless, T soft limits -0.5 … 60°, T speed 4°/s, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `T soft limits -0.5 … 60°`, `T speed 4°/s, ramp 1 s`, `trackball medium`.
 
 A T target outside −0.5° … 60° is refused before anything moves: `T: target -1.00° is outside the soft limits -0.5 … 60°` (`ValueError`). The Exchange position's T is held to the same range.
 
@@ -2365,7 +2365,7 @@ API:
 
 Move algorithm (`_run_move`):
 1. Read the controllers of the commanded axes.
-2. R absolute: the short way (`r_target`); if it would end beyond ±360° (`R_UNWIND_DEG`), the long way back towards 0. Target beyond ±(720 − R approach) → `ValueError`.
+2. R *to*: any value modulo 360, the nearest way (`r_target`); R *by*: exactly that much, whole turns too, at most ±4000° at once (`R_MAX_TURN_DEG`). Before the second leg of an approach R is read again: the controller may have wrapped it.
 3. Per controller (X with Y, Z with T, R): commanded axes all within `SKIP_BELOW` (X/Y/Z 1 µm, R/T 0.01°) are not moved: `stage move: X +0.40 µm – less than 1 µm: not moved`. Any of them farther: all of them are told to move. None left → the Future resolves at once.
 4. One-way approach: X/Y must end travelling + by ≥ `stage_backlash_um`, R by ≥ `stage_r_backlash_deg`. If not, a first leg goes to target − backlash (X/Y clamped at 0). X and Y both commanded: always both, so the last leg is the same diagonal step (`backlash`, `backlash`) however the stage came; one axis alone: only when needed, the other holds. Z must end travelling − (the sample up) by ≥ `stage_z_backlash_um`: down, or up by less → first to target + approach (below), not when it is within 1 µm already; its lower limit is not known here, so a target close to it can fail there. T goes directly. So a − move or a short + move visibly overshoots and returns: normal.
 5. Target < 0 for X/Y/Z/T is refused before anything moves.
@@ -2400,7 +2400,7 @@ Messages and errors:
 | `stage settling: Z -2.1 µm off` | info | normal while settling |
 | `settling: the position could not be read` | `MotionError` | no position |
 | `X: target -10.0 µm is below the stage zero (negative coordinates are not enabled)` | `ValueError` | target < 0 |
-| `R: target 725.0° (controller coordinate) is beyond the soft limits ±720°` | `ValueError` | relative R too far |
+| `R: by 5000° is too far at once (at most 4000°)` | `ValueError` | relative R too far |
 | `relative move: the start position is not known`, `relative move of zero`, `no targets`, `unknown axis 'A' (X, Y, Z, R, T)` | `RuntimeError` / `ValueError` | bad request |
 | `Axes already moving: X, Y` | `MotionError` | driver level |
 | `halt: X: <reason>`, `stage stop: …` | `MotionError` / error event | S0 not acknowledged |
@@ -2473,7 +2473,7 @@ All but the last three rows derive from `s3000/errors.py:S3000Error`. "Call resy
 
 1. `SEMControl.hold_polling` and the lithography / Align Rotation `_reads_held` hold only the **SEM** link's poller; stage polling continues. Docstring and README say both are held.
 2. *Release Beam Blanker* is placed inside the Column group (`MainWindow._install_microscope`), which `_sync_links` disables while the SEM serial link is down. The button is then grey although the DAQ is fine. Alternative: reconnect the SEM port, or Hardware Debug… → untick *Blanked*.
-3. A **relative** R move of a full turn (±360°, ±720°) is skipped: `_offset` compares modulo 360 and finds 0°, so it reports "not moved" and succeeds. API only (the GUI R box is absolute).
+3. A **retried** relative R move (Retry in the moving window) goes to its end angle the nearest way, not by the rest of the whole turns.
 4. After an in-place SEM port change the SEM light's tooltip still shows the **old** port while connected: `_mic_status` reads `SystemBackend.config`, which `apply_in_place` does not replace. Display only.
 5. While a configured SEM or stage port cannot be opened, the auto-reconnect adds an error line about every 3 s: `reconnect COM4: TransportError: Could not open serial port …`.
 6. If the port opens but the instrument is silent (off, wrong COM port, wrong cable), every automatic attempt first sets the link *connected*: the light turns green (SEM ≈ 16 s, stage ≈ 2 s), then red again, and **each cycle writes a new `linklogs` file**. Files are never cleaned up.

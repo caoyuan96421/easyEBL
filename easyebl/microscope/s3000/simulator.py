@@ -145,6 +145,7 @@ class SimulatedInstrument:
         #: R's soft limits (pulses, signed: CW I2, CCW I3) as the SEM leaves them (observed: a target
         #: below the current one is refused under about 32°; I2 not found – 370.5° was taken)
         self.r_limits = [800 * 1849, 32 * 1849]
+        self.r_endless = False  # O2 1
         #: T's soft limits (pulses, signed: CW I2, CCW I3) as the controller kept them (observed: every
         #: target below the current one refused from 23° down to 18°; I2 not found)
         self.t_limits = [90 * 3528, 20 * 3528]
@@ -427,7 +428,16 @@ class SimulatedInstrument:
 
 
     # ------------------------------------------------------------------ stage
+    @property
+    def _r_wraps(self) -> bool:
+        """R's coordinate kept within 0 … 360° (the manual's enhance mode; observed 2026-12-17)."""
+        return self.r_endless and self.r_limits == [360 * 1849 - 1, 0]
+
     def _pos_now(self, key) -> int:
+        p = self._pos_raw(key)
+        return p % (360 * 1849) if key == (1, 0) and self._r_wraps else p
+
+    def _pos_raw(self, key) -> int:
         ax = self.axes[key]
         if not ax.moving:
             now = time.monotonic()
@@ -484,7 +494,7 @@ class SimulatedInstrument:
             if op == "M0" and len(params) == 1 and hex6.match(params[0]):
                 t = _signed24(int(params[0], 16))
                 lim = {(1, 0): self.r_limits, (2, 1): self.t_limits}.get(key)
-                if lim is not None:  # R, T: each soft limit refuses a target past it that way
+                if lim is not None and not (key == (1, 0) and self._r_wraps):  # R, T: each soft limit refuses a target past it that way
                     now = self._pos_now(key)
                     if (t > now and t > lim[0]) or (t < now and t < lim[1]):
                         self._send(err)
@@ -529,6 +539,8 @@ class SimulatedInstrument:
                 lim[0 if op == "I2" else 1] = _signed24(int(params[0], 16))
                 self._send(ok)
                 return
+            if op == "O2" and key == (1, 0):
+                self.r_endless = params == ["1"]
             if op in ("I0", "I1", "I2", "I3", "O2", "A0", "S2"):
                 self._send(ok)
                 return

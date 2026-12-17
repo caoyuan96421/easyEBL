@@ -10,7 +10,7 @@ T 3528 /°).
   worker, queue, poller, connection state, Resync, failure log.  Nothing on the SEM's port waits
   for the stage, and nothing here waits for the SEM.
 * **Start-up settings** – sent once when StageControl starts (:attr:`StageControl.started`), as the
-  SEM PC did at its start-up: R endless mode (``10O2 1``), R's soft limits ±:data:`R_SOFT_LIMIT_DEG`,
+  SEM PC did at its start-up: R endless mode (below),
   T's soft limits :data:`T_SOFT_LIMITS_DEG` (the controller's own lower one lay above 18°, so T could
   not tilt down – observed), T's speed :data:`T_SPEED_DEG_S` with a :data:`T_RAMP_S` ramp (at the
   controller's own, ≈ 7°/s, T stopped part way with an overcurrent – observed; set only here, the
@@ -39,13 +39,13 @@ T 3528 /°).
   (default 1°), at any angle.  Z ends travelling in −, i.e. the sample going up, by at least
   :attr:`StageControl.z_backlash_um` (default 50 µm): a move down, or up by less, first goes that much below the target –
   never above it, towards the lens.  T moves directly; ``approach=False`` skips it.
-* **R turns endlessly** – endless mode (``O2 1``): the coordinate is signed and does not wrap at
-  360° (observed).  An absolute R target is reached the short way (359° → 1° is +2°, through 360°);
-  a relative one turns by what it says.  The controller's coordinate is never renamed (C2 on R keeps
-  the low 16 bits of the old coordinate, so it can't wrap it – observed): :attr:`StageControl.pulses`
-  keeps it as read, and :attr:`StageControl.positions` shows it modulo 360 (0 … 360°).  A short way
-  that would end beyond ±:data:`R_UNWIND_DEG` turns the long way instead, back towards 0, so the
-  coordinate stays well inside the soft limits.
+* **R turns endlessly** – the controller's enhance mode as its manual says (``I2`` 360° less one pulse, ``I3`` 0,
+  ``O2 1``): it keeps R's coordinate within 0 … 360° by itself, and takes targets beyond that either way: the turn
+  is the target less where it is (350° → 370° is +20° and reads 10° – observed).  Any absolute R target is taken,
+  modulo 360°, and reached the nearest way (359° → 1° is +2°; 725° is 5°); a relative one turns by what it says, whole
+  turns too.  After the first leg of an approach the coordinate may have wrapped: the next leg's target is taken from
+  where R reads then.  :attr:`StageControl.pulses` is the coordinate as read.  (C2 on R is not used: it keeps the low 16
+  bits of the old coordinate – observed.)
 * **Corrected X / Y** – :attr:`StageControl.correction` (:mod:`easyebl.microscope.correction`): the encoders are
   wrong by a few µm, the same at every turn of the lead screws.  Switched on (:meth:`StageControl.set_correcting`;
   off at the start) every position here – read or a target –
@@ -103,26 +103,18 @@ APPROACH_AXES = ("X", "Y")
 DEFAULT_Z_BACKLASH_UM = 50.0
 #: R always ends a move turning in + by at least this much (deg; backlash clearing)
 DEFAULT_R_BACKLASH_DEG = 1.0
-#: R's soft limits (I2 / I3) are set to ± this at the start-up settings (deg)
-R_SOFT_LIMIT_DEG = 720.0
+#: a relative R move no farther than this (deg): the targets are signed 24-bit (± 4537°)
+R_MAX_TURN_DEG = 4000.0
 #: T's soft limits (I3 lower, I2 upper), set at the start-up settings (deg)
 T_SOFT_LIMITS_DEG = (-0.5, 60.0)
 #: T's top speed (deg/s) and ramp time (s; I1), set at the start-up settings: faster, T stopped part
 #: way with an overcurrent (event 8) while slowing down – observed
 T_SPEED_DEG_S = 4.0
 T_RAMP_S = 1.0
-#: an absolute R target whose short way ends beyond ± this (controller coordinate, deg) turns the
-#: long way instead, back towards 0
-R_UNWIND_DEG = 360.0
 def r_target(cur: float, target: float) -> float:
-    """The controller coordinate (deg) to turn R to for the angle *target*, from *cur*: the short
-    way (359° → 1° is +2°), or the long way when that would end beyond ±:data:`R_UNWIND_DEG`."""
-    t = cur + math.remainder(float(target) - cur, 360.0)
-    if t > R_UNWIND_DEG:
-        t -= 360.0
-    elif t < -R_UNWIND_DEG:
-        t += 360.0
-    return t
+    """The controller coordinate (deg) to turn R to for the angle *target* (any value: modulo 360), from *cur*: the
+    nearest way (359° → 1° is +2°: 361°)."""
+    return cur + math.remainder(float(target) - cur, 360.0)
 
 
 def _check_target(axis: str, value: float) -> None:
@@ -262,18 +254,15 @@ class StageControl:
 
     # ------------------------------------------------------------------ start-up
     def send_startup(self) -> concurrent.futures.Future:
-        """Send the start-up settings (R endless mode and soft limits, T soft limits and speed,
+        """Send the start-up settings (R endless mode, T soft limits and speed,
         trackball); a failure is reported."""
         return self.link.submit(self._startup, STAGE_CMD, "stage: start-up settings")
 
     def _startup(self, session) -> bool:
         st = session.stage
-        lim = to_pulses("R", R_SOFT_LIMIT_DEG)
         t_lo, t_hi = T_SOFT_LIMITS_DEG
         speed = max(0, min(len(TRACKBALL_STEPS) - 1, int(self.trackball_speed)))
-        steps = (("R endless mode", lambda: st.set_limit_mode("R", 1)),
-                 (f"R soft limits ±{R_SOFT_LIMIT_DEG:g}°",
-                  lambda: st.set_soft_limits("R", lim, -lim, confirm_overwrite=True)),
+        steps = (("R endless mode", lambda: st.configure_rotary_enhance(confirm=True)),  # (it wraps at 360° itself)
                  (f"T soft limits {t_lo:g} … {t_hi:g}°",
                   lambda: st.set_soft_limits("T", to_pulses("T", t_hi), to_pulses("T", t_lo),
                                              confirm_overwrite=True)),
@@ -287,8 +276,8 @@ class StageControl:
                 self.link.events.emit("error", f"stage start-up: {what} not set: {e}")
                 return False
         self._started_ok = True
-        self.link.events.emit("stage", "stage: start-up settings sent (R endless, R soft limits "
-                              f"±{R_SOFT_LIMIT_DEG:g}°, T soft limits {t_lo:g} … {t_hi:g}°, "
+        self.link.events.emit("stage", "stage: start-up settings sent (R endless, "
+                              f"T soft limits {t_lo:g} … {t_hi:g}°, "
                               f"T speed {T_SPEED_DEG_S:g}°/s, trackball {TRACKBALL_SPEEDS[speed].lower()})")
         return True
 
@@ -710,15 +699,14 @@ class StageControl:
         if relative and any(cur.get(a) is None for a in tg):
             raise RuntimeError("relative move: the start position is not known")
         absolute = {a: (cur[a] + v if relative else v) for a, v in tg.items()}
-        if "R" in absolute and not relative and cur.get("R") is not None:
+        if "R" in absolute and not relative and cur.get("R") is not None:  # any value: the nearest way to that angle
             absolute["R"] = r_target(cur["R"], absolute["R"])
-        if "R" in absolute and abs(absolute["R"]) > R_SOFT_LIMIT_DEG - self.r_backlash_deg:
-            raise ValueError(f"R: target {absolute['R']:.1f}° (controller coordinate) is beyond the "
-                             f"soft limits ±{R_SOFT_LIMIT_DEG:g}°")
+        if "R" in tg and relative and abs(tg["R"]) > R_MAX_TURN_DEG:
+            raise ValueError(f"R: by {tg['R']:g}° is too far at once (at most {R_MAX_TURN_DEG:g}°)")
         if fut is not None and relative:  # tried again: to the same place, not by the same distance
             fut._request = (dict(absolute), False, approach, False, fut._request[4])
-        near = [a for a, v in absolute.items()
-                if cur.get(a) is not None and abs(_offset(a, cur[a], v)) < SKIP_BELOW.get(a, 0.0)]
+        near = [a for a, v in absolute.items()  # (R in the controller's coordinate: a whole turn is a move)
+                if cur.get(a) is not None and abs(cur[a] - v) < SKIP_BELOW.get(a, 0.0)]
         moving = {_CONTROLLER[a] for a in absolute if a not in near}
         if fut is not None and not fut._request[4]:  # the motors are to be on afterwards: off now – moved too
             moving |= {_CONTROLLER[a] for a in near} - self.held
@@ -736,9 +724,17 @@ class StageControl:
             _check_target(a, self.to_encoder(a, v))
         st = self.link.session.stage
         moved_all: set = set()
+        r_last = None  # R's target of the leg before
         for leg in legs:
             if self._stop_gen != gen:
                 raise concurrent.futures.CancelledError("stopped")
+            if "R" in leg:
+                turns = 0
+                if r_last is not None:  # the controller may have wrapped it since: the same turn from where it reads now
+                    self._read(_CONTROLLER["R"])
+                    turns = round((r_last - from_pulses("R", self.pulses["R"])) / 360.0)
+                r_last = leg["R"] - 360.0 * turns
+                leg = dict(leg, R=r_last)
             pulses = {a: to_pulses(a, max(0.0, self.to_encoder(a, v)) if a in APPROACH_AXES else v)
                       for a, v in leg.items()}
             ctrls = {_CONTROLLER[a] for a in pulses}

@@ -78,9 +78,13 @@ Note: the SEM puts R into endless-rotation mode (`10O2 1`) at start-up. Tested t
   (`FFFFFD` → `0A2825`, `09F8CE` → `FFF8C6`), and the condition for that wasn't found. No
   motion happens either way; only the reading is wrong.
 
-So easyEBL doesn't rename R with C2 (when it tried, after a move, R read 5.56° off). It opens
-R's soft limits to ±720° at connect, turns R the short way and shows the reading modulo 360. A
-short way that would take the coordinate beyond ±360° turns the long way instead, back towards 0.
+So easyEBL doesn't rename R with C2 (when it tried, after a move, R read 5.56° off).
+
+**The controller wraps R itself** in the enhance mode as the manual says (section 13.8): `10I2 0A2827` (360° less one
+pulse), `10I3 000000`, then `10O2 1` (tested 2026-12-17 on COM7). Its coordinate then stays within 0 … 360°, also
+during a move, and targets beyond that are taken either way: it turns by the target less the present coordinate
+(350° → 370°: +20°, reads 10°; 20° → −10°: −30°, reads 350°; 5° → 725°: two turns). The tests above had the mode
+on but other limits. easyEBL sets this at connect.
 
 ## What the controller answers (2026-12-10, COM7)
 
@@ -187,7 +191,7 @@ The stage now runs on this link: `FramedLineChannel` (`easyebl/microscope/s3000/
 and unframes the lines and matches answers by letter; the stage has its own `MicroscopeLink`
 (worker, queue, poller, state, Resync, failure log), polls X/Y, Z/T and R back to back also during
 moves, tries a read with no answer again after 10 s (three tries), and sends the start-up settings
-(`10O2 1`, R soft limits ±720°, T soft limits −0.5° … 60°, T speed 4°/s, trackball gain and speed) when it connects.  Checked on COM7 the same
+(`10I2 0A2827`, `10I3 000000`, `10O2 1`, T soft limits −0.5° … 60°, T speed 4°/s, trackball gain and speed) when it connects.  Checked on COM7 the same
 day: start-up accepted, a poll round ≈ 0.5 s, live positions during Z / X
 moves, the X approach from below, STOP mid-move in 0.45 s, no late answers.
 
