@@ -1950,6 +1950,31 @@ def test_sem_center_with_stage_in_the_program(ui, qtbot):
     assert st.positions["Y"] == pytest.approx(y0 - 3.0, abs=1.0)
 
 
+def test_the_stage_motors_stay_on_while_a_field_is_held(ui, qtbot):
+    """BackendHardware: a field's move leaves the X / Y motors on (also when the stage was there already), hold_stage(False)
+    releases them; other moves release them at once."""
+    import threading
+
+    w = ui.open("litho")
+    w.ask_on_close = False
+    hw, st = w.hw, ui.backend.microscope.stage
+    st.refresh(("X", "Y")).result(30)
+    x, y = st.positions["X"], st.positions["Y"]
+
+    def do(fn):
+        t = threading.Thread(target=fn, daemon=True)
+        t.start()
+        qtbot.waitUntil(lambda: not t.is_alive(), timeout=60000)
+
+    do(lambda: hw.move_stage(x + 100.0, y + 50.0))
+    assert not st.held
+    hw.hold_stage(True)
+    do(lambda: hw.move_stage(x + 100.0, y + 50.0))  # there already
+    assert st.held == {0}
+    do(lambda: hw.hold_stage(False))
+    assert not st.held and not hw.stage_held
+
+
 def test_a_programmed_move_that_misses_is_asked_about_in_its_dialog(ui, qtbot, monkeypatch):
     """A lithography move that ends beyond the tolerance: Retry in the Stage moving dialog moves again, the caller sees
     nothing of it; Abort hands it on."""

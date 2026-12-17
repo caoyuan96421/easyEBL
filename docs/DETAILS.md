@@ -219,7 +219,7 @@ See *Beam current and map*. Z is not moved.
 4. Rate and settings; dwell, samples, point step logged; step-off warning; current-map note.
 5. Fields in order (see *Writing orders*). Per field:
    1. pause / abort check, link check;
-   2. stage X/Y → `G(c_f)`, position checked, WD set;
+   2. stage X/Y → `G(c_f)`, position checked, WD set; the X/Y motors stay on (`hw.hold_stage(True)`) until the field is done, skipped, ignored or aborted – also during prompts and Retry;
    3. Global Align when this is the Global Align field → new chip map `G`, used from here on;
    4. Local marker when assigned → `δ_f = measured − G(marker)`;
    5. pattern built (same-field arrays clipped); every vertex checked against ±field/2 (`check_field`);
@@ -2333,7 +2333,7 @@ Move algorithm (`_run_move`):
 5. Target < 0 for X/Y/Z/T is refused before anything moves.
 6. Per leg: the partner axis of each controller is read (R1) and re-targeted where it is (C0 starts both motors); `M0` each; `C0`; wait for the events (≤ 600 s).
 7. Final read, then settle: X/Y/Z/T re-read every 0.2 s until within tolerance (1 µm; T 0.01°), ≤ 30 s, and X/Y/Z steady: ≤ 0.3 µm off, or two readings ≤ 0.2 µm apart (waited for ≤ 3 s, then taken as it is). R does not correct: its reading after the event must be within 0.01°.
-8. `S2` on the moved controllers, also after failure or STOP (the worm gears hold the stage). Not with `move(…, free=False)` (stage analysis): then `free_motors()`.
+8. `S2` on the moved controllers, also after failure or STOP (the worm gears hold the stage). Not with `move(…, free=False)` (a field's moves, stage analysis): then `free_motors()`; `StageControl.held` = the controllers left on. Such a move also moves axes within 1 µm when their motors are off. A failed one releases them.
 
 Read with no answer ("someone may be using the stage", e.g. its trackball):
 - The reads pause, retried after 10 s, 3 tries in all, then the link is not connected. Meanwhile a move is refused.

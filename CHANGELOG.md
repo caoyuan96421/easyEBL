@@ -4,6 +4,9 @@
 
 - Stage: an answer the controller holds back (seen at the end of a move; every later answer then came one line late, and the
   link kept disconnecting and reconnecting) is brought out by dummy reads instead of counting as an error, also right after *Reconnect*.
+- Lithography: the stage's X and Y motors stay on from the move to a field's centre until the field is written or
+  aborted (before: released right after the move). The S-3000's stage was seen to slide 10 µm when released, after its
+  position had been read.
 - SEM: *Tool → Stage analysis…* measures in the image how accurately the stage moves: backlash, reproducibility, creep,
   slips the encoders do not show, and which way of approaching a position is best. Every run is logged with its images.
 - SEM: *Tool → Stage backlash check…*, a quick test: does the sample come back within 2 µm from every direction, with the

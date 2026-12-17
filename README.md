@@ -979,7 +979,9 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
 - X and Y always end travelling in + by at least the *X/Y approach* distance (default 50 µm;
   the Stage group, beside Auto-read), to clear the backlash.  A move of both always goes first to
   (X − approach, Y − approach), then both to the target together: the axes pull on each other a little, so
-  the last step is the same every time.  R likewise ends turning + by at least the
+  the last step is the same every time.  After a move the motors are released; **while a field is exposed they stay on**, from the
+  move to the field's centre (alignment, waiting for you and *Retry* included) until it is written, skipped
+  or aborted: a released stage can slide after its position was read.  R likewise ends turning + by at least the
   *R* approach (default 1°, beside it), at any angle.  R turns endlessly (the SEM leaves it in its
   endless mode: the coordinate is signed and does not wrap at 360°): an absolute R target is reached
   the short way (359° → 1° is +2°), and R is shown modulo 360.  The controller's coordinate is never

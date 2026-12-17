@@ -306,7 +306,7 @@ class BackendHardware(LithoHardware):
         if z is not None:
             targets["Z"] = float(z)
         try:
-            fut = st.move(targets)
+            fut = st.move(targets, free=not self.stage_held)
         except StageBusy as e:
             raise RuntimeError(f"stage busy: {e}") from e
 
@@ -322,6 +322,12 @@ class BackendHardware(LithoHardware):
         final = (last or fut).result(st.move_timeout_s + 30)  # the positions the move ended with, or its error
         x_, y_ = (final or {}).get("X"), (final or {}).get("Y")
         return None if x_ is None or y_ is None else (float(x_), float(y_))
+
+    def hold_stage(self, on):
+        was, self.stage_held = self.stage_held, bool(on)
+        if was and not on and self.stage is not None:
+            self._wait_not_busy(self.stage, 30.0)
+            self.stage.free_motors(("X", "Y"))
 
     def _wait_not_busy(self, st, timeout: float | None = None):
         if not st.busy:

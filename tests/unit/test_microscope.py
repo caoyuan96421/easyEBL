@@ -445,8 +445,41 @@ def test_the_motors_can_stay_on_after_a_move(mic):
     assert s2() == n + 1
     stage.move({"X": 50.0}, relative=True, free=False).result(30)
     assert s2() == n + 1
+    assert stage.held == {0}
     stage.free_motors()
-    assert s2() == n + 2
+    assert s2() == n + 2 and not stage.held
+    # there already, but the motors are off: moved all the same, so they are on; then left alone
+    moves, orig = [], link.session.stage.move
+    link.session.stage.move = lambda p, **kw: (moves.append(p), orig(p, **kw))[1]
+    at = {a: stage.positions[a] for a in ("X", "Y")}
+    stage.move(at).result(30)
+    assert not moves
+    pos = stage.move(at, free=False).result(30)
+    assert moves and stage.held == {0} and all(abs(pos[a] - v) <= 1.0 for a, v in at.items())
+    moves.clear()
+    stage.move(at, free=False).result(30)
+    assert not moves and stage.held == {0} and s2() == n + 2
+    stage.move({"X": 100.0}, relative=True).result(30)  # an ordinary move releases them
+    assert s2() == n + 3 and not stage.held
+
+
+def test_a_held_move_that_fails_releases_the_motors_and_its_retry_holds(mic, monkeypatch):
+    link, sem, stage = mic
+    sent, real = [], link.session.stage.motor_free
+    link.session.stage.motor_free = lambda u, **kw: (sent.append(u), real(u, **kw))[1]
+    settle = stage._settle
+
+    def fail(*a):
+        monkeypatch.setattr(stage, "_settle", settle)
+        raise MotionError("did not settle")
+
+    monkeypatch.setattr(stage, "_settle", fail)
+    fut = stage.move({"X": 60.0}, relative=True, free=False)
+    with pytest.raises(MotionError):
+        fut.result(30)
+    assert sent == [0] and not stage.held
+    stage.retry(fut).result(30)
+    assert sent == [0] and stage.held == {0}
 
 
 def test_a_move_of_less_than_1_um_is_skipped(mic):

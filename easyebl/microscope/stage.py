@@ -225,6 +225,7 @@ class StageControl:
         self._lock = threading.RLock()
         self._busy = False  # a move was accepted and has not ended
         self._moves: list = []  # futures of moves not ended (cancelled by stop)
+        self.held: set = set()  # the controllers whose motors a move left on (move(free=False))
         self._stop_gen = 0  # incremented by every stop(): a move being sent at that moment is halted too
         self._halt_lock = threading.Lock()  # one halt sequence at a time
         self._polling = bool(polling)
@@ -485,7 +486,9 @@ class StageControl:
         them to the current positions.  X / Y end with the one-way approach (module docstring)
         unless *approach* is False.  *clear_z* (absolute targets only): not all axes at once but one
         group after the other, the sample kept away from the lens (:meth:`clear_plan`).
-        *free* False: the motors stay on after the move (no S2) until :meth:`free_motors` or the next move.
+        *free* False: the motors stay on after the move (no S2) until :meth:`free_motors` or the next move that
+        frees them (a move that fails frees them as always); axes near their targets are moved all the same
+        when their motors are off (:attr:`held`), so they are on afterwards.
         Runs on a thread of its own, its requests between the polls;
         raises :class:`StageBusy` while another move is in progress.  The Future resolves with
         the final positions when every axis has stopped normally, else raises :class:`MotionError`."""
@@ -508,7 +511,7 @@ class StageControl:
                               relative=relative)
         fut: concurrent.futures.Future = concurrent.futures.Future()
         fut._axes = axes
-        fut._request = (dict(tg), relative, approach, clear_z)  # for retry()
+        fut._request = (dict(tg), relative, approach, clear_z, free)  # for retry()
         with self._lock:
             self._moves.append(fut)
 
@@ -538,9 +541,13 @@ class StageControl:
                 res, err = None, e
             else:
                 err = None
-            for u in sorted(started) if free else ():  # S2: motors of the moved controllers free (the worm gears hold them)
+            if not free and err is None:
+                self.held |= started
+                started = set()
+            for u in sorted(started):  # S2: motors of the moved controllers free (the worm gears hold them)
                 try:
                     self._job(lambda s, u=u: s.stage.motor_free(u, confirm=True), f"stage: S2 controller {u}")
+                    self.held.discard(u)
                 except Exception as e:  # noqa: BLE001 - reported; the move result stands
                     self.link.events.emit("error", f"stage: S2 (motor free) controller {u}: {e}")
             if err is not None:
@@ -555,12 +562,13 @@ class StageControl:
         """S2 to the controllers of *axes*, as after every move (after moves with *free* False).  Blocking."""
         for u in sorted({_CONTROLLER[a] for a in axes}):
             self._job(lambda s, u=u: s.stage.motor_free(u, confirm=True), f"stage: S2 controller {u}")
+            self.held.discard(u)
 
     def retry(self, fut) -> concurrent.futures.Future:
         """The move of *fut* (a Future of :meth:`move` that ended) again, to the same targets: a relative
         move goes to where it was to end, not by its distance once more."""
-        tg, relative, approach, clear_z = fut._request
-        return self.move(tg, relative=relative, approach=approach, clear_z=clear_z)
+        tg, relative, approach, clear_z, free = fut._request
+        return self.move(tg, relative=relative, approach=approach, clear_z=clear_z, free=free)
 
     @property
     def stop_count(self) -> int:
@@ -634,10 +642,12 @@ class StageControl:
             raise ValueError(f"R: target {absolute['R']:.1f}° (controller coordinate) is beyond the "
                              f"soft limits ±{R_SOFT_LIMIT_DEG:g}°")
         if fut is not None and relative:  # tried again: to the same place, not by the same distance
-            fut._request = (dict(absolute), False, approach, False)
+            fut._request = (dict(absolute), False, approach, False, fut._request[4])
         near = [a for a, v in absolute.items()
                 if cur.get(a) is not None and abs(_offset(a, cur[a], v)) < SKIP_BELOW.get(a, 0.0)]
         moving = {_CONTROLLER[a] for a in absolute if a not in near}
+        if fut is not None and not fut._request[4]:  # the motors are to be on afterwards: off now – moved too
+            moving |= {_CONTROLLER[a] for a in near} - self.held
         near = [a for a in near if _CONTROLLER[a] not in moving]  # one moves: its commanded partner too
         if near:
             self.link.events.emit("stage", "stage move: " + ", ".join(

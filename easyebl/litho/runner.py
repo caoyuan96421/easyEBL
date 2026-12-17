@@ -307,6 +307,14 @@ class LithoHardware:
     #: how far X / Y may end from a move's target (µm): the runner's, set with it
     stage_tolerance_um = 1.0
 
+    #: the stage's X / Y motors stay on after a move (:meth:`hold_stage`)
+    stage_held = False
+
+    def hold_stage(self, on: bool) -> None:
+        """True: from the next :meth:`move_stage` on the X / Y motors stay on after it; False: they are released
+        (now, when they were held)."""
+        self.stage_held = bool(on)
+
     def move_notes(self) -> list:
         """What the moves since the last call had to say (failures and the user's answers), for the log."""
         return []
@@ -581,6 +589,7 @@ class SimulatedHardware(LithoHardware):
         self.fail = {}
         self.error_answers: list = []  # what ask_error() answers, in turn (or f(report)); then "abort"
         self.errors: list = []  # the RunError of each ask_error
+        self.holds: list = []  # each hold_stage: (on, how many calls were made before it)
         self.link_state = None  # link_problem() (None: connected); resync_link() clears it
         self.resync_fails = 0  # how many resync_link() calls fail before one works
 
@@ -628,6 +637,10 @@ class SimulatedHardware(LithoHardware):
 
     def stage_z(self):
         return float(self.z)
+
+    def hold_stage(self, on):
+        super().hold_stage(on)
+        self.holds.append((bool(on), len(self.calls)))
 
     def move_stage(self, x, y, z=None):
         self.calls.append(("move", x, y) if z is None else ("move", x, y, z))
@@ -2177,7 +2190,17 @@ class ScheduleRunner:
             f = flds[k]
             where = f"field {f.name} ({k_i + 1}/{n})"
             self._link_ok(i, where)
-            r = self._guard(i, where, lambda: one(k_i, k), written=lambda: self._writing)
+            # the stage's motors stay on from its move to the field's centre until the field is written, skipped or
+            # aborted – also while an error or an alignment waits for the user: released, the stage can slide
+            # after its position was read (S-3000, 2026-12-16: 10 µm once)
+            self.hw.hold_stage(True)
+            try:
+                r = self._guard(i, where, lambda: one(k_i, k), written=lambda: self._writing)
+            finally:
+                try:
+                    self.hw.hold_stage(False)
+                except Exception as e:  # noqa: BLE001 - the field's result stands
+                    self.log(f"WARNING {where}: the stage's motors were not released ({type(e).__name__}: {e})")
             if r == _IGNORED:
                 failed += 1
                 self._emit("field", index=i, k=k_i, n=n, name=f.name, field=k, state="failed", map=None,

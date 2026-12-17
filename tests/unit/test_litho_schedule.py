@@ -2049,3 +2049,28 @@ def test_the_second_marker_keeps_the_stretch_and_shear_held():
     c = np.array([[0.0, 0.0], [500.0, 800.0]])
     g, _ = fit_chip(c, c @ lin.T + 7.0, S3000_AXES, base=lin)
     assert np.allclose(g.linear, lin) and np.allclose(g.offset, 7.0)
+
+
+@pytest.mark.parametrize("how", ["done", "retry", "abort", "ignore"])
+def test_the_stage_is_held_from_a_fields_move_until_it_is_written_or_given_up(frac_gds, how):
+    """The motors on before the move to each field's centre, off only after its exposure – an error that waits for the
+    user keeps them on, Retry too; every other end releases them."""
+    _, hw, r, _ = _frac_run(frac_gds)
+    during = []
+    real_move, real_expose, real_ask = hw.move_stage, hw.expose, hw.ask_error
+    hw.move_stage = lambda *a: (during.append(("move", hw.stage_held)), real_move(*a))[1]
+    hw.expose = lambda *a, **k: (during.append(("expose", hw.stage_held)), real_expose(*a, **k))[1]
+    hw.ask_error = lambda rep: (during.append(("ask", hw.stage_held)), real_ask(rep))[1]
+    if how != "done":
+        hw.fail["expose"] = [RuntimeError("DAQ busy")]
+        hw.error_answers = [how]
+    state = r.run(N_FIXED)
+    assert state == ("failed" if how == "abort" else "done"), (state, r.states)
+    assert all(held for what, held in during if what in ("expose", "ask"))
+    assert ("ask", True) in during or how == "done"
+    ons = [on for on, _ in hw.holds]
+    assert ons and ons == [True, False] * (len(ons) // 2) and not hw.stage_held  # on, off, on, off …
+    first = next(k for k, (what, _) in enumerate(during) if what == "expose")
+    assert during[first - 1] == ("move", True)  # the move to the field's centre
+    moves = [c for c in hw.calls[hw.holds[0][1]:hw.holds[1][1]] if c[0] == "move"]
+    assert len(moves) == (2 if how == "retry" else 1)  # in one field: one hold over both
