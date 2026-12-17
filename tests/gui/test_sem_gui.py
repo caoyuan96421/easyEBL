@@ -595,7 +595,7 @@ def test_analyze_vibration_pattern(qtbot, sem, tmp_path):
     w, eng = sem, sem.engine
     menu = next(a.menu() for a in w.menuBar().actions() if a.text().replace("&", "") == "Tool")
     assert [a.text().replace("&", "") for a in menu.actions()] == ["Analyze vibration pattern…", "Stage analysis…",
-                                                                  "Stage backlash check…"]
+                                                                  "Stage backlash check…", "Stage periodic error…"]
     w.a_vibration.trigger()  # no image yet
     d = w.vibration
     qtbot.waitUntil(lambda: not d.busy, timeout=5000)
