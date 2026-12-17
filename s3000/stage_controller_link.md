@@ -191,8 +191,31 @@ The stage now runs on this link: `FramedLineChannel` (`easyebl/microscope/s3000/
 and unframes the lines and matches answers by letter; the stage has its own `MicroscopeLink`
 (worker, queue, poller, state, Resync, failure log), polls X/Y, Z/T and R back to back also during
 moves, tries a read with no answer again after 10 s (three tries), and sends the start-up settings
-(`10O2 1`, R soft limits ±720°, trackball gain and speed) when it connects.  Checked on COM7 the same
+(`10O2 1`, R soft limits ±720°, T soft limits −0.5° … 60°, T speed 4°/s, trackball gain and speed) when it connects.  Checked on COM7 the same
 day: start-up accepted, a poll round ≈ 0.5 s, live positions during Z / X
 moves, the X approach from below, STOP mid-move in 0.45 s, no late answers.
 
 The capture logs and the test scripts are not kept.
+
+## T would not tilt down (2026-12-15, COM7)
+
+T moved up but every downward target was refused with E1, and R0 on T read `21C` (beyond CCW). It
+looked like a stuck limit switch, but it was T's lower soft limit (I3): the controller held a value
+above 18° (from 23°, even 18° was refused). `21I3 000000` let T step down to 0° normally.
+
+* T's coordinate is signed, like R's: with I3 `FFF91C` (−0.5°), `M0 FFFC8E` took T to −0.25° and it
+  read back `FFFC8E`; setting that I3 at 0.03° gave the event `217` (within CCW limit) at once.
+* easyEBL now sets T's soft limits to −0.5° … 60° (`21I2 033AE0`, `21I3 FFF91C`) at connect.
+* The controller keeps its position counts through a power cycle (all five unchanged).
+* There is no homing command: only C2 renames the present count.
+* In limit mode 1 (`21O2 1`) T once stopped with event `219` (motor error, no encoder return) and
+  the top byte of its count jumped (0x00 → 0x12). After the T cable was reseated, T moved normally,
+  and leaving the CW limit brought the count back to a sane value. Don't use `21O2 1`.
+
+### T stopped part way: overcurrent
+
+With the limits fixed, T often stopped in the middle of a move up: event `218` (overcurrent
+protection), always while slowing down (0 → 55° stopped at 27.7°, the middle; 27.7 → 55° at
+54.3°). The controller's own speed, from the timing, is about 7°/s with a short ramp. With
+`21I1 <speed> <ramp>` (pulses/s, 10 ms units) at 3°/s / 0.5 s and 5°/s / 1 s, 0 ↔ 55° ran clean
+every time. easyEBL sets 4°/s with a 1 s ramp (`21I1 003720 000064`) at connect.

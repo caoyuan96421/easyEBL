@@ -14,7 +14,7 @@ Dense implementation reference for agents answering users' questions. People: st
 
 ## Changes since 0.9.5
 
-- **Beam calibration focus**: prompt 1 by hand; the iteration at the chips' WD by auto focus + auto stigmation near the present settings (`auto_focus`, default on, also for older files). It no longer fails after *Focus tries*: the user is asked. Default scan speed `Fast 2`. A. F. / A. Stig are free during the focus prompt and plot the sharpness. See [Focus by hand](#focus-by-hand).
+- **Beam calibration focus**: the first focus by auto focus (±1 mm) + auto stigmation; the iteration at the chips' WD by auto focus (±0.3 mm), with auto stigmation only when > 10 % less sharp than the first; by hand when they fail (`auto_focus`, default on, also for older files). It no longer fails after *Focus tries*: the user is asked. Default scan speed `Fast 2`. A. F. / A. Stig are free during the focus prompt and plot the sharpness. See [Focus by hand](#focus-by-hand).
 - **Working distance and accelerating voltage**: the WD ↔ focus conversion now uses the voltage (before: right at 30 kV only; a WD of 10 mm at 20 kV was shown as 18 mm). See [Focus and working distance](#focus-and-working-distance-s3000focus_wdpy). **Chip focus values (WD) and the calibration sample's focus recorded below 30 kV by an older version are wrong: focus and *Set* them again.**
 
 ## Changes since `d706144`, in 0.9.5
@@ -24,7 +24,7 @@ The sections below describe `d706144`. Newer than that:
 - **Beam delay** (*Calibration → Beam delay…*, `litho/beamdelay.py`): `litho.json:beam_delay_measured`; schedule settings `beam_delay` and `image_lag` = `off` / `calibrated` (default) / `typed`, with `beam_delay_us` / `image_lag_us`. Exposures: the blanker is sent later by whole samples; each line gets a blanked run-in (3 delays, out of the settle) and run-out (1 delay, out of the hold), shortened at the DAC range. `blanker_delay_s` is now `beam_delay_s`. Never calibrated: nothing is corrected and the log warns.
 - **Magnification**: read from the SEM before every step, field and marking and right before the beam writes; set back with a log warning when it changed. A measurement during which it changed is refused, markers are asked for again.
 - **Focus on the calibration sample**: the WD and Z are noted while the stage is within 3 mm of it (`litho.json:grid_focus`); a measured beam calibration starts at that WD, corrected for Z.
-- **Center with stage / beam** (SEM): refused when the magnification, scan rotation or stage (> 1.5 µm) changed since the last completed scan. Uses the field size at or closest to the magnification.
+- **Center with stage / beam** (SEM): read the magnification, scan rotation and stage X / Y, then always move; the clicked point is scaled by field now / field of the clicked image (its label lags after a change on the SEM). Refused only when the reading fails. The stage move uses the field size at or closest to the magnification.
 - **Garbage collection** runs on the Qt main thread only (`gui/maingc.py`): on a worker it could freeze the program.
 - **S-3000 simulator**: the stage never stops farther from its target than it started.
 
@@ -114,12 +114,12 @@ Scope: `easyebl/litho/**`. `file.py:symbol` is relative to `easyebl/litho/`; `mo
 | `demo.py` | `python -m easyebl.litho.demo [folder]` → `multifield_demo.gds`, `multifield_demo.ebls.json`, `dummy_demo.ebls.json` (default `examples/litho`) |
 | `module/window.py` | `LithoWindow`: menus, run control, runner events, background GDS reading |
 | `module/tabs.py` | `ScheduleTab` (tree, run buttons), `OpEditor`, `ChipEditor`, `PositionsHub` |
-| `module/dialogs.py` | `FieldSizesDialog`, `FieldCalSetupDialog`, `StageAxesDialog` (Stage settings), `MoveFieldsDialog` (Move pattern), `MoveStageDialog`, `SampleStagesDialog`, `BeamDistortionDialog`, `CurrentMapDialog` |
+| `module/dialogs.py` | `FieldSizesDialog`, `BeamCalSettingsDialog`, `FieldCalSettingsDialog`, `StageAxesDialog` (Stage settings), `MoveFieldsDialog` (Move pattern), `MoveStageDialog`, `SampleStagesDialog`, `BeamDistortionDialog`, `CurrentMapDialog` |
 | `module/hardware.py` | `BackendHardware` (real hardware glue), `GuiBridge` (runner thread → GUI thread), `FocusPrompt` |
 | `module/view.py`, `module/raster.py`, `module/simulate.py` | Stage plot, marker snapping, Show dots; numpy frame buffer; Simulate write (all display only) |
 | `module/beamcal_window.py`, `module/fieldcal_window.py` | Calibration progress / result windows (Accept, Use anyway, Discard, Abort) |
 
-Structure: `Schedule` → `[FieldSetting]` → 3 fixed steps (`FIXED_STEPS`: ColumnSetting, BeamCalibrationStep, BeamCurrentStep) + `[Chip]` → `[Exposure]`. `operations` = per Field setting its 3 steps, then its Exposures chip by chip. The first Exposure of the first Field setting is therefore **step 4** in messages, but number **1** in the tree (the tree numbers Exposures only).
+Structure: `Schedule` → `[FieldSetting]` → 4 fixed steps (`FIXED_STEPS`: ColumnSetting, BeamCalibrationStep, FieldCalibrationStep, BeamCurrentStep) + `[Chip]` → `[Exposure]`. `operations` = per Field setting its 4 steps, then its Exposures chip by chip. The first Exposure of the first Field setting is therefore **step 5** in messages, but number **1** in the tree (the tree numbers Exposures only).
 
 ### Coordinate chain
 
@@ -138,7 +138,7 @@ Matrices and formulas (column vectors):
 - Stage mirror `M = diag(±1, ±1)` (`StageAxes.matrix`, −1 = mirrored). `S3000_AXES`: mirror X **on**, mirror Y off → `M = diag(−1, 1)`. Set in Hardware → Configure… → Devices → Microscope; not in litho.json or the schedule; read when the Lithography window is built (reopen it after a change).
 - Chip map `scs = G(ccs) = A_g·ccs + t_g` (`ChipTransform`). Nominal (`Chip.nominal`): `A_g = R(rotation)·Shear·Scale·M`, `t_g = origin`. Typed rotation positive = counter-clockwise. Displayed values are of `A_g·M` (`ChipTransform.correction`).
 - Field target `s_f = G(c_f)`; `ŝ` = position the move ended at (else a fresh read).
-- Stage → beam `B` (`stage_rotation`): measured `B_meas` → polar decomposition of `B_meas·M` → rotation `R` only → `B = R·M`. Scale and shear of the field calibration are dropped; a map mirrored against `M` is forced to the nearest proper rotation. Nominal `B = M`.
+- Stage → beam `B` (`stage_rotation`): measured `B_meas`, `C = B_meas·M` → rotation `R` by `atan2(C₁₀, C₁₁)`: the scan's X direction on the stage, which `L` (upper triangular) defines as BCS x → `B = R·M`. Not the nearest rotation (polar): that takes half of any shear error of `L`. Scale and shear of the field calibration are dropped; a map mirrored against `M` is forced to the nearest proper rotation. Nominal `B = M`.
 - Field map (`FieldMap.make`): `bcs = B·(A_g·fcs + G(c_f) − ŝ + δ_f)`; `linear = B·A_g`, `shift = B·(G(c_f) − ŝ + δ_f)`; `δ_f` = Local marker shift in SCS (0 without one). The landing error `G(c_f) − ŝ` is always corrected by deflection.
 - Beam calibration: `bcs = D(L·xcs)`, `L = [[sx, shear], [0, sy]]`, `D(q) = q + Q(q) + C(q)`.
   - `C(z) = c1·z·|z|² + c2·z̄·|z|² + c3·z³ + c4·z̄³`, `z = x + iy`; `cubic = (Re c1, Im c1, Re c2, Im c2, Re c3, Im c3, Re c4, Im c4)`, 1/µm². `Re c1 = k`: pincushion (+) / barrel (−); `Im c1` spiral; `c2`, `c3` 2-fold; `c4` 4-fold.
@@ -175,7 +175,7 @@ Entry: `LithoWindow.run(start, confirm, stop)` on the GUI thread → thread `lit
 GUI checks before the thread starts, in this order:
 
 1. `Schedule.run_start(start)`: one of a Field setting's 3 steps → its first step; an Exposure → itself.
-2. `_confirm_column`: magnification differs or |Z − Z_cal| > 1 µm → box "The run sets field size …: … then asks you to focus by hand.  Run?"; No → log `run cancelled: field size {name} not set`.
+2. `_confirm_column`: magnification differs or |Z − Z_cal| > 1 µm → box "The run sets field size …: … then focuses and stigmates on the calibration sample (you are asked if that fails).  Run?" (`auto_focus` off: `then asks you to focus by hand.`; nothing about the focus when the step does not measure); No → log `run cancelled: field size {name} not set`.
 3. `run_problems`: any blocking reason → log `cannot run from step {n}: {why}`, box "Cannot run from step {n}:".
 4. `validate`: warnings → box "{n} warning(s): … Run anyway?" (first 15 listed).
 
@@ -205,13 +205,29 @@ Per step: pause / abort check → disabled Exposure: state `skipped` ("disabled"
 | `measure` (default) | Measure | below |
 
 1. Stage to the Calibration sample X/Y at `Z_cal`.
-2. Focus by hand at ×`focus_magnification` (10000); back to the step's magnification; WD read back = WD0.
+2. Focus at ×`focus_magnification` (10000): `_first_focus`, automatic or by hand (see *Focus by hand*); back to the step's magnification; WD read back = WD0.
 3. Target `T` = mean over the Field setting's chips (≥ 1 enabled Exposure, usable height) of each chip's mean recorded WD. None → calibrated at WD0, Z_cal.
 4. |T − WD0| ≥ tolerance → Z iteration (see *Focus by hand*).
 5. Full-field grid image, fit, review window.
 6. Stage back to `Z_cal` when Z was moved; WD set to `T`. The result replaces the stored one of the same condition and is saved at once.
 
-#### Step 3: Beam current (`_beam_current`)
+#### Step 3: Field calibration (`_field_calibrate`)
+
+| Mode (`FIELDCAL_MODES`) | Label | Action |
+|---|---|---|
+| `off` | Off (no rotation) | rotation 0 (the stage mirror only) in force for this run, nothing stored |
+| `stored` (schedules without the step) | Use stored | the one of the field size's name and magnification; none: the plan refuses the Exposures |
+| `measure` (a new Field setting in the program) | Measure | below |
+
+1. Stage to `fieldcal_config.position` X/Y at `Z_cal`; the WD to where that position was in focus last (`litho.json:position_focus`, for the calibration sample `grid_focus`).
+2. Faraday cup only (`_beside_cup`): a full-field image of 512 px, the hole's centre (`find_cup_centre`, else clicked) and radius (`cup_radius`). Hole centre nearer to the field centre than radius + half diagonal of the view at `focus_magnification` + margin (largest of 5 µm, 2 pixels, 10 % of the radius) → the stage moves it out that far; another image checks it (`clear_of_cup`), corrected once. Not clear, or no edge found → every focus by hand.
+3. Focus and Z iteration as for the beam calibration (`_focus_pass`), same target `T`.
+4. Stage to the position (the hole at the field's centre) at that Z; the images, the fit, the review window. Warning when the beam calibration in force is from a WD more than 0.1 mm away.
+5. Stage back to `Z_cal`, WD set to `T`. The result replaces the field size's stored one and is saved at once.
+
+A failure asks Retry / *Use the stored field calibration and continue* (Z back to `Z_cal`; only when one is stored) / Abort. Discard of a good one aborts the run.
+
+#### Step 4: Beam current (`_beam_current`)
 
 See *Beam current and map*. Z is not moved.
 
@@ -223,9 +239,9 @@ See *Beam current and map*. Z is not moved.
 4. Rate and settings; dwell, samples, point step logged; step-off warning; current-map note.
 5. Fields in order (see *Writing orders*). Per field:
    1. pause / abort check, link check;
-   2. stage X/Y → `G(c_f)`, position checked, WD set;
+   2. stage X/Y → `G(c_f)`, position checked, WD set; the X/Y motors stay on (`hw.hold_stage(True)`) until the field is done, skipped, ignored or aborted – also during prompts and Retry;
    3. Global Align when this is the Global Align field → new chip map `G`, used from here on;
-   4. Local marker when assigned → `δ_f = measured − G(marker)`;
+   4. Local marker when assigned → `δ_f = measured − G(marker)`, for this field only;
    5. pattern built (same-field arrays clipped); every vertex checked against ±field/2 (`check_field`);
    6. compiled (before the DAQ is reserved), then streamed under an exclusive DAQ lease with the SEM on external scan; background microscope reads held.
 
@@ -244,37 +260,41 @@ Stage move checks (`ScheduleRunner.move_stage`):
 | X, Y after the move (each axis) | ≤ `stage_tolerance_um` (default **1.0** µm; Stage → Stage settings…) |
 | Z after the move | ≤ max(tolerance, 1 µm) |
 
-`easyebl/microscope/stage.py:StageControl` itself waits until X/Y/Z read within 1 µm of the setpoint, at most 30 s. `BackendHardware.stage_z` returns the microscope module's last reading, not a fresh one.
+A move that fails, or ends beyond these X / Y / Z limits, first asks in the *Stage moving* dialog (`StageMoveDialog`): **Retry** (`StageControl.retry`: the same targets; a relative move to where it was to end) or **Abort**. Only Abort hands the error to the step, which then asks by itself (its own Retry / …). Not asked: STOP, a refused target, an aborted run. The failures and answers are in the run's log. After the step's stage moves during *Focus at the chips' WD*, back to Z_cal and back to the cup, the step's Retry repeats that move only.
+
+`easyebl/microscope/stage.py:StageControl` itself waits until X/Y/Z read within 1 µm of the setpoint and steady, at most 30 s. `BackendHardware.stage_z` returns the microscope module's last reading, not a fresh one.
 
 ### Focus by hand
 
-Symbols: `ScheduleRunner._ask_focus`, `_manual_focus`, `_focus_at_target`, `focus_tolerance_mm`; `module/hardware.py:FocusPrompt`.
+Symbols: `ScheduleRunner._ask_focus`, `_auto_focus`, `_first_focus`, `_focus_at_target`, `focus_tolerance_mm`; `module/hardware.py:FocusPrompt`.
 
 - Window title *Lithography: focus and stigmate*; not modal, stays on top; Continue / Abort; Esc or closing = Abort → run aborted, "focus cancelled". The SEM window scans the full field live meanwhile; the scan is stopped after the answer.
+- The prompts show only when the automatic focus fails or `auto_focus` is off.
 - Prompt 1: `Step {n}: focus and stigmate on the calibration grid ({name}, ×10,000) – then Continue.` `Do not move the stage Z: the chip heights are WDs at this Z.`
 - Prompt 2 (iteration): `Step {n}: focus and stigmate on the calibration grid again ({name}, Z {z} µm, try {k}) – the focus is at the chips' WD {T} mm and should be close – then Continue.` `Do not move the stage Z.`
 - Z off Z_cal before prompt 1 → moved back + notice. Z moved during a prompt by > max(tolerance, 1 µm) → moved back, focus discarded, asked again: `The stage Z had moved to {a} µm: it is back at {b} µm and that focus is discarded – focus and stigmate again.` After `Z_NUDGE_TRIES = 3` prompts in a row the step fails.
 - WD after the focus must be 4–60 mm; rounded to 4 decimals (mm).
 - Iteration: `Z1 = Z_cal + (T − WD0)·1000`; for k = 1 … `focus_iterations` (6): move Z, set WD = T, focus → WD_k; |T − WD_k| < tol → done; else `Z += (T − WD_k)·1000`. Round `focus_iterations` + 1 is by hand, the prompt starting `The focus did not reach the chips' WD {T} mm within {N} tries (last …, tolerance …).  Continue goes on trying from this focus.`; then up to N more, and so on. Fails only when Z has moved more than *Largest Z move* from Z1 (`does the focus follow the stage Z?`).
-- `auto_focus` (default true): the rounds' focus by `LithoHardware.focus_near` → `AutoTuner.run_near` at ×`focus_magnification` over the full field. Not ok or an exception → log `WARNING auto focus / stigmation failed ({why}): asking for a focus by hand`, the prompt starting `Auto focus / stigmation failed: {why}.` The next round is automatic again. Its window's *Focus by hand* (Esc) cancels it, with the same effect; Abort cancels it and ends the run.
+- `auto_focus` (default true): the first focus by `LithoHardware.focus_far` → `AutoTuner.run_far`, the rounds' by `focus_near` → `AutoTuner.run_near`, at ×`focus_magnification` over the full field. The first one's best sharpness (`AutoTuneResult.sharpness`) is kept (`ScheduleRunner._sharpest`) and passed to `run_near` as *reference*; a focus by hand clears it, and the next automatic focus sets it. Not ok or an exception → log `WARNING auto focus / stigmation failed ({why}): asking for a focus by hand` (rounds: `auto focus failed`), the prompt starting `Auto focus / stigmation failed: {why}.` (`Auto focus failed: …`). The next round is automatic again. Its window's *Focus by hand* (Esc) cancels it, with the same effect; Abort cancels it and ends the run.
 - `tol = max(FOCUS_TOL_FINE_STEPS (4) × fine-focus step, depth of focus / 4)`, at least `FOCUS_TOL_DEFAULT_MM = 0.002` mm (2 µm). It is larger at a long WD and at a low voltage (4 fine steps at WD 11: 0.9 µm at 30 kV, 2.2 µm at 5 kV).
 - The iteration's Z moves obey *Largest Z move*: a chip WD > 2 mm from the grid's WD0 fails with "Z would move by …" at the default limit.
 
 ### Beam calibration: algorithm and acceptance
 
-`BeamCalConfig` (editor label):
+`BeamCalConfig`, one per field size (`FieldSize.beamcal_config`; *Field sizes… → Beam calibration setting…*; label):
 
 | Key | Default | Label, GUI range |
 |---|---|---|
 | `pixels` | 5000 | Image, 200–20000 px across |
+| `image_fraction` | 1.0 | Image width, 20–100 % of the field: the middle imaged, for a grid smaller than the field; the fit is extrapolated outside |
 | `pitch_um` | 1.0 | Grid pitch |
 | `frames` | 1 | Frames averaged, 1–64 |
 | `max_rms_um` | 0.05 | Refuse a fit worse than (nm) |
 | `filter_periods` | 3.0 | Low-pass (σ in periods) |
 | `speed` | "Fast 2" | Scan speed: Fast 1 / Fast 2 / Slow 1 / Slow 2 / Slow 3 = 1 / 2 / 5 / 10 / 20 µs per pixel |
-| `focus_magnification` | 10000 | Focus by hand at |
+| `focus_magnification` | 10000 | Focus at |
 | `focus_iterations` | 6 | Focus tries at the chips' WD, 1–20 |
-| `auto_focus` | true | Use autofocus and auto stigmation |
+| `auto_focus` | true | Use autofocus and auto stigmation (for *Save and measure*; a schedule's step has its own) |
 | `skip_left_um` | 20.0 | Skip the left edge |
 | `position` | "" | ignored by a run (the calibration sample is found by its role) |
 
@@ -310,9 +330,11 @@ Closing the window = Discard.
 | `the fit did not converge` | with result (Use anyway offered) |
 | `the grid does not fit well (rms {a} nm > {b} nm)` | vibration, drift, charging, low contrast; with result |
 
+*Save and measure* (`LithoWindow.run_beam_calibration` → `ScheduleRunner.run_beam_calibration`): the first two steps of a schedule of that field size, with the target WD = its nominal WD (`nominal_wd`) instead of the chips'; a failure offers no *Use Off*; parked at the Faraday cup at the end. The open schedule's settings (largest Z move, image lag) apply.
+
 ### Field calibration: algorithm and acceptance
 
-Started only by *Calibration → Field calibration…*, for the **selected** Field setting's field size (`ScheduleRunner.field_calibrate`). Sets the column first (magnification, scan rotation, Z_cal, WD rule), then goes to the chosen stage position at Z_cal. One result per field size name in litho.json, valid for that name and magnification. The scan rotation is **not** part of the condition (known bug 10).
+Measured by a Field setting's Field calibration step (above), or by *Calibration → Field sizes… → Field calibration setting… → Save and measure* for the field size **selected there** (`ScheduleRunner.run_field_calibration`): the Field setting's steps 1 and 3, with the target WD = its nominal WD instead of the chips'; a failure offers no stored one; parked at the Faraday cup at the end. Settings: `FieldSize.fieldcal_config`. One result per field size name in litho.json, valid for that name and magnification. The scan rotation is **not** part of the condition (known bug 10).
 
 | `FieldCalConfig` key | Default | Label |
 |---|---|---|
@@ -327,10 +349,13 @@ Started only by *Calibration → Field calibration…*, for the **selected** Fie
 | `denoise_px` | 2.5 | De-noise (σ px) |
 | `background_fraction` | 0.125 | Flatten (background) |
 | `whitening` | 0.5 | Whitening (1 = pure phase correlation) |
+| `focus_magnification` | 10000 | Focus at |
+| `focus_iterations` | 6 | Focus tries at the chips' WD |
+| `auto_focus` | on | Use autofocus and auto stigmation (outside a schedule; a schedule has its own) |
 
 - Reference image at shift (0, 0) first; stage re-read before every image; stage returned to the position at the end, also on failure.
-- De-noised and flattened, matched by partially whitened phase correlation, sub-pixel by a 20× upsampled DFT. Each image is tried for all 4 mirrorings; the best peak-to-sidelobe ratio wins. Below `WEAK_MATCH_PSR = 6.0` = "low" (display only).
-- Image shifts converted to BCS by `L` of the field size's stored beam calibration; none → log `field calibration: no beam calibration for {cond} – measured with the nominal beam`.
+- De-noised and flattened, matched by partially whitened phase correlation, sub-pixel by a 100× upsampled DFT (`SUBPIXEL`). Each image is tried for all 4 mirrorings; the best peak-to-sidelobe ratio wins. Below `WEAK_MATCH_PSR = 6.0` = "low" (display only).
+- Before matching every image is mapped through the **whole** stored beam calibration (`rectify`: scale, shear, second- and third-order distortion) onto square pixels of true µm, cut to the largest rectangle scanned; the shifts are then BCS; none → log `step {n}: WARNING no beam calibration for {cond} – the field calibration is measured with the nominal beam`.
 - Fit `shift = −B·Δs + drift`; the worst image dropped while its residual > max(3 × robust spread, 0.5 px), keeping ≥ 5 images.
 - Accepted when `rms ≤ max_residual_px`; else "REFUSED", Use anyway / Discard. Discard of a good one: state aborted, "field calibration discarded", the previous one stays in force.
 - Only the rotation is used. Scale and stretch in the result are diagnostics (stage encoder against the grid).
@@ -367,12 +392,14 @@ Cup detection (`find_cup_centre`): σ 1.5 px smoothing; thresholds at 15 / 30 / 
 
 Map (`_map_current`): the stage moves the cup to nx × ny points (`map_n` 4 × 4; GUI 2–20) over `map_extent` 0.8 of the field, top row first: `s = s0 + B⁻¹·(centre − t)`; a full-field image of `map_pixels` 512 finds it at each (else a click). Ratio = I / I_centre; the centre reading is an extra point (nx·ny + 1 points). Saved per field size in litho.json at once.
 
+Saved map (`_scale_saved_map`): the current `I_m` read with the cup found at (x, y) gives the reference `I_centre = I_m / ratio(x, y)` (`CurrentMap.reference_from`), so the map equals `I_m` at the cup, wherever it is in the field. The log shows both. Cup outside the map's points: the nearest point's ratio, with a WARNING. `measured_pa` is then the reference; the Beam monitor shows `I_m`. A typed value is taken as the reference.
+
 Correction (`CurrentMap.correct_samples`): per point, at its XCS position, after quantisation: `n' = max(1, round(n · I_centre / I(x, y)))`. Linear interpolation (Delaunay) between points, nearest outside. Point step and positions unchanged; fewer than 5 samples accepted.
 
 | Failure of | Choices |
 |---|---|
 | the centre measurement | Retry / `Use the typed value ({x} pA) and continue` (only with a typed value > 0) / Abort the run |
-| the map | Retry / `Use the centre current without a map and continue` / Abort the run |
+| a map point | Retry (that point; the others are kept) / `Use the centre current without a map and continue` / Abort the run |
 
 Picoammeter messages: `no picoammeter (Hardware → Hardware…: Picoammeter)`; `the picoammeter is not connected: {why}`; `no DAQ handle to park the beam with`; `no beam current reading ({why})`; `the picoammeter reads no beam current in the Faraday cup`; `map point {k}: the picoammeter reads no beam current in the Faraday cup at (…) µm`.
 
@@ -412,7 +439,7 @@ Between runs: blanked lead at the old point → jump → blanked settle at the n
 - Dose per layer over the **whole file**: every shape of the layer has datatype 0 → factor 1; any other datatype present → every shape factor = datatype / 1000, datatype 0 → factor 0 (not written, warning). One stray non-zero datatype re-interprets the whole layer.
 - `layers`: null = all; else layer numbers and / or [layer, datatype]. Editor syntax `1/0, 2`; bad input: `layers: e.g. 1/0, 2 (layer/datatype, or a layer number)`.
 - Fields (`find_fields`, source `auto`): a single (or named) top cell with references → one field per reference placement, array elements included, named `{cell} #{k}`; shapes drawn directly in that top cell are **not written** (gray on the plot). Otherwise every top cell is one field. Cells empty on the selected layers are dropped.
-- Field centre = bounding-box centre of the cell's *selected layers*, or the cell's origin (`cell_origin`). Changing the layers can move the centre.
+- Field centre (`field_placement`): `lower_left` (default; *Cell center, all layers (BEAMER export)*) = placement · middle of the cell's bounding box over *all* its layers (`PatternLibrary.cell_bbox`), so not half the cell's size from its origin when the shapes start off the origin (a partly filled BEAMER field), and the same for every choice of layers; `centre` = the cell's origin; `bbox` = bounding-box centre of the cell's *selected layers* (changing the layers can move it). Files without the key: `cell_origin` true → `centre`, else `bbox`.
 - No fracturing: a cell larger than the field → "pattern outside the field of view".
 - Array: copy (i, j) at (i·dx, j·dy), dose factor `1 + (j·nx + i)·Δ`, X fastest; `array_centered` shifts all by −(n − 1)·pitch / 2. `array_same_field` true: all copies in the original field, shapes **clipped without a warning** at ±(field/2 − 0.001 µm) in XCS (`CLIP_MARGIN_UM`); false: one field per copy, `{field} [i,j]`.
 
@@ -468,10 +495,13 @@ Picking in the SEM window (`BackendHardware.measure_marks`): the scan is centred
 
 ### Errors during a run: choices
 
+Every question of a run (this box, *Global Align*, *Pattern outside the field*) and Run's own confirmations: not modal, on top of all windows (`module/hardware.py:show_prompt`); a run's question also brings the Lithography tab forward (`show_litho`). The stage moved > 1 µm while *Global Align* asks → `the stage was moved during Global Align: …`, Retry does the field again. The schedule changed while Run asks → not run, `press Run again`. Still modal: the *Stage moving* and calculation windows, file dialogs, the settings dialogs and the delete / unsaved-changes questions.
+
 Box title *Lithography – error during the run*. Log: `step {n}[, field {f} ({k}/{N})]: ERROR {Type}: {msg} – waiting for you (Retry / Ignore / Abort)`, then `…: retry` / `ignore` / `fallback` / `abort`.
 
 | Button | Effect |
 |---|---|
+| Resume from the break point | only after `StreamUnderflowError` in a field: the rest of it (see below); the default button then |
 | Retry | the step again; in an Exposure only the field that failed |
 | Reconnect and retry | a microscope link is down: reconnects (nothing resent), reads X, Y, Z back, then retries |
 | Ignore and continue | step / field marked failed; the run goes on and ends `done ({n} error(s) ignored)` |
@@ -488,9 +518,16 @@ Box title *Lithography – error during the run*. Log: `step {n}[, field {f} ({k
 
 - Esc / closing the box = Abort (parking: Ignore). The run's Abort button answers it too.
 - Error after compiling, i.e. from reserving the DAQ on: the box adds `PART OF THIS FIELD MAY BE ALREADY WRITTEN (the error came while writing): Retry writes all of it again (that part twice); Ignore leaves the rest of it unwritten.` and the default button is Abort.
+- **Resume** (`ScheduleRunner._expose`, `BackendHardware.resume_exposure`): the same compiled job from the first sample not played. Before it, blanked: 1 ms hold a little way back on the path, then that path followed (1 ms, at least 4 beam delays), so settling and beam delay are as in an uninterrupted field. It can be resumed again if it runs dry again.
+- Resume is refused (`the stage is at (…) µm now, the field was written at (…) µm: not resumed, …`, then Retry / Ignore / Abort) when the stage moved more than 1 µm meanwhile.
+- The break point comes from the DAQ's count of generated samples. Count not readable: after −200290 (buffer empty) everything queued counts as played; after another code the last polled count is used and the box says how many ms more may be written.
+- A resumed field can have one overdosed spot: where the beam stood, if it was on, from the stop until the error was noticed.
 - *Ignore* at the Global Align field: the later fields are written with the previous (nominal) chip map and that field is missing.
 - *Ignore* at Beam current: the following Exposures fail with "no beam current: …".
-- Pattern outside the field is not an error box: `on_out_of_field` = skip / abort, or ask: `… Skip this field and continue? (No aborts the schedule.)`.
+- Pattern outside the field is not an error box: `on_out_of_field` = skip / abort, or ask, box *Pattern outside the field*: Retry (move the stage) / Skip this field / Abort the run. Its vertices outside are red dots in the Litho view (at most 5000 per field), until the field fits, the next run or another schedule.
+- **Retry** there (`ScheduleRunner._refield`, `_out_of_field`): the stage goes to G(c_f) + δ_f, so the beam shift is zero; with less than 5 µm of room left so, the pattern's bounding box is centred instead. Then the field's markers again: Global Align from the start (every marker, two passes or more; the map before is only the first prediction, the result is a new fit) or the Local marker (predicted with its offset). Then checked again, and asked again if still outside.
+- Retry is disabled when the pattern is too large even centred, or a marker would then be outside the field. Without markers on the field, only the stage moves (the position relies on it).
+- Progressive prediction: the third marker is predicted from two with the stretch and shear of the map held before kept (`fit_chip(base=…)`).
 
 States: pending, running ▶, waiting ⚠, done ✓, skipped –, failed ✗, aborted ■.
 
@@ -498,6 +535,8 @@ States: pending, running ▶, waiting ⚠, done ✓, skipped –, failed ✗, ab
 
 - **Pause** (`ScheduleRunner._check`) holds at the next checkpoint: before a step, before each **field**, before compiling and while compiling, after marker picks, between beam-current / map points, between field-calibration images, during the grid fit. A field already streaming is finished first. Releasing the button continues.
 - **Abort**: sets the flag, releases every wait for the user, stops the DAQ stream (the HAL blanks and parks the beam), stops a stage move. No parking. Accepted calibrations and alignments are kept.
+- Status bar while a field is written (`LithoWindow._stream_tick`, every 200 ms): `Filling 5.0 / 10 s` (before the beam starts), `Buffer 9.9 / 10 s`, `Last 3.2 / 10 s` (all queued: it only runs empty). Amber below 50 %, red below 20 %, not for *Last*.
+- Each run's messages are saved in `litho logs\litho_<date>_<time>.log` next to `litho.json` (the last 200).
 - Which fields were written is not remembered: starting again at the Exposure writes all its fields again.
 - Closing the window while running: "A schedule is running. Abort it and close?".
 
@@ -542,6 +581,7 @@ Top level:
 | `order` | str | "least_travel" | unused |
 | `on_out_of_field` | "ask" / "skip" / "abort" | "ask" | Pattern outside the FoV |
 | `max_z_change_um` | float | 2000.0 | Largest Z move |
+| `periodic_correction` | bool | true | Use periodic error correction for XY stage |
 
 Field setting: `{"column": {…}, "beam_calibration": {…}, "beam_current": {…}, "chips": […]}`. Every step object also has `type`, `label` (str, ""), `enabled` (bool, true; forced true for the 3 fixed steps).
 
@@ -558,7 +598,8 @@ Field setting: `{"column": {…}, "beam_calibration": {…}, "beam_current": {�
 | Key | Type | Default |
 |---|---|---|
 | `mode` | "off" / "measure" / "stored" | "measure" |
-| `config` | object (`BeamCalConfig`, table above) | defaults |
+| `auto_focus` | bool | true; overrides the field size's in a run |
+| `config` | older files: only its `auto_focus` is taken (the rest per field size, litho.json) | – |
 
 `beam_current` (`"type": "beam_current"`):
 
@@ -597,7 +638,7 @@ Exposure (`"type": "exposure"`):
 | `top` | str | "" | "" = the only top cell |
 | `layers` | null / [int or [int, int]] | null | null = all |
 | `offset` | [x, y] µm | [0, 0] | GDS origin in CCS |
-| `cell_origin` | bool | false | field centre = cell origin |
+| `field_placement` | str | "lower_left" | `lower_left`, `centre`, `bbox` (a file without it: `bbox`, or `centre` with `cell_origin` true) |
 | `dose_uC_cm2` | float > 0 | 300.0 | |
 | `step_nm` | float > 0 | 20.0 | nominal |
 | `order` | str | "serpentine" | `ORDERS` |
@@ -625,9 +666,9 @@ Older files that also say version 7 but have `reuse` (beam calibration) and `ski
 | `stage_positions` | [{`name`, `x`, `y`, `role`}] SCS µm | Calibration sample (`calibration`, 0, 0); Faraday cup (`faraday`, 0, 0); Stage center (`centre`, 60000, 25000); the user's: role "" |
 | `stage_tolerance_um` | float | 1.0 |
 | `beamcals` | [BeamCalibration] | []; one per field size + magnification |
-| `field_sizes` | [{`name`, `magnification`, `wd_mm`, `rotation_deg`}] | 100 / 250 / 500 µm |
+| `field_sizes` | [{`name`, `magnification`, `wd_mm`, `rotation_deg`, `beamcal_config`, `fieldcal_config`}] | 100 / 250 / 500 µm; the two configs: tables above |
 | `fieldcals` | {field size name: FieldCalResult} | {} |
-| `fieldcal_config` | FieldCalConfig | table above |
+| `fieldcal_config` | older files only: what every field size without its own starts with | – |
 | `current_maps` | {field size name: {`points_um`, `percent`, `reference_pa`, `field_um`, `measured`}} | {} (`ratio` also read) |
 | `last_dir` | str | "" |
 | `sample_stages` | {name: diameter mm} | 15mm Hitachi mount 15, 40mm Hitachi mount 40, 150mm Wafer mount 150 (display only) |
@@ -639,6 +680,7 @@ Older files that also say version 7 but have `reuse` (beam calibration) and `ski
 - FieldCalResult: `stage_to_beam` [2 × 2], `condition`, `field_um`, `position`, `residual_um`, `n_images`, `timestamp`, `shifts`, `predicted`, `quality`, `rejected`, `drift`, `pixel_um`, `problem`, `beamcal_id`, `typed`.
 - `condition`: `magnification`, `preset`, `wd_mm`, `field_size`; matched by magnification and field size only.
 - Field sizes…: NaN = none; typing a value stores a *typed* calibration; sx, sy, shear go together. Renaming keeps the calibrations; changing the **magnification** leaves them without effect (they match by it).
+- Field sizes… is not modal: measuring stores its table first (`_calibrate_row`), then it is locked (`set_running`) and shows the result (`set_stored`; cells edited keep their text).
 - Field sizes… errors: `Row {n}: ×{m} is not a magnification the SEM accepts`; `Row {n}: a name, a whole magnification, a WD in mm and a scan rotation in degrees`; `Row {n}: the nominal WD must be 4–60 mm (got {x})`; `Row {n}: the scan rotation is whole degrees −180 … 359 (got {x})`; `Row {n}: type the beam sx, sy and shear together (or NaN in all three)`; `Row {n}: the beam sx and sy are above 0`; `Two field sizes have the same name`.
 
 ### Validation messages
@@ -649,7 +691,7 @@ Blocking (`LithoWindow.run_problems`):
 
 | Message | Cause / fix |
 |---|---|
-| `no field calibration for field size {fs}: measure it (Calibration → Field calibration…) or type its rotation (Field sizes…)` | none for this name and magnification; 0 may be typed |
+| `no field calibration for field size {fs}: measure it (its Field setting's Field calibration, or Calibration → Field sizes…) or type its rotation there` | none for this name and magnification; 0 may be typed |
 | `no beam calibration for {cond}: set its Field setting's Beam calibration to Measure (or Off), or type one (Field sizes…)` | |
 | `no beam calibration stored for field size {fs}: measure one (Beam calibration: Measure) or type it (Field sizes…)` | mode *Use stored*, nothing stored |
 | `no beam calibration for {cond}: run its Field setting first` | run from an Exposure, nothing stored |
@@ -739,7 +781,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | `step {n}: stage Z {a} → {b} µm (field size {fs})` | |
 | `step {n}: WD {a} → {b} mm (more than 2 mm from field size {fs}'s nominal WD)` | |
 | `step {n}: field size {fs} (×{m}), Z {z} µm, WD {w} mm` | column set |
-| `step {n}: ×10000 on '{name}': focus and stigmate by hand` | |
+| `step {n}: ×10000 on '{name}': auto focus and stigmation` (by hand: `…: focus and stigmate by hand`) | |
 | `step {n}: the grid in focus at WD {w} mm` | WD0 |
 | `step {n}: the grid in focus at WD {w} mm, within 2.00 µm of the chips' WD {T} mm: calibrated at Z_cal` | no Z iteration |
 | `step {n}: try {k}: Z {z} µm, in focus at WD {w} mm ({d} µm from {T} mm)` | iteration |
@@ -795,9 +837,9 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 |---|---|
 | Schedule | New Ctrl+N; Open… Ctrl+O; Save Ctrl+S; Save as… (platform shortcut); Validate F7; Run F5; Run from the selected step Shift+F5; Pause after this step; Abort; Reset the alignment of all chips |
 | Step | Add Exposure Ctrl+E; Add Exposure of a GDS file… Ctrl+I; Add Chip; Add Field setting; Duplicate Ctrl+D; Delete; Move up Ctrl+Up; Move down Ctrl+Down; Move pattern… Ctrl+M |
-| Calibration | Run the selected Field setting's steps only Ctrl+K; Field calibration…; Field sizes…; Forget the beam calibration of this field size; Forget the field calibration of this field size |
+| Calibration | Run the selected Field setting's steps only Ctrl+K; Field sizes… (with Field calibration setting…, Field calibration result…, Beam calibration setting…); Forget the beam calibration of this field size; Forget the field calibration of this field size |
 | View | Zoom to all Ctrl+0; Zoom to the selected step Ctrl+9; Show as the SEM image (flip mirrored stage axes) |
-| Stage | Move stage…; Go to the selected step's first field; Sample stages…; Stage settings… |
+| Stage | Move stage…; Go to the selected step's first field; Sample stages…; Exchange position…; Stage settings… |
 | Toolbar | Zoom to pattern; Move pattern; Move stage; Show Stage; Color by Field; Color by Dose; Simulate write (1×, 10×, 100× default, 1000×); Show dots |
 | Plot | right click: Move stage…, Move pattern…, Zoom to all; left click on a field selects its Exposure; pick mode: snaps within 12 px (`SNAP_PX`) to polygon corners / centres of any layer, Shift-click = the point itself, Esc or right click ends |
 | Schedule panel | Add ▾, Dup, Del, ▲, ▼, Schedule settings…, Clear Measured Current, Run, Run from selected, Pause, Abort |
@@ -832,7 +874,6 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | README | Code |
 |---|---|
 | Beam calibration and Beam current have their own check box to skip them; beam calibration off = the stored one is used | only Beam setting has a check box; the others have modes; Off = identity, *Use stored* = stored |
-| Without a field calibration "the nominal rotation is used (a warning)" | blocking error |
 | `D⁻¹` by 4 fixed-point steps (twice) | until < 1e-7 µm, at most 30 steps |
 | Run position tolerance "default 0.5 µm" (Stage section, last bullet) | 1.0 µm (as the bullet before it says) |
 | "no Faraday cup recorded: the stage stays"; a run is refused without a calibration sample | both positions always exist, (0, 0) when never set |
@@ -844,7 +885,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Refused: "no field calibration for field size …" | none for that name and magnification | Field calibration…, or type the rotation in Field sizes… |
+| Refused: "no field calibration for field size …" | none for that name and magnification | set the Field setting's Field calibration to Measure, or type the rotation in Field sizes… |
 | Run from selected refused: "no beam calibration for … run its Field setting first" | nothing stored, or mode Off (bug 5) | run from the Field setting; or type 1 / 1 / 0 |
 | "no beam current measured yet …" | run from an Exposure in a new session or after Clear Measured Current | Ctrl+K first, or *Use typed value* |
 | "schedule file version 3 is not supported …" | old format | build it again; there is no converter |
@@ -991,7 +1032,7 @@ Global magnification model (`microscope/coupling.py:FieldScale`):
 | `min_buffer_s` | 1.0 s | same | default-stream buffer floor in time |
 | `min_latency_samples` | 16 384 | same | floor when `latency_s` is given |
 | `litho_buffer_s` | 10.0 s | same | `latency_s` of lithography exposures |
-| `start_fill_s` | 1.0 s | same | queued before the clock starts (long buffers) |
+| `start_fill_s` | 10.0 s | same | queued before the clock starts (at most the buffer less one piece) |
 | `max_piece_s` | 0.125 s | same | largest single write |
 | `abort_tail_max_s` | 1.0 s | same | more than this queued at an abort → hard stop |
 | `usb_xfer_req_size` | None | None | optional USB transfer request size |
@@ -1221,7 +1262,7 @@ Buffer arithmetic:
 - AI buffer `max(4·buf, 4 s·rate)` samples per channel, read after every piece.
 - Write timeout per call `max(2 s, 4·piece/rate)`.
 - Imaging, 2 MS/s, 250 ms: buf 500 000, piece 62 500 (31 ms), clock start at 437 500.
-- Lithography: 10 s buffer, clock start with 1 s queued, the rest fills while writing.
+- Lithography: 10 s buffer, filled (9.875 s) before the clock starts; a shorter field is queued whole. An abort during the fill plays nothing.
 
 End of a stream:
 
@@ -1250,7 +1291,7 @@ Hazard: at an underflow AO stops and the blanker line **stays at its last level*
 - Warning text: "`StreamUnderflowError: restarting with 500 ms buffer`" (also `StreamOverflowError`).
 - The raised latency stays for the session. Applying the same nominal value does not lower it (`set_options` compares with the option, not with the raised value); apply a different value.
 - Status bar: `buffer N ms, margin M ms` (M = smallest backlog seen; near 0 = close to an underflow), `underruns n`.
-- Lithography exposures have no such recovery at this level: the error ends the stream.
+- Lithography: the error ends the stream; `StreamUnderflowError.stop` (`StreamStop`: samples played, uncertainty) says where, and the run offers *Resume from the break point*. Dry only after the safe tail, or after the last sample: not an error, the field is complete.
 
 ### Simulator
 
@@ -1329,6 +1370,7 @@ Every connect (≈ 4 s):
 - Rendered every 0.1 s while the widget is shown. Resolution 64–1024 (default 256), persistence 2 s, fade on; saved in `system.json` → `monitor`.
 - Text: kS/s generated over about 1 s, `% unblanked`, `beam ON` / `beam blanked`, position in V, "`no stream`" when idle. Solid dot = beam on, ring = blanked.
 - It shows commanded outputs, not measured voltages (those: Hardware Debug).
+- Cleared like its *Clear* button when a lithography field's write starts (after the field's stage move and markers; not for a field with nothing to write): `LithoHardware.clear_beam_monitor` → `ScanTap.request_screen_clear`, which the monitor's worker sees on its next frame.
 
 ### Raster geometry
 
@@ -1465,36 +1507,36 @@ Recording (`sem/recorder.py`):
 | `settle_s` | 0 |
 | `convergence_rad` | 5e-3 |
 | `blur_px` | 2.0 |
-| `near_mm`, `sweep_mm`, `sweep_step_mm` | 0.1, 1.0, 0.1 |
-| `stig_rounds`, `stig_min_step`, `stig_local_step` | 6, 32, 64 |
-| `min_contrast`, `min_sharpness`, `keep_margin` | 1.30, 0, 0 |
-| `local_contrast`, `local_range` (stigmator) | 1.10, 16 steps |
+| `near_mm`, `range_mm`, `step_mm` | 0.3, 1.0, 0.1 |
+| `focus_contrast`, `stig_contrast` | 1.5, 1.1 |
+| `stig_step`, `stig_step_max` | 64, 512 |
+| `stig_settled`, `stig_gain`, `focus_settled`, `focus_gain`, `stig_rounds` (`run_far`) | 64, 1.05, 4, 1.05, 6 |
+| `sharpness_drop` (`run_near`) | 0.10 |
+| `min_sharpness` | 0 |
 | `timeout_s` | 10 s per setting, 15 s per image |
 
 Sharpness: noise σ from the median absolute second difference; Gaussian 1 px; Sobel energy at 0 / 45 / 90 / 135° minus the noise's share; harmonic mean of the four; divided by the variance of the image smoothed with 8 px. 0 when the signal sum ≤ 0.5 × the noise sum.
 
-One procedure, in WD from where it starts (kV-aware focus table):
+One procedure, `_Ctx.seek` then `_Ctx.refine`, also used by the stigmation:
 
-0. FOCUS F closer than 0.22 mm of WD to an end of its range: set to its middle, FOCUS C moved to keep the WD.
-1. ±0.1 mm with FOCUS F: 2·n + 1 evenly spaced images, n = 2…12 so that they are ≤ 2 focus steps apart (focus step = the defocus that blurs the test image by 2 px).
-2. Clear peak = best / worst ≥ 1.30 and the best not at an end. Else step 4.
-3. Refine: halve the spacing around the best down to the depth of focus (`focus_tolerance_counts`: 2·α·Δz = max(live pixel, 0.61 λ/α), ≥ 1 count), then a log-parabola through the best three. Done.
-4. ±1 mm in 0.1 mm steps with FOCUS C (21 images). Needs best / worst ≥ 1.30 and the best not at an end, else it fails. Then 1–3 around the best (once more when the peak is at an end of it). When ±0.1 mm does not change the sharpness there (low magnification): the parabola through the sweep's best three.
+1. `seek`: the start, then both sides in turn at offsets d₁, 2·d₁, 4·d₁ … (gaps capped, see below). Bracketed when on each side of the sharpest so far a point is ≥ `focus_contrast` × less sharp. A side where that holds is not continued while the other has offsets left; when that one ends without a peak, it is.
+2. `refine`: points halfway between the sharpest and both neighbours until the gaps are < 2 × the tolerance, then a log-parabola through the best three.
 
-- `run_near()` (the beam calibration's rounds): steps 1–3, then the stigmator X and Y, never the whole range. Stigmator best / worst < 1.10: probed again with doubled steps, up to 16 first steps from the start. A peak at the start value is a success. A failure sets the start values again; the focus already found is kept when the stigmation fails.
+Focus offsets, in mm of WD (kV-aware table): d₁ = 2 focus steps (focus step = the defocus that blurs the test image by 2 px), ≤ `step_mm`; gap ≤ max(4 focus steps, 0.03 mm), beyond `near_mm` ≤ max(4 focus steps, `step_mm`); limit ±`range_mm`. ×10k: 0.03–0.04, 0.06–0.09 … then ≈ 0.1 mm. Tolerance `focus_tolerance_counts`: 2·α·Δz = max(live pixel, 0.61 λ/α), ≥ 1 count. All with FOCUS F while it reaches; else FOCUS C is moved so that FOCUS F is mid-range, and the nearer of the open settings is taken next instead of the other side.
+
+- `run_far()` (the beam calibration's first focus): the focus within ±`range_mm`, then – as by hand – the stigmation (X and Y over the whole range) and the focus within ±`near_mm` in turn, each only while the one before improved the image. A stigmation improved it when the stigmator moved > `stig_settled` counts and the image got > `stig_gain` × sharper; a focus, when it moved > `focus_settled` FOCUS F counts and got > `focus_gain` × sharper. Each is judged against the sharpness where it started, in its own test images. Typical: AF → AS (stop), or AF → AS → AF (stop). Still improving after `stig_rounds` stigmations → fails. What was found before a failure is kept. Fast first: with a strong astigmatism far from the focus the first focus is near a line focus, and the sequence may stop there – the run's manual focus prompt is the fallback.
+- `run_near(reference)` (its rounds): the focus within ±`near_mm`. Best sharpness < (1 − `sharpness_drop`) × *reference* → stigmator X and Y, then the focus again, once. What was found before a failure is kept.
 - FOCUS C never moves more than 0.1 mm of WD per write, also when restoring.
-- A focus is kept when a peak was found; a stigmation only if the final sharpness ≥ the start's. Otherwise, on cancel and on any error all start values are set again.
+- A result is kept when a peak was found. Otherwise, on cancel and on any error all start values are set again.
 - A live scan resumes; otherwise the engine stays FROZEN.
 
 Result line: "`focus: done – sharper than before (focus_fine A→B), sharpness ×R [N steps, T s]`" or "`focus: not changed – REASON [N steps, T s]`". Reasons:
 
 - "`the microscope is not connected (no focus / stigmator control)`"
 - "`focus / stigmator values not read yet`"
-- "`focus, within ±1 mm of WD: no visible detail (sharpness ≤ S; far out of focus, or nothing to focus on)`"
-- "`focus, within ±1 mm of WD: no clear optimum (sharpness changes < 30 %; not enough structure?)`"
-- "`focus: the sharpest image is at the end of the ±1 mm range`"
-- `run_near` only: "`focus: {no visible detail | the sharpness does not change clearly | the sharpest image is at the end of the range, no peak} within ±0.1 mm of WD`"
-- stigmation only: "`no improvement (sharpness A ≤ start B)`"
+- "`focus: {no visible detail | the sharpness does not change clearly | the sharpest image is at the end, no peak} within ±1 mm of WD`" (`run_near`: ±0.3 mm)
+- "`stigmation X: … over the whole range`" 
+- "`stigmation: not settled after 6 rounds`" (`run_far`)
 - "`blank test image`" (constant or incomplete image: beam blanked, no video)
 - "`cancelled`", "`TimeoutError: …`", any SEM error text
 - suffix "`; restoring the start values failed: …`" → check focus and stigmator by hand
@@ -1502,9 +1544,8 @@ Result line: "`focus: done – sharper than before (focus_fine A→B), sharpness
 
 ### Auto stigmation (A. Stig)
 
-- Stigmator X, then Y; range 0–4095 in steps of 16. Local search: ±64 and ±128 counts, refined to 16.
-- Nothing near: golden-section search over the full range, 6 rounds (ends when the two probes are < 32 apart), then a parabola, snapped to 16.
-- Same acceptance, restore and failure texts as the focus (`stig_x: …`, `stig_y: …`).
+- Stigmator X, then Y; range 0–4095 in steps of 16. The search above with d₁ = 64 counts, gaps ≤ 512, `stig_contrast` 1.1, tolerance 16; a missing peak in X ends it.
+- Same restore and failure texts as the focus.
 - Focus first: far out of focus the stigmator shows no clear optimum.
 
 ### Align Rotation (Align R)
@@ -1526,6 +1567,46 @@ Turns the stage's R about the recorded Stage Center until the Faraday cup is whe
 ### SEM window
 
 Toolbar: Run/Stop, Single, Capture, Record (arrow: 5 / 10 / 25 frames/s), Full FoV, A. F., A. Stig, A. G. A., Auto C/B, Align R, Crosshair, Scan line, Field inset, Corrected View, Advanced….
+
+Menu *Tool → Analyze vibration pattern…* (`SEMWindow.analyze_vibration`, `sem/vibration_dialog.py`, `imaging/vibration.py:analyze_frame`): X displacement only.
+
+- Image: the latest complete frame with the present settings, else the lines scanned so far (≥ 64), else the last complete one. Averaged: one new frame (`engine.capture`), then live again; refused while a schedule runs.
+- Method: pieces of ≤ 1 ms (≥ 16 px, ≥ 4 × smoothing); reference = Hann-weighted mean of the neighbouring lines (7 lines, more on fast scans) without the line itself, 3 rounds; minus the slow change from line to line; spectrum in blocks of ≤ 10 s; each peak fitted and subtracted before the next. Smoothing (1 / 2 / 4 / 8 px) and the amplitude correction (`gain`) come from a known ±0.5 px movement added to the image.
+- Blind (gray, NaN): response < 0.5, i.e. within about 0.13 × line rate of its multiples (0 included; less on fast scans). Upper limit ≈ half the piece rate (≈ 200–750 Hz). Two-way scans: the lines of one direction.
+- Peak: ≥ 4 × the noise around it. Doubtful: < 7 × (the first three mains harmonics: < 5 ×), < 0.02 px, or < 15 % of the strongest and not a mains harmonic.
+- Synthetic images: 0.5–50 nm within about 10 %, still images without clear peaks; not checked against a known vibration on the instrument.
+- Messages: `Not analyzed: the image shows only noise …`, `… too small: at least 64 complete lines of 32 pixels`, `… too little sharp detail along X for its noise`, `there is no SEM image yet – start a scan`.
+
+Menu *Tool → Stage analysis…* (`SEMWindow.stage_analysis`, `sem/stage_analysis.py`: `StageAnalysisDialog`, `StageAnalysisRun`, `SEMAnalysisRig`; the program and the results: `imaging/stage_analysis.py`, no Qt).
+
+- Offset = true − encoder displacement against the first image, µm, stage axes. True = −M·(image shift); M = inverse of the `scale` test's stage → beam map, without that test the stage mirror. Image shift: `fieldcal.phase_correlation` (whitening 0.6) after `prefilter`; matches with a peak-to-sidelobe ratio < 6 (`WEAK`) are left out.
+- Defaults: ×100, 1024², Fast 2, 5 repeats, longest trip 5 mm per axis: 305 images. Trips > 500 µm only towards the Stage center; others within ±500 µm.
+- Moves: single straight legs, `StageControl.move(approach=False, free=…)`. Motors on between the legs of an arrival, released (S2) after it, unless the strategy holds them. Difference from a normal move: each leg settles, not only the last.
+- `noise`: ≥ 5 images at the start and the end; σ after a linear drift. `reversal`: from ±300 µm; then from +300 µm back by 0, 10 … 500 µm and to the point in +. `small`: 2 … 50 µm, two of each, + then −. `creep`: 0 … 20 s held, then 0 … 10 s released. `returns`: the stage's own *backlash* approach. `strategies`: per repeat one trip for all of them, shuffled; image – trip – same arrival – image; ranked by the rms distance of all arrivals of a strategy from their mean (`trip_rms_um`: the change over one trip only, which can be small with both arrivals off).
+- Jump: > 3 µm and > 6 σ between two images that should agree (no move between them, or the same arrival). Arriving *direct* it can also be play.
+- A failed move is logged and its trial left out; 3 in a row end the analysis. An abort or error still writes the results (`NOT FINISHED: …`).
+- `log.jsonl`: `header` (settings, SEM and stage state), `move`, `free`, `image`, `note`, `end`; `stage_analysis.load(folder)` + `analyze(records, header["stage_move"])` gives the results again. Images: 16 bit PNG over each one's own range (`scale` in the log).
+- Not started: `the microscope and its stage are not connected`, `a lithography schedule is running`, `the stage is moving`, `the SEM window is busy`, `the scan DAQ is in use by …`, `the trips would take the stage below 0`. Upper stage limits are not known to it: the question shows the range.
+
+Menu *Tool → Stage backlash check…* (`SEMWindow.stage_check`, `StageCheckDialog`; `CheckConfig`, `check_plan`, `check_results`).
+
+- Moves: `StageControl.move({X, Y})` as everywhere (`own_approach` in the log), also the way out. Start: from (−d, −d), 4 images without movement. Then per round the 8 directions (±d in X, Y or both) in random order: out, back, image. Defaults: d 500 µm, 2 rounds: 17 arrivals, 20 images. Range: ±d, and one approach further in −.
+- Judged: the offset (true − encoder) of each arrival minus a straight line over time; in X and Y ≤ *Target* (2 µm) → `PASSED`. The encoders' own difference is shown, not counted (exposures correct for the position read).
+- Why not passed: the range of the directions' means > 1.5 × the largest difference between rounds → "the approach is too short", else slips or drift. Needs 2 rounds.
+- No scale test: the image is at the same place each time, a few % of scale error do not matter.
+
+Menu *Tool → Stage periodic error…* (`SEMWindow.stage_periodic_error`, `sem/periodic.py`: `StagePeriodicDialog`, `PeriodicRun`; measurement, fit and files: `imaging/periodic.py`, no Qt).
+
+- Why again: the shape belongs to the screw, the phase to the controller's count. Turned by hand with the controller off, the count stays and the phase is wrong; nothing shows it. `StageControl.reconnected` only reminds of it.
+- Stops: per axis 17 equal steps (117.6 µm) over 2 turns, 18 images, always in +, motors held; the first stop with the stage's own approach. 17, not 16: the second turn's stops lie between the first's, 17 phases. With 8 per turn the sine of the 4th harmonic is 0 at every stop.
+- True movement: each image against the one before in 3 × 3 fixed parts of the field (36 % each). The scan's scale is not calibrated here (measured: Y 7 … 19 % off, X 1 … 4 %): each part is divided by its own scale (median of image step / encoder step), what still differs by a constant is taken out by a median polish (`true_path`). Allowed: ± 35 % (`MAX_SCALE_OFF`). Parts > 3 µm off the others or with a match quality < 6 are not used; fewer than 3 good parts: the image is taken again once, then the measurement ends.
+- Fit (`fit_error`): straight line (scale, drift) + cos, sin of 1000, 500, 333, 250 µm of the encoder's reading; 18 points, 10 parameters. Not used when the scatter is > 1.5 µm (`MAX_SCATTER_UM`).
+- Against the 5.4 mm sweep of 2026-12-16 (real images, 18 stops picked from it, several places): 0.3 … 0.9 µm rms from its curve, one place refused (scatter 3.7 µm).
+- The correction is off while it measures. At the end: new curves → `set_correction`, switched on, saved in `microscope.json`; stopped or refused → curves and switch as before.
+- Needs a field ≥ 726 µm (`PeriodicConfig.validate`): ×100 (default), not ×200.
+- Files: curves `{"kind": "easyEBL stage periodic error", "axes": {"X": [[period, cos, sin], …], "Y": …}, "measured", "note"}`; each run `result.json` (points, waves, scatter, the curves before) and `images`.
+- Correction: `easyebl/microscope/correction.py` (`StageCorrection`, `AxisCorrection`: true = encoder + Σ cos·cos(2π·encoder/P) + sin·sin(…)), in `StageControl` (`set_correction`, `set_correcting`; `correcting` = the switch, `encoder` = the readings as they are): targets → encoder before `M0`, readings → true in `_read_controller`. Kept in `microscope.json`: `stage_correction`, `stage_correcting` (default off). The period is the lead screw's, 1 mm (5.4 turns measured: X 1002, Y 1005 ± 7 µm).
+- Schedules: `ScheduleSettings.periodic_correction` (default true). `LithoHardware.correct_stage(True / False)` before the first move, `correct_stage(None)` at every end. Meanwhile `StageControl.keep_correction` refuses any change (`StageBusy`). Never measured: the run goes on uncorrected with a WARNING in the log.
 
 | Key | Action |
 |---|---|
@@ -1573,7 +1654,7 @@ While a lithography schedule runs: A. F., A. Stig (free while it waits for a foc
 
 Marker pick (`SEMWindow.request_pick`; from the lithography alignment and Align R):
 
-- Magenta bar with the prompt; magenta crosses = predicted position; green cross = scan centre.
+- Magenta bar with the prompt; magenta crosses = predicted position; a green crosshair across the whole image meets at the scan centre (open `PICK_CROSS_GAP` = 6 px each side of it, so the mark shows).
 - Each left click moves the **scan centre** to the clicked point (beam shift); click again to refine. Confirm / Enter answers the scan centre, not the last click. Reset = back to the prediction. Cancel answers "no position".
 - The image only follows with the next scanned lines: frozen image → press Run before refining.
 - Near the field edge the scan becomes narrower: "`scan narrowed to W µm to fit the field`".
@@ -1862,6 +1943,7 @@ Minimal hardware file (a section left out takes its **simulator** default):
 | `field_at_1x_um` | `100000.0` | K, field (µm) of the full deflection range at ×1 |
 | `manual_magnification` | `1000.0` | used while the SEM reports no magnification |
 | `stage_backlash_um` | `50.0` | X/Y approach; 0 = off (GUI 0–1000) |
+| `stage_z_backlash_um` | `50.0` | Z approach, from below; 0 = off (GUI 0–1000) |
 | `stage_r_backlash_deg` | `1.0` | R approach; 0 = off (GUI 0–30) |
 | `stage_retry_tries` | `3` | stage reads without answer before *not connected* (min 1). No GUI |
 | `stage_retry_wait_s` | `10.0` | wait between those tries. No GUI |
@@ -2207,6 +2289,7 @@ Frames (`FramedLineChannel`):
 | `*0C010A<L>--<reply>` | controller's answer, same letter |
 | `*0D010A<l>--<line>` | controller's own message, its own letter (motion events, limit, touch); needs no acknowledgement (doc) |
 
+- The controller can hold an answer back until the next line (seen 2026-12-16, an event at a move's end crossing a read) and stay one behind. After a timeout (2 s) the driver sends up to 3 dummy reads `10R1`, 0.5 s apart; while behind it waits only 0.3 s before one. Reconnect sends them too, before the start-up settings. Commands are never sent again.
 - An answer is accepted once, only for a letter still outstanding; otherwise logged `late answer …` and dropped. Garbage before `*0` is ignored; unframed lines are dropped.
 - Examples: `*0D001AH--00R3` → `*0C010AH--0Q1CD8D20C487F0`; `*0D001AJ--10R1` → `*0C010AJ--1P0001BC`; Z move done `*0D010AI--200`.
 
@@ -2263,9 +2346,13 @@ Driver timeouts: acknowledgement 2.0 s; query 2.0 s; E0 expected after R0/R4 1.5
 Start-up settings (sent at start and after every reconnect):
 1. `10O2 1`: R endless mode.
 2. `10I2 145050`, `10I3 EBAFB0`: R soft limits ±720° (`R_SOFT_LIMIT_DEG`). The SEM leaves the lower limit at ≈ 30–35°, which refuses turns below it with E1 (doc).
-3. `00I0 FF00gg`, `01I0 FF00gg`, `00O1 n`: trackball. Slow (n 0, gain 4), Medium (1, 4), Fast (2, 8).
+3. `21I2 033AE0`, `21I3 FFF91C`: T soft limits −0.5° … 60° (`T_SOFT_LIMITS_DEG`). The controller kept its own lower limit above 18°, so T could not tilt down (every lower target E1, R0 `21C`; seen 2026-12-15). T's coordinate is signed, like R's: `M0 FFFC8E` took T to −0.25° and it read back `FFFC8E`.
+4. `21I1 003720 000064`: T speed 4°/s, ramp 1 s (`T_SPEED_DEG_S`, `T_RAMP_S`). At the controller's own speed (≈ 7°/s, short ramp) T stopped part way up with event `218` (overcurrent), while slowing down: 0 → 55° stopped at 27.7°, 27.7 → 55° at 54.3°. 3°/s and 5°/s ran clean. Set only here; the trackball speed doesn't change it.
+5. `00I0 FF00gg`, `01I0 FF00gg`, `00O1 n`: trackball. Slow (n 0, gain 4), Medium (1, 4), Fast (2, 8).
 
-Success: `stage: start-up settings sent (R endless, R soft limits ±720°, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `R soft limits ±720°`, `trackball medium`.
+Success: `stage: start-up settings sent (R endless, R soft limits ±720°, T soft limits -0.5 … 60°, T speed 4°/s, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `R soft limits ±720°`, `T soft limits -0.5 … 60°`, `T speed 4°/s, ramp 1 s`, `trackball medium`.
+
+A T target outside −0.5° … 60° is refused before anything moves: `T: target -1.00° is outside the soft limits -0.5 … 60°` (`ValueError`). The Exchange position's T is held to the same range.
 
 API:
 
@@ -2283,12 +2370,12 @@ API:
 Move algorithm (`_run_move`):
 1. Read the controllers of the commanded axes.
 2. R absolute: the short way (`r_target`); if it would end beyond ±360° (`R_UNWIND_DEG`), the long way back towards 0. Target beyond ±(720 − R approach) → `ValueError`.
-3. Axes within `SKIP_BELOW` (X/Y/Z 1 µm, R/T 0.01°) are not moved: `stage move: X +0.40 µm – less than 1 µm: not moved`. None left → the Future resolves at once.
-4. One-way approach: X/Y must end travelling + by ≥ `stage_backlash_um`, R by ≥ `stage_r_backlash_deg`. If not, a first leg goes to target − backlash (X/Y clamped at 0). Z and T go directly. So a − move or a short + move visibly overshoots and returns: normal.
+3. Per controller (X with Y, Z with T, R): commanded axes all within `SKIP_BELOW` (X/Y/Z 1 µm, R/T 0.01°) are not moved: `stage move: X +0.40 µm – less than 1 µm: not moved`. Any of them farther: all of them are told to move. None left → the Future resolves at once.
+4. One-way approach: X/Y must end travelling + by ≥ `stage_backlash_um`, R by ≥ `stage_r_backlash_deg`. If not, a first leg goes to target − backlash (X/Y clamped at 0). X and Y both commanded: always both, so the last leg is the same diagonal step (`backlash`, `backlash`) however the stage came; one axis alone: only when needed, the other holds. Z must end travelling − (the sample up) by ≥ `stage_z_backlash_um`: down, or up by less → first to target + approach (below), not when it is within 1 µm already; its lower limit is not known here, so a target close to it can fail there. T goes directly. So a − move or a short + move visibly overshoots and returns: normal.
 5. Target < 0 for X/Y/Z/T is refused before anything moves.
 6. Per leg: the partner axis of each controller is read (R1) and re-targeted where it is (C0 starts both motors); `M0` each; `C0`; wait for the events (≤ 600 s).
-7. Final read, then settle: X/Y/Z/T re-read every 0.2 s until within tolerance (1 µm; T 0.01°), ≤ 30 s. R does not correct: its reading after the event must be within 0.01°.
-8. `S2` on the moved controllers, also after failure or STOP (the worm gears hold the stage).
+7. Final read, then settle: X/Y/Z/T re-read every 0.2 s until within tolerance (1 µm; T 0.01°), ≤ 30 s, and X/Y/Z steady: ≤ 0.3 µm off, or two readings ≤ 0.2 µm apart (waited for ≤ 3 s, then taken as it is). R does not correct: its reading after the event must be within 0.01°.
+8. `S2` on the moved controllers, also after failure or STOP (the worm gears hold the stage). Not with `move(…, free=False)` (a field's moves, stage analysis): then `free_motors()`; `StageControl.held` = the controllers left on. Such a move also moves axes within 1 µm when their motors are off. A failed one releases them.
 
 Read with no answer ("someone may be using the stage", e.g. its trackball):
 - The reads pause, retried after 10 s, 3 tries in all, then the link is not connected. Meanwhile a move is refused.
@@ -2296,7 +2383,9 @@ Read with no answer ("someone may be using the stage", e.g. its trackball):
 - `stage answering again` ends it.
 - Exceptions: M0/C0/S2/start-up with no acknowledgement in 2 s are not repeated (not connected at once, start-up/S0: at the next request); the partner read of step 6 uses 3 tries × 2 s.
 
-STOP (`stop`, *STOP ALL AXES*, Esc): S0 to the axes of running moves and any moving/uncertain ones; to all five when none is known to move. A halted move ends with `move did not complete: X=halted`. No reset is needed afterwards; the next move just starts.
+Exchange Position (`move(targets, clear_z=True)`, `clear_plan`): T, with Z when the target Z is ≥ the present one (the sample goes down); then X, Y, R; then Z when the sample goes up. Each group is one move as above, with its approach and settling. All controllers are read first; an axis not known or a target < 0 → nothing moves. STOP or an error ends it at that group. Position: `litho.json`, `exchange_position` {X, Y, Z, T, R} (default 10000, 25000, 27000, 0, 0); not a `StagePosition`. The button is off during a move and while a schedule runs.
+
+STOP (`stop`, the red square button, Esc): S0 to the axes of running moves and any moving/uncertain ones; to all five when none is known to move. A halted move ends with `move did not complete: X=halted`. No reset is needed afterwards; the next move just starts.
 
 Messages and errors:
 
@@ -2361,7 +2450,7 @@ Used with `--sim`, *All simulators*, or the default configuration.
 - Start state: HV on 20.0 kV, ×1k, WD 15 mm; stage X 58954.9, Y 37267.1, Z 15001.2 µm, R 359.99°, T 0.028°.
 - `couple_sim_stage`: the image follows the stage through the hidden map `SIM_STAGE_TO_BEAM` (0.35° rotation, +0.6 %).
 - `couple_sim_optics`: image blur from focus and stigmator. Best focus is FOCUS C 10670 / F 2300, best stigmator X 2400 / Y 1808, so the simulated image **starts slightly blurred** by design.
-- Not simulated: limit switches, motor faults, effects of ABC/AGA, X/Y/Z/T soft limits (values accepted and ignored).
+- Not simulated: limit switches, motor faults, effects of ABC/AGA, X/Y/Z soft limits (values accepted and ignored). R's and T's soft limits are: R starts with its lower one at 32°, T at 20° (as the controller had them), until the start-up settings change them.
 - Simulated links have no port: Reconnect only clears the state; `set_port` → `RuntimeError: the simulator has no port to change`; no failure logs; no confirmation questions.
 - Scripts: `from easyebl.microscope import open_microscope; link, sem, stage = open_microscope("sim")`; hardware: `open_microscope("COM4", stage_port="COM7")` (close easyEBL first). End with `link.close()` (closes the stage link too).
 
@@ -2448,8 +2537,9 @@ All but the last three rows derive from `s3000/errors.py:S3000Error`. "Call resy
 | AGA/ABC: SEM not connected after 3 min | routine longer than 180 s | wait for the SEM; Reconnect ▸ SEM |
 | Field size wrong by a constant factor | K not calibrated (default 100000), or manual magnification in use | calibrate K; check the SEM light |
 | K lost after a restart | calibrated with a simulated DAQ or SEM | calibrate on hardware |
-| X/Y overshoots 50 µm and returns | one-way approach | normal; *X/Y approach* 0 turns it off |
-| Move "does nothing" | within 1 µm / 0.01° of the target | normal (`… not moved`) |
+| X/Y overshoots 50 µm and returns | one-way approach | normal; *X/Y approach* 0 turns it off (Stage group, *Advanced…*) |
+| Z goes 50 µm below the target and comes up | one-way approach | normal; *Z approach* 0 turns it off |
+| Move "does nothing" | every axis within 1 µm / 0.01° of its target | normal (`… not moved`) |
 | `… is below the stage zero (negative coordinates are not enabled)` | target < 0 | choose a target ≥ 0 |
 | `move did not complete: X=limit` | limit switch | move back the other way |
 | `move did not complete: X=fault` | overcurrent or no encoder pulses | check for an obstruction and the controller; Reconnect ▸ Stage |
