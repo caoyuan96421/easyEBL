@@ -376,9 +376,6 @@ def test_xy_moves_end_with_a_one_way_approach(mic):
     assert sent == [{"X": x0 + 50.0 - 50.0, "Y": y0 + 10.0 - 50.0}, {"X": x0 + 50.0, "Y": y0 + 10.0}]
     assert pos["X"] == pytest.approx(x0 + 50.0, abs=0.05) and pos["Y"] == pytest.approx(y0 + 10.0, abs=0.05)
     sent.clear()
-    stage.move({"Z": 10.0}, relative=True).result(30)  # Z: direct
-    assert len(sent) == 1
-    sent.clear()
     x1 = stage.positions["X"]
     stage.move({"X": -100.0}, relative=True, approach=False).result(30)
     assert sent == [{"X": pytest.approx(x1 - 100.0, abs=0.05)}]
@@ -397,10 +394,44 @@ def _legs(link):
     return sent
 
 
+def test_z_moves_end_going_up(mic):
+    """Z ends travelling in − (the sample up) by the approach: down, or up by less, it first goes below the target – never
+    above it."""
+    link, sem, stage = mic
+    assert stage.z_backlash_um == 50.0
+    stage.backlash_um = stage.r_backlash_deg = 0.0
+    stage.move({"Z": 27000.0, "T": 0.0}, approach=False).result(30)
+    sent = _legs(link)
+
+    def legs(targets, **kw):
+        sent.clear()
+        pos = stage.move(targets, **kw).result(60)
+        assert all(pos[a] == pytest.approx(v, abs=0.5) for a, v in targets.items() if not kw.get("relative"))
+        return list(sent)
+
+    assert legs({"Z": 26000.0}) == [{"Z": 26000}]  # up by more: direct
+    assert legs({"Z": 26500.0}) == [{"Z": 26550}, {"Z": 26500}]  # down
+    assert legs({"Z": 26480.0}) == [{"Z": 26530}, {"Z": 26480}]  # up by too little
+    assert legs({"Z": 20.0}, relative=True) == [{"Z": 26550}, {"Z": 26500}]
+    assert legs({"Z": 26500.4}) == []  # there already
+    assert legs({"Z": 26500.0, "T": 2.0}) == [{"Z": 26500, "T": 2}]  # only T has to move: Z does not dip
+    assert legs({"Z": 26600.0}, approach=False) == [{"Z": 26600}]
+    x = round(stage.positions["X"])
+    stage.backlash_um = 50.0
+    assert legs({"X": x + 10.0, "Z": 26700.0}) == [{"X": x - 40, "Z": 26750}, {"X": x + 10, "Z": 26700}]  # together
+    assert legs({"X": x + 500.0}) == [{"X": x + 500}]  # Z not commanded: stays
+    # Exchange Position's order is kept, with the approach within Z's own step
+    y = round(stage.positions["Y"])
+    out = legs({"X": x + 900.0, "Y": y + 0.0, "Z": 27000.0}, clear_z=True)
+    assert out[:2] == [{"Z": 27050}, {"Z": 27000}] and all("Z" not in s for s in out[2:])
+    stage.z_backlash_um = 0.0  # off
+    assert legs({"Z": 27100.0}) == [{"Z": 27100}]
+
+
 def test_a_move_clear_of_the_lens(mic):
     """clear_z: T, with Z when the sample goes down (a larger Z), then X, Y, R, then Z when it goes up."""
     link, sem, stage = mic
-    stage.backlash_um = stage.r_backlash_deg = 0.0
+    stage.backlash_um = stage.z_backlash_um = stage.r_backlash_deg = 0.0
     to = {"X": 10000.0, "Y": 25000.0, "Z": 27000.0, "T": 0.0, "R": 0.0}
     for z, order in ((26000.0, [{"Z", "T"}, {"X", "Y", "R"}]), (28000.0, [{"T"}, {"X", "Y", "R"}, {"Z"}])):
         stage.move({"X": 12000.0, "Y": 24000.0, "Z": z, "T": 2.0, "R": 5.0}).result(60)

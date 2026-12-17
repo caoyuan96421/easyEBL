@@ -4,6 +4,9 @@
 
 - Stage: an answer the controller holds back (seen at the end of a move; every later answer then came one line late, and the
   link kept disconnecting and reconnecting) is brought out by dummy reads instead of counting as an error, also right after *Reconnect*.
+- Stage: Z moves now always end with the sample travelling up, by at least the new *Z approach* (50 µm; 0: off). A move
+  down goes that much below the target first, never above it.
+- Stage group: the approaches moved to **Advanced…**, next to *Auto-read*.
 - Lithography: the stage's X and Y motors stay on from the move to a field's centre until the field is written or
   aborted (before: released right after the move). The S-3000's stage was seen to slide 10 µm when released, after its
   position had been read.

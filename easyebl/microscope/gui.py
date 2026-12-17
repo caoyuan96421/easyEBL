@@ -576,7 +576,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.b_r_set)
         lay.addLayout(r)
         self._r_shown = None  # the time of the R read shown in the box
-        # Auto-read and the approaches on one line, the full width
+        # Auto-read, and Advanced…: the approaches
         r = QtWidgets.QHBoxLayout()
         self.cb_poll = QtWidgets.QCheckBox("Auto-read")
         self.cb_poll.setChecked(st.polling)
@@ -584,22 +584,13 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                                 "and R back to back, also while the stage moves")
         self.cb_poll.toggled.connect(self._stage_poll_changed)
         r.addWidget(self.cb_poll)
-        r.addSpacing(6)
-        r.addWidget(QtWidgets.QLabel("X/Y approach"))
-        self.backlash = _dspin(0, 1000, 1, self.settings.stage_backlash_um, 10, " µm")
-        self.backlash.setToolTip("X / Y always end a move travelling in + by at least this much "
-                                 "(backlash clearing: a move ending in − overshoots and comes back); 0: off")
-        self.backlash.valueChanged.connect(self._backlash_changed)
-        r.addWidget(self.backlash)
-        r.addWidget(QtWidgets.QLabel("R"))
-        self.r_backlash = _dspin(0, 30, 2, self.settings.stage_r_backlash_deg, 0.1, "°")
-        self.r_backlash.setToolTip("R always ends a move turning + by at least this much (backlash clearing: "
-                                   "a move ending in − overshoots and comes back), at any angle; 0: off")
-        self.r_backlash.valueChanged.connect(self._r_backlash_changed)
-        r.addWidget(self.r_backlash)
-        for box in (self.backlash, self.r_backlash):
-            box.setSizePolicy(QtWidgets.QSizePolicy.Expanding, box.sizePolicy().verticalPolicy())
+        r.addStretch(1)
+        self.b_advanced = QtWidgets.QPushButton("Advanced…")
+        self.b_advanced.setToolTip("how the stage's moves end (the approaches against backlash)")
+        self.b_advanced.clicked.connect(self.stage_advanced)
+        r.addWidget(self.b_advanced)
         lay.addLayout(r)
+        self.advanced_dialog = self._build_advanced(w)
         # the trackball's speed (sent to the stage controller at start-up and when changed)
         r = QtWidgets.QHBoxLayout()
         r.addWidget(QtWidgets.QLabel("Trackball"))
@@ -617,7 +608,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.l_trackball)
         self.trackball.valueChanged.connect(self._trackball_changed)
         lay.addLayout(r)
-
         # --- the stage positions (shared with the Lithography window: litho.json)
         from ..litho.settings import LithoSettings
 
@@ -719,9 +709,48 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             return None
         return self._call(self.sem.set_hv, f"{v:.2f}" if v < 10 else f"{v:.1f}", what="HV")
 
+    def _build_advanced(self, parent) -> QtWidgets.QDialog:
+        """Advanced… of the Stage group (not modal; every change applies at once and is saved)."""
+        d = QtWidgets.QDialog(parent)
+        d.setWindowTitle("Stage – Advanced")
+        form = QtWidgets.QFormLayout(d)
+        self.backlash = _dspin(0, 1000, 1, self.settings.stage_backlash_um, 10, " µm")
+        self.backlash.setToolTip("X / Y always end a move travelling in + by at least this much "
+                                 "(backlash clearing: a move ending in − overshoots and comes back); 0: off")
+        self.backlash.valueChanged.connect(self._backlash_changed)
+        form.addRow("X/Y approach", self.backlash)
+        self.z_backlash = _dspin(0, 1000, 1, self.settings.stage_z_backlash_um, 10, " µm")
+        self.z_backlash.setToolTip("Z always ends a move travelling in − (the sample going up) by at least this much: a move "
+                                   "down, or up by less, first goes this much below the target – never above it; 0: off")
+        self.z_backlash.valueChanged.connect(self._z_backlash_changed)
+        form.addRow("Z approach", self.z_backlash)
+        self.r_backlash = _dspin(0, 30, 2, self.settings.stage_r_backlash_deg, 0.1, "°")
+        self.r_backlash.setToolTip("R always ends a move turning + by at least this much (backlash clearing: "
+                                   "a move ending in − overshoots and comes back), at any angle; 0: off")
+        self.r_backlash.valueChanged.connect(self._r_backlash_changed)
+        form.addRow("R approach", self.r_backlash)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        bb.rejected.connect(d.close)
+        form.addRow(bb)
+        return d
+
+    def stage_advanced(self):
+        """The Stage group's Advanced… dialog."""
+        self.advanced_dialog.show()
+        self.advanced_dialog.raise_()
+        self.advanced_dialog.activateWindow()
+
     def _backlash_changed(self, v):
         self.settings.stage_backlash_um = float(v)
         self.stage.backlash_um = float(v)
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+
+    def _z_backlash_changed(self, v):
+        self.settings.stage_z_backlash_um = float(v)
+        self.stage.z_backlash_um = float(v)
         try:
             self.settings.save()
         except OSError:
@@ -972,6 +1001,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
     def closeEvent(self, ev):  # noqa: N802
         self.timer.stop()
         self._sub.close()
+        if getattr(self, "advanced_dialog", None) is not None:  # (none without a stage)
+            self.advanced_dialog.close()
         try:
             self.settings.save()
         except OSError:

@@ -83,6 +83,7 @@ def open_bundle(port: str | None, baudrate: int = 9600, settings: MicroscopeSett
     if stage is not None:
         stage.backlash_um = float(settings.stage_backlash_um)
         stage.r_backlash_deg = float(settings.stage_r_backlash_deg)
+        stage.z_backlash_um = float(settings.stage_z_backlash_um)
         stage.recover_checks = max(1, int(settings.stage_retry_tries))
         stage.recover_wait_s = max(0.0, float(settings.stage_retry_wait_s))
     return MicroscopeBundle(link, sem, stage, settings)

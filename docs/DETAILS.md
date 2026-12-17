@@ -1902,6 +1902,7 @@ Minimal hardware file (a section left out takes its **simulator** default):
 | `field_at_1x_um` | `100000.0` | K, field (µm) of the full deflection range at ×1 |
 | `manual_magnification` | `1000.0` | used while the SEM reports no magnification |
 | `stage_backlash_um` | `50.0` | X/Y approach; 0 = off (GUI 0–1000) |
+| `stage_z_backlash_um` | `50.0` | Z approach, from below; 0 = off (GUI 0–1000) |
 | `stage_r_backlash_deg` | `1.0` | R approach; 0 = off (GUI 0–30) |
 | `stage_retry_tries` | `3` | stage reads without answer before *not connected* (min 1). No GUI |
 | `stage_retry_wait_s` | `10.0` | wait between those tries. No GUI |
@@ -2329,7 +2330,7 @@ Move algorithm (`_run_move`):
 1. Read the controllers of the commanded axes.
 2. R absolute: the short way (`r_target`); if it would end beyond ±360° (`R_UNWIND_DEG`), the long way back towards 0. Target beyond ±(720 − R approach) → `ValueError`.
 3. Per controller (X with Y, Z with T, R): commanded axes all within `SKIP_BELOW` (X/Y/Z 1 µm, R/T 0.01°) are not moved: `stage move: X +0.40 µm – less than 1 µm: not moved`. Any of them farther: all of them are told to move. None left → the Future resolves at once.
-4. One-way approach: X/Y must end travelling + by ≥ `stage_backlash_um`, R by ≥ `stage_r_backlash_deg`. If not, a first leg goes to target − backlash (X/Y clamped at 0). X and Y both commanded: always both, so the last leg is the same diagonal step (`backlash`, `backlash`) however the stage came; one axis alone: only when needed, the other holds. Z and T go directly. So a − move or a short + move visibly overshoots and returns: normal.
+4. One-way approach: X/Y must end travelling + by ≥ `stage_backlash_um`, R by ≥ `stage_r_backlash_deg`. If not, a first leg goes to target − backlash (X/Y clamped at 0). X and Y both commanded: always both, so the last leg is the same diagonal step (`backlash`, `backlash`) however the stage came; one axis alone: only when needed, the other holds. Z must end travelling − (the sample up) by ≥ `stage_z_backlash_um`: down, or up by less → first to target + approach (below), not when it is within 1 µm already; its lower limit is not known here, so a target close to it can fail there. T goes directly. So a − move or a short + move visibly overshoots and returns: normal.
 5. Target < 0 for X/Y/Z/T is refused before anything moves.
 6. Per leg: the partner axis of each controller is read (R1) and re-targeted where it is (C0 starts both motors); `M0` each; `C0`; wait for the events (≤ 600 s).
 7. Final read, then settle: X/Y/Z/T re-read every 0.2 s until within tolerance (1 µm; T 0.01°), ≤ 30 s, and X/Y/Z steady: ≤ 0.3 µm off, or two readings ≤ 0.2 µm apart (waited for ≤ 3 s, then taken as it is). R does not correct: its reading after the event must be within 0.01°.
@@ -2495,7 +2496,8 @@ All but the last three rows derive from `s3000/errors.py:S3000Error`. "Call resy
 | AGA/ABC: SEM not connected after 3 min | routine longer than 180 s | wait for the SEM; Reconnect ▸ SEM |
 | Field size wrong by a constant factor | K not calibrated (default 100000), or manual magnification in use | calibrate K; check the SEM light |
 | K lost after a restart | calibrated with a simulated DAQ or SEM | calibrate on hardware |
-| X/Y overshoots 50 µm and returns | one-way approach | normal; *X/Y approach* 0 turns it off |
+| X/Y overshoots 50 µm and returns | one-way approach | normal; *X/Y approach* 0 turns it off (Stage group, *Advanced…*) |
+| Z goes 50 µm below the target and comes up | one-way approach | normal; *Z approach* 0 turns it off |
 | Move "does nothing" | every axis within 1 µm / 0.01° of its target | normal (`… not moved`) |
 | `… is below the stage zero (negative coordinates are not enabled)` | target < 0 | choose a target ≥ 0 |
 | `move did not complete: X=limit` | limit switch | move back the other way |

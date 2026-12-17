@@ -110,7 +110,7 @@ window of the program, which runs in the foreground:
   Preset…, AGA and **Advanced…** – a floating window, not modal, with Read All, stigmation, coarse /
   fine focus, contrast / brightness, scan, detector, beam coarse / fine, Freeze and Scan rotation –
   and Release Beam Blanker at its bottom), **Stage** (the red STOP button – all axes, also Esc –, **Exchange Position**, the X / Y / Z / T readouts in
-  two columns, R, Auto-read and the approaches, and the **stage positions**: Calibration Position,
+  two columns, R, Auto-read, Advanced…, and the **stage positions**: Calibration Position,
   Faraday Cup and Stage Center always shown, your own under them – one line each, two lines kept for them, a
   scroll bar once there are more – then Add Custom Location and Align Rotation using Faraday Cup), and the
   **Beam monitor** in the height left (the scan monitor described below).  The SEM and the stage
@@ -591,8 +591,8 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   - large readouts for X, Y, Z and T in two columns, X above Y and Z above T (double-click a value to move that axis to /
     by a value; a value turns orange while its axis moves, red on a limit or fault), then **R** – an
     angle box with Read and Set (it follows the background reads while it has no focus; R turns
-    endlessly, the short way: 359° → 1° is +2°, −5° is 355°) – with Auto-read and the X/Y and R
-    approach on the line under them, then the
+    endlessly, the short way: 359° → 1° is +2°, −5° is 355°) – with Auto-read and **Advanced…** (the
+    X/Y, Z and R approaches) on the line under them, then the
     **Trackball** slider: Slow, Medium (the SEM PC's) or Fast (twice the SEM PC's fast: gain 8
     instead of 4), sent to the stage controller at once and at every start;
   - the **stage positions**, one per line: *Calibration Position*, *Faraday Cup* and *Stage
@@ -977,12 +977,14 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
 ### Stage
 
 - X and Y always end travelling in + by at least the *X/Y approach* distance (default 50 µm;
-  the Stage group, beside Auto-read), to clear the backlash.  A move of both always goes first to
+  the Stage group, *Advanced…*), to clear the backlash.  A move of both always goes first to
   (X − approach, Y − approach), then both to the target together: the axes pull on each other a little, so
   the last step is the same every time.  After a move the motors are released; **while a field is exposed they stay on**, from the
   move to the field's centre (alignment, waiting for you and *Retry* included) until it is written, skipped
   or aborted: a released stage can slide after its position was read.  R likewise ends turning + by at least the
-  *R* approach (default 1°, beside it), at any angle.  R turns endlessly (the SEM leaves it in its
+  *R approach* (default 1°), at any angle.  **Z ends going −, the sample travelling up**, by at least the *Z approach*
+  (default 50 µm): a move down, or up by less, first goes that much below the target, never above it towards the
+  lens.  R turns endlessly (the SEM leaves it in its
   endless mode: the coordinate is signed and does not wrap at 360°): an absolute R target is reached
   the short way (359° → 1° is +2°), and R is shown modulo 360.  The controller's coordinate is never
   renamed (C2 on R isn't reliable); a short way that would take it beyond ±360° turns the long way

@@ -524,3 +524,24 @@ def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
     qtbot.waitUntil(lambda: w.move_dialog is not None, timeout=2000)
     qtbot.waitUntil(lambda: w.move_dialog is None and not bundle.stage.busy, timeout=30000)
     w.close()
+
+
+def test_the_stage_groups_advanced_dialog(qtbot, bundle):
+    from easyebl.microscope.gui import MicroscopeWindow
+
+    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False)
+    qtbot.addWidget(w)
+    w.show()
+    d = w.advanced_dialog
+    assert not d.isVisible() and not d.isModal()
+    assert all(x.window() is d for x in (w.backlash, w.z_backlash, w.r_backlash)) and w.cb_poll.window() is w
+    assert (w.backlash.value(), w.z_backlash.value(), w.r_backlash.value()) == (50.0, 50.0, 1.0)
+    w.b_advanced.click()
+    assert d.isVisible()
+    w.z_backlash.setValue(80.0)
+    w.backlash.setValue(200.0)
+    s = MicroscopeSettings.load(bundle.settings.path)
+    assert (bundle.stage.z_backlash_um, s.stage_z_backlash_um) == (80.0, 80.0)
+    assert (bundle.stage.backlash_um, s.stage_backlash_um) == (200.0, 200.0)
+    w.close()
+    assert not d.isVisible()

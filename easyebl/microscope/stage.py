@@ -36,7 +36,9 @@ T 3528 /°).
   Y − backlash), then both to the target together – each pulls the other a little (S-3000: reversing one
   shifts the sample about 3 µm along the other), so the last leg is the same every time.
   R likewise ends turning + by at least :attr:`StageControl.r_backlash_deg`
-  (default 1°), at any angle.  Z and T move directly; ``approach=False`` skips it.
+  (default 1°), at any angle.  Z ends travelling in −, i.e. the sample going up, by at least
+  :attr:`StageControl.z_backlash_um` (default 50 µm): a move down, or up by less, first goes that much below the target –
+  never above it, towards the lens.  T moves directly; ``approach=False`` skips it.
 * **R turns endlessly** – endless mode (``O2 1``): the coordinate is signed and does not wrap at
   360° (observed).  An absolute R target is reached the short way (359° → 1° is +2°, through 360°);
   a relative one turns by what it says.  The controller's coordinate is never renamed (C2 on R keeps
@@ -93,6 +95,8 @@ TRACKBALL_MASK = "FF"
 #: X / Y always end a move travelling in + by at least this much (backlash clearing)
 DEFAULT_BACKLASH_UM = 50.0
 APPROACH_AXES = ("X", "Y")
+#: Z always ends a move travelling in − (the sample going up) by at least this much
+DEFAULT_Z_BACKLASH_UM = 50.0
 #: R always ends a move turning in + by at least this much (deg; backlash clearing)
 DEFAULT_R_BACKLASH_DEG = 1.0
 #: R's soft limits (I2 / I3) are set to ± this at the start-up settings (deg)
@@ -199,7 +203,7 @@ class StageControl:
 
     def __init__(self, link: MicroscopeLink, polling: bool = True, move_timeout_s: float = 600.0,
                  backlash_um: float = DEFAULT_BACKLASH_UM, settle_timeout_s: float = 30.0,
-                 r_backlash_deg: float = DEFAULT_R_BACKLASH_DEG,
+                 r_backlash_deg: float = DEFAULT_R_BACKLASH_DEG, z_backlash_um: float = DEFAULT_Z_BACKLASH_UM,
                  settle_poll_s: float = 0.2, trackball_speed: int = 1):
         if getattr(link, "role", "stage") != "stage":  # the SEM's link: the stage is on its companion
             if link.stage_link is None:
@@ -212,6 +216,8 @@ class StageControl:
         self.backlash_um = float(backlash_um)
         #: one-way approach for R (deg; 0: off)
         self.r_backlash_deg = float(r_backlash_deg)
+        #: one-way approach for Z, from below (µm; 0: off)
+        self.z_backlash_um = float(z_backlash_um)
         self.move_timeout_s = float(move_timeout_s)
         #: settling (module docstring): tolerance per axis, the wait limit, the pause between reads
         self.settle_tol: dict = dict(DEFAULT_SETTLE_TOL)
@@ -459,7 +465,8 @@ class StageControl:
         """The legs of a move to absolute *targets* from *current* positions: ``[targets]`` or
         ``[pre, targets]`` where *pre* puts X / Y at ``target − backlash`` (clamped at 0) for those
         whose final travel would not be at least ``+backlash``; R likewise at ``target − r_backlash``
-        (any angle: R's coordinate is signed).  X and Y both: always both, the same diagonal last leg."""
+        (any angle: R's coordinate is signed).  X and Y both: always both, the same diagonal last leg.  Z the other way
+        round: from ``target + z_backlash`` (below) up, unless it goes up by that much anyway; where it is already: stays."""
         b = self.backlash_um
         pre = {}
         both = all(a in targets for a in APPROACH_AXES)
@@ -472,6 +479,11 @@ class StageControl:
                 p = max(0.0, t - b)
                 if cur is None or abs(p - float(cur)) > 1e-6:
                     pre[a] = p
+        zb = self.z_backlash_um
+        if "Z" in targets and zb > 0:
+            cur, t = current.get("Z"), float(targets["Z"])
+            if cur is None or SKIP_BELOW["Z"] <= abs(float(cur) - t) and float(cur) - t < zb - 1e-6:
+                pre["Z"] = t + zb
         rb = self.r_backlash_deg
         if "R" in targets and rb > 0:
             cur = current.get("R")
@@ -483,7 +495,7 @@ class StageControl:
     def move(self, targets: dict, relative: bool = False, approach: bool = True,
              clear_z: bool = False, free: bool = True) -> concurrent.futures.Future:
         """Move to *targets* {axis: value} in µm (X/Y/Z) or degrees (R/T); ``relative`` adds
-        them to the current positions.  X / Y end with the one-way approach (module docstring)
+        them to the current positions.  X / Y, Z and R end with the one-way approach (module docstring)
         unless *approach* is False.  *clear_z* (absolute targets only): not all axes at once but one
         group after the other, the sample kept away from the lens (:meth:`clear_plan`).
         *free* False: the motors stay on after the move (no S2) until :meth:`free_motors` or the next move that
