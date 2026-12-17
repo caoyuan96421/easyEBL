@@ -84,6 +84,14 @@ def open_bundle(port: str | None, baudrate: int = 9600, settings: MicroscopeSett
         stage.backlash_um = float(settings.stage_backlash_um)
         stage.r_backlash_deg = float(settings.stage_r_backlash_deg)
         stage.z_backlash_um = float(settings.stage_z_backlash_um)
+        if settings.stage_correction:
+            from .correction import StageCorrection
+
+            try:
+                stage.set_correction(StageCorrection.from_dict(settings.stage_correction))
+                stage.set_correcting(bool(settings.stage_correcting))
+            except (ValueError, TypeError, AttributeError) as e:  # an edited file: moves stay as the encoders read
+                link.events.emit("error", f"stage: the X / Y correction in the settings is not used: {e}")
         stage.recover_checks = max(1, int(settings.stage_retry_tries))
         stage.recover_wait_s = max(0.0, float(settings.stage_retry_wait_s))
     return MicroscopeBundle(link, sem, stage, settings)

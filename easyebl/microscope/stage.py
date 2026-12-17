@@ -46,6 +46,10 @@ T 3528 /°).
   keeps it as read, and :attr:`StageControl.positions` shows it modulo 360 (0 … 360°).  A short way
   that would end beyond ±:data:`R_UNWIND_DEG` turns the long way instead, back towards 0, so the
   coordinate stays well inside the soft limits.
+* **Corrected X / Y** – :attr:`StageControl.correction` (:mod:`easyebl.microscope.correction`): the encoders are
+  wrong by a few µm, the same at every turn of the lead screws.  Switched on (:meth:`StageControl.set_correcting`;
+  off at the start) every position here – read or a target –
+  is the true one; :attr:`StageControl.encoder` keeps what the encoders read.
 * **Nothing to move** – the move first reads the commanded axes.  Per controller (X with Y, Z with T): when
   every commanded axis is less than :data:`SKIP_BELOW` from its target (1 µm; R / T 0.01°) they are left
   where they are; when any of them has to move, all of them are told to (C0 starts both motors anyway, and
@@ -204,7 +208,7 @@ class StageControl:
     def __init__(self, link: MicroscopeLink, polling: bool = True, move_timeout_s: float = 600.0,
                  backlash_um: float = DEFAULT_BACKLASH_UM, settle_timeout_s: float = 30.0,
                  r_backlash_deg: float = DEFAULT_R_BACKLASH_DEG, z_backlash_um: float = DEFAULT_Z_BACKLASH_UM,
-                 settle_poll_s: float = 0.2, trackball_speed: int = 1):
+                 settle_poll_s: float = 0.2, trackball_speed: int = 1, correction=None):
         if getattr(link, "role", "stage") != "stage":  # the SEM's link: the stage is on its companion
             if link.stage_link is None:
                 raise ValueError("the stage needs a port of its own (stage_port)")
@@ -227,6 +231,11 @@ class StageControl:
         self.settling: dict | None = None
         self.positions: dict = {a: None for a in AXES}  # physical (µm / deg)
         self.pulses: dict = {a: None for a in AXES}
+        #: X / Y as the encoders read them (µm); :attr:`positions` are the true ones (:attr:`correction`)
+        self.encoder: dict = {a: None for a in APPROACH_AXES}
+        self._correction = correction or None
+        self._correcting = False
+        self._correction_kept = ""  # who needs it to stay as it is (keep_correction)
         self.t_read: dict = {a: None for a in AXES}
         self._lock = threading.RLock()
         self._busy = False  # a move was accepted and has not ended
@@ -299,6 +308,53 @@ class StageControl:
         self.trackball_speed = speed
         return self.link.submit(lambda s: self._send_trackball(s.stage, speed), STAGE_CMD,
                                 f"stage: trackball speed {TRACKBALL_SPEEDS[speed].lower()}")
+
+    # ------------------------------------------------------------------ the encoders' periodic error
+    @property
+    def correction(self):
+        """The :class:`~easyebl.microscope.correction.StageCorrection` known (None: none) – used while
+        :attr:`correcting`."""
+        return self._correction
+
+    @property
+    def correcting(self) -> bool:
+        """The switch: positions and moves corrected (a correction is known and :meth:`set_correcting` on)."""
+        return self._correcting and self._correction is not None
+
+    def keep_correction(self, who: str = "") -> None:
+        """The correction cannot be changed while *who* needs it as it is (:class:`StageBusy`; "": it can again)."""
+        self._correction_kept = who or ""
+
+    def set_correcting(self, on: bool) -> None:
+        """The correction on or off, for every move and reading from now on (off at the start)."""
+        self._change(self._correction, bool(on))
+
+    def set_correction(self, correction) -> None:
+        """Another *correction* (None: none); whether it is used stays as it is."""
+        self._change(correction or None, self._correcting)
+
+    def _change(self, correction, on: bool) -> None:
+        with self._lock:
+            if self._busy:
+                raise StageBusy("a stage move is in progress: the correction cannot be changed now")
+            if self._correction_kept:
+                raise StageBusy(f"{self._correction_kept}: the X / Y correction cannot be changed now")
+            self._correction, self._correcting = correction, on
+            pos = {}
+            for a, e in self.encoder.items():
+                if e is not None:
+                    pos[a] = self.positions[a] = self._true(a, e)
+        if pos:
+            self.link.events.emit("stage", "", positions=pos)
+
+    def _true(self, axis: str, value: float) -> float:
+        c = self._correction if self._correcting else None
+        return value if c is None or axis not in APPROACH_AXES else c.true(axis, value)
+
+    def to_encoder(self, axis: str, value: float) -> float:
+        """What the encoder of *axis* reads at the true position *value*."""
+        c = self._correction if self._correcting else None
+        return float(value) if c is None or axis not in APPROACH_AXES else c.encoder(axis, value)
 
     # ------------------------------------------------------------------ state
     @staticmethod
@@ -374,6 +430,9 @@ class StageControl:
                 st._motion[a] = MotionState.IDLE
         self.started = self.send_startup()
         self.refresh()
+        if self._correction is not None:
+            self.link.events.emit("info", "stage connected again: if X or Y was turned by hand with its controller off, measure "
+                                          "the periodic error again (SEM → Tool → Stage periodic error…)")
 
     def _recovering_read(self, fn, u: int):
         """A read with one try; no answer: tried again after :attr:`recover_wait_s`, up to
@@ -447,6 +506,9 @@ class StageControl:
                 if a == "R":  # endless: shown 0 … 360° (the coordinate itself is in pulses)
                     v %= 360.0
                     v = 0.0 if v >= 360.0 - 1e-9 else v
+                if a in self.encoder:
+                    self.encoder[a] = v
+                    v = self._true(a, v)
                 self.positions[a] = v
                 self.t_read[a] = now
             pos = {a: self.positions[a] for a in vals}
@@ -671,13 +733,14 @@ class StageControl:
             return {a: self.positions[a] for a in AXES}
         legs = self.approach_plan(absolute, cur) if approach else [absolute]
         for a, v in absolute.items():  # before anything moves
-            _check_target(a, v)
+            _check_target(a, self.to_encoder(a, v))
         st = self.link.session.stage
         moved_all: set = set()
         for leg in legs:
             if self._stop_gen != gen:
                 raise concurrent.futures.CancelledError("stopped")
-            pulses = {a: to_pulses(a, v) for a, v in leg.items()}
+            pulses = {a: to_pulses(a, max(0.0, self.to_encoder(a, v)) if a in APPROACH_AXES else v)
+                      for a, v in leg.items()}
             ctrls = {_CONTROLLER[a] for a in pulses}
             started |= ctrls
             self._job(lambda s: s.stage.move(pulses, hold_partners=True, wait=False),

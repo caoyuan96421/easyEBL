@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import threading
+import time
 
 from PySide6 import QtCore, QtWidgets
 
@@ -144,6 +145,7 @@ class BackendHardware(LithoHardware):
         self.move_dialog = None  # the "Stage moving" dialog while a programmed move runs
         self.move_dialogs = 0  # how many were shown
         self._move_notes: list = []  # see move_notes
+        self._was_correcting: bool | None = None  # the stage's correction before the run (correct_stage)
         self.focus_prompt = None  # the "focus and stigmate" prompt while it waits
         self.on_focus_prompt = lambda on: None  # (GUI thread) True: the prompt shows, False: answered
 
@@ -328,6 +330,33 @@ class BackendHardware(LithoHardware):
         if was and not on and self.stage is not None:
             self._wait_not_busy(self.stage, 30.0)
             self.stage.free_motors(("X", "Y"))
+
+    def correct_stage(self, on):
+        st = self.stage
+        if st is None:
+            return ""
+        if on is None:  # the run is over
+            was, self._was_correcting = self._was_correcting, None
+            st.keep_correction("")
+            if was is None or was == st.correcting:
+                return ""
+            t = time.monotonic() + 30.0
+            while st.busy and time.monotonic() < t:  # (an aborted move still stopping)
+                time.sleep(0.05)
+            st.set_correcting(was)
+            return f"stage X / Y: periodic error correction {'on' if was else 'off'} again, as before the run"
+        if self._was_correcting is None:
+            self._was_correcting = st.correcting
+        self._wait_not_busy(st)
+        st.keep_correction("")
+        st.set_correcting(bool(on) and st.correction is not None)
+        st.keep_correction("a schedule is running")
+        if not on:
+            return "stage X / Y: not corrected for the periodic error (schedule settings)"
+        if st.correction is None:
+            return ("WARNING stage X / Y not corrected for the periodic error: never measured (SEM → Tool → Stage periodic "
+                    "error…)")
+        return f"stage X / Y: corrected for the periodic error ({st.correction.describe()}, measured {st.correction.measured})"
 
     def _wait_not_busy(self, st, timeout: float | None = None):
         if not st.busy:

@@ -233,6 +233,11 @@ class SEMWindow(QtWidgets.QMainWindow):
                                       "stage's present approach?")
         self.a_stage_check.triggered.connect(lambda _=False: self.stage_check())
         self.stage_check_dialog = None  # StageCheckDialog
+        self.a_stage_periodic = m.addAction("Stage &periodic error…")
+        self.a_stage_periodic.setToolTip("the error of the stage's X / Y that repeats at every turn of the lead screws: measure it "
+                                         "and correct it; save and load the curves")
+        self.a_stage_periodic.triggered.connect(lambda _=False: self.stage_periodic_error())
+        self.stage_periodic_dialog = None  # StagePeriodicDialog
 
     def stage_analysis(self):
         """Tool → Stage analysis: its window (one); modal only while it runs."""
@@ -241,6 +246,14 @@ class SEMWindow(QtWidgets.QMainWindow):
         if self.stage_analysis_dialog is None:
             self.stage_analysis_dialog = StageAnalysisDialog(self, parent=self)
         return self._show_stage_tool(self.stage_analysis_dialog)
+
+    def stage_periodic_error(self):
+        """Tool → Stage periodic error: its window (one); modal only while it measures."""
+        from .periodic import StagePeriodicDialog
+
+        if self.stage_periodic_dialog is None:
+            self.stage_periodic_dialog = StagePeriodicDialog(self, parent=self)
+        return self._show_stage_tool(self.stage_periodic_dialog)
 
     def stage_check(self):
         """Tool → Stage backlash check: its window (one); modal only while it runs."""
@@ -1454,7 +1467,7 @@ class SEMWindow(QtWidgets.QMainWindow):
         self.cancel_pick()
         if self.vibration is not None:
             self.vibration.close()
-        for d in (self.stage_analysis_dialog, self.stage_check_dialog):
+        for d in (self.stage_analysis_dialog, self.stage_check_dialog, self.stage_periodic_dialog):
             if d is not None:
                 d.abort()
                 d.close()

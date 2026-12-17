@@ -19,10 +19,10 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...gui.folders import documents_dir
 from ..engine import SCAN_SPEEDS, speed_by_name
-from ..stage_analysis import (NAMES, TESTS, AnalysisCancelled, AnalysisConfig, AnalysisError, AnalysisRig, CheckConfig,
-                              StageAnalysis, check_plan, estimate_s, plan, summary_text, travel)
+from ..stage_analysis import (NAMES, TESTS, AnalysisCancelled, AnalysisConfig, AnalysisError, AnalysisRig,
+                              CheckConfig, StageAnalysis, check_plan, estimate_s, plan, summary_text, travel)
 
-__all__ = ["SEMAnalysisRig", "StageAnalysisRun", "StageAnalysisDialog", "StageCheckDialog", "save_png"]
+__all__ = ["SEMAnalysisRig", "StageAnalysisRun", "StageAnalysisDialog", "StageCheckDialog", "StageTool", "save_png"]
 
 PIXELS = (512, 1024, 2048)
 TIPS = {
@@ -160,6 +160,15 @@ class StageAnalysisRun(QtCore.QObject):
     def _arrive(self):
         self.rig.go(*self.reference)
 
+    def _analysis(self):
+        return StageAnalysis(self.rig, self.cfg, self.reference, self.m, self.folder, self.toward,
+                             float(self.rig.engine.calibration.field_size_um), self.info, on_event=self.event.emit,
+                             trials=self.trials).run()
+
+    def _last_steps(self, out) -> list:
+        """[(what went wrong when it fails, f)] at the very end, *out*: the result."""
+        return []
+
     def _work(self):
         out, why, before = None, "", None
         say = lambda t: self.event.emit("log", {"text": t})  # noqa: E731
@@ -170,9 +179,7 @@ class StageAnalysisRun(QtCore.QObject):
             self._magnification(self.cfg.magnification)
             say("the stage goes to the sample")
             self._arrive()
-            a = StageAnalysis(self.rig, self.cfg, self.reference, self.m, self.folder, self.toward,
-                              float(self.rig.engine.calibration.field_size_um), self.info, on_event=self.event.emit, trials=self.trials)
-            out = a.run()
+            out = self._analysis()
         except BaseException as e:  # noqa: BLE001 - shown in the window
             out = getattr(e, "summary", None)
             why = "aborted" if isinstance(e, AnalysisCancelled) else f"{type(e).__name__}: {e}"
@@ -182,6 +189,7 @@ class StageAnalysisRun(QtCore.QObject):
             steps.insert(0, ("the stage is not back at the sample", self._arrive))
         if before:
             steps.append((f"the magnification is not back at ×{before:g}", lambda: self._magnification(before)))
+        steps += self._last_steps(out)
         for text, fn in steps:
             try:
                 fn()
@@ -194,16 +202,99 @@ class StageAnalysisRun(QtCore.QObject):
             pass
 
 
-class StageAnalysisDialog(QtWidgets.QDialog):
-    """*window*: the SEM window (its engine, bundle and stage mirror)."""
-
-    TITLE, FOLDER = "Stage analysis", "stage analysis"
+class StageTool(QtWidgets.QDialog):
+    """What the windows that move the stage by themselves share.  *window*: the SEM window (its engine, bundle and stage
+    mirror); ``run``: the :class:`StageAnalysisRun` in progress."""
 
     def __init__(self, window, parent=None):
         super().__init__(parent)
         self.window_ = window
         self.run: StageAnalysisRun | None = None
         self.folder: str | None = None
+
+    def _fill(self, sample, mag, default: float) -> tuple:
+        """The stage positions into the combo *sample* (the Faraday cup first), the magnifications into *mag* once; the
+        Stage center."""
+        from ...litho.settings import LithoSettings
+        from ...microscope import MAGNIFICATIONS
+
+        s = LithoSettings.shared()
+        at = sample.currentText()
+        sample.blockSignals(True)
+        sample.clear()
+        for p in sorted(s.stage_positions, key=lambda p: p.role != "faraday"):
+            if p.role != "centre" and (p.x or p.y):
+                sample.addItem(p.name, (float(p.x), float(p.y)))
+        sample.addItem("Where the stage is now", None)
+        sample.setCurrentIndex(max(0, sample.findText(at)))
+        sample.blockSignals(False)
+        if not mag.count():
+            mag.blockSignals(True)  # (the caller describes it when all is filled)
+            for m in MAGNIFICATIONS:
+                if m <= 1000:
+                    mag.addItem(f"×{m:g}", m)
+            mag.setCurrentIndex(max(0, mag.findData(default)))
+            mag.blockSignals(False)
+        return tuple(float(v) for v in s.stage_centre)
+
+    def _field_um(self, mag: float) -> float:
+        fs = getattr(self.window_, "field_scale", None)
+        return float(fs.k_um) / mag if fs is not None else 1000.0
+
+    def problem(self) -> str | None:
+        """Why it cannot start now."""
+        w = self.window_
+        b = w.bundle
+        st = w._stage()
+        if st is None or getattr(b, "sem", None) is None:
+            return "the microscope and its stage are not connected"
+        if w.run_lock:
+            return "a lithography schedule is running"
+        if st.busy:
+            return "the stage is moving"
+        if w.align_run is not None or (w.busy is not None and not w.busy.is_done):
+            return "the SEM window is busy"
+        if w.engine.handle.manager.lease is not None:
+            return f"the scan DAQ is in use by {w.engine.handle.manager.lease.owner}"
+        return None
+
+    def _set_modal(self, on: bool) -> None:
+        """Modal for the whole program while the stage moves by itself (a shown window has to be shown again)."""
+        shown = self.isVisible()
+        if shown:
+            self.hide()
+        self.setWindowModality(QtCore.Qt.ApplicationModal if on else QtCore.Qt.NonModal)
+        if shown:
+            self.show()
+
+    def abort(self) -> None:
+        if self.run is not None:
+            self.b_abort.setEnabled(False)
+            self.status.setText("Aborting: the stage stops")
+            self.run.cancel()
+
+    def open_folder(self) -> None:
+        if self.folder:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(self.folder))
+
+    def reject(self):  # Esc, the close button: not while it runs
+        if self.run is None:
+            super().reject()
+
+    def closeEvent(self, ev):  # noqa: N802
+        if self.run is not None:
+            ev.ignore()
+        else:
+            super().closeEvent(ev)
+
+
+class StageAnalysisDialog(StageTool):
+    """*window*: the SEM window (its engine, bundle and stage mirror)."""
+
+    TITLE, FOLDER = "Stage analysis", "stage analysis"
+
+    def __init__(self, window, parent=None):
+        super().__init__(window, parent)
         self.summary: dict | None = None
         self._last = ""  # the last error or result line
         self.setWindowTitle(self.TITLE)
@@ -329,25 +420,7 @@ class StageAnalysisDialog(QtWidgets.QDialog):
     # ---------------------------------------------------------------- the set-up
     def refresh(self) -> None:
         """The stage positions and the magnifications now."""
-        from ...litho.settings import LithoSettings
-        from ...microscope import MAGNIFICATIONS
-
-        s = LithoSettings.shared()
-        at = self.sample.currentText()
-        self.sample.blockSignals(True)
-        self.sample.clear()
-        for p in sorted(s.stage_positions, key=lambda p: p.role != "faraday"):
-            if p.role != "centre" and (p.x or p.y):
-                self.sample.addItem(p.name, (float(p.x), float(p.y)))
-        self.sample.addItem("Where the stage is now", None)
-        self.sample.setCurrentIndex(max(0, self.sample.findText(at)))
-        self.sample.blockSignals(False)
-        self.centre = tuple(float(v) for v in s.stage_centre)
-        if not self.mag.count():
-            for m in MAGNIFICATIONS:
-                if m <= 1000:
-                    self.mag.addItem(f"×{m:g}", m)
-            self.mag.setCurrentIndex(max(0, self.mag.findData(100)))
+        self.centre = self._fill(self.sample, self.mag, 100)
         self._describe()
 
     def config(self) -> AnalysisConfig:
@@ -370,10 +443,6 @@ class StageAnalysisDialog(QtWidgets.QDialog):
 
     def toward(self, ref) -> tuple:
         return tuple(1 if c >= r else -1 for c, r in zip(self.centre, ref))
-
-    def _field_um(self, mag: float) -> float:
-        fs = getattr(self.window_, "field_scale", None)
-        return float(fs.k_um) / mag if fs is not None else 1000.0
 
     def _plan(self, cfg, way) -> list:
         return plan(cfg, way, self._field_um(cfg.magnification))
@@ -415,24 +484,6 @@ class StageAnalysisDialog(QtWidgets.QDialog):
         self.b_start.setEnabled(not on)
         self.b_abort.setEnabled(on)
         self.b_folder.setEnabled(self.folder is not None and os.path.isdir(self.folder))
-
-    # ---------------------------------------------------------------- the run
-    def problem(self) -> str | None:
-        """Why it cannot start now."""
-        w = self.window_
-        b = w.bundle
-        st = w._stage()
-        if st is None or getattr(b, "sem", None) is None:
-            return "the microscope and its stage are not connected"
-        if w.run_lock:
-            return "a lithography schedule is running"
-        if st.busy:
-            return "the stage is moving"
-        if w.align_run is not None or (w.busy is not None and not w.busy.is_done):
-            return "the SEM window is busy"
-        if w.engine.handle.manager.lease is not None:
-            return f"the scan DAQ is in use by {w.engine.handle.manager.lease.owner}"
-        return None
 
     def start(self, confirm: bool = True) -> bool:
         why = self.problem()
@@ -485,21 +536,6 @@ class StageAnalysisDialog(QtWidgets.QDialog):
         self.run.start()
         return True
 
-    def _set_modal(self, on: bool) -> None:
-        """Modal for the whole program while the stage moves by itself (a shown window has to be shown again)."""
-        shown = self.isVisible()
-        if shown:
-            self.hide()
-        self.setWindowModality(QtCore.Qt.ApplicationModal if on else QtCore.Qt.NonModal)
-        if shown:
-            self.show()
-
-    def abort(self) -> None:
-        if self.run is not None:
-            self.b_abort.setEnabled(False)
-            self.status.setText("Aborting: the stage stops")
-            self.run.cancel()
-
     def _event(self, kind: str, d) -> None:
         if kind == "trial":
             if self._first is None:
@@ -541,21 +577,6 @@ class StageAnalysisDialog(QtWidgets.QDialog):
         self.window_.notify(f"{self.TITLE}: " + self._last)
         self._buttons()
 
-    def open_folder(self) -> None:
-        if self.folder:
-            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(self.folder))
-
-    def reject(self):  # Esc, the close button: not while it runs
-        if self.run is None:
-            super().reject()
-
-    def closeEvent(self, ev):  # noqa: N802
-        if self.run is not None:
-            ev.ignore()
-        else:
-            super().closeEvent(ev)
-
-
 class StageCheckDialog(StageAnalysisDialog):
     """Tool → Stage backlash check: the same point reached from all directions with the stage's own moves."""
 
@@ -595,7 +616,7 @@ class StageCheckDialog(StageAnalysisDialog):
             st = self.window_._stage()
             if st is not None:
                 self.info.setText(self.info.text() + f"\nThe stage's own moves: X/Y approach {st.backlash_um:g} µm (set in the "
-                                                     "Stage panel).")
+                                                     "Stage group, Advanced…).")
 
     def _finished(self, summary, why):
         super()._finished(summary, why)

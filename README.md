@@ -305,6 +305,20 @@ Open → *SEM imaging*.  The window looks and works like a commercial SEM screen
   imaged.  It passes when every arrival is within *Target* (2 µm) of their mean in X and in Y, whatever the encoders
   say; a steady drift is taken out and shown.  Not passed: it says whether the error depends on where the move came
   from (the approach is too short) or not (slips).  Logged like the stage analysis, in `Documents\easyEBL\stage check`.
+* **Tool → Stage periodic error…**: the error of the stage's X and Y that repeats at every 1 mm turn of the lead screws – what the
+  backlash check cannot see, as it always returns to one point.  Two plots show the curve in use for X and for Y over one
+  turn (grey: switched off) and where the stage is now.  *Measure…* (about 3 min) steps X, then Y over two turns around
+  the sample, 18 images each; the points and the new curve appear as it goes.  **The new curves are used right away**; if the points
+  scatter by more than 1.5 µm the old ones stay.  The surface needs detail (dirt, scratches) in focus.  *Clear* forgets
+  the curves, *Save…* / *Load…* keep them in a file.  Each run is kept in `Documents\easyEBL\stage periodic error`.
+  **Measure again after X or Y was turned by hand with the stage controller off**: the error is then shifted, and easyEBL
+  cannot notice it.
+* **Correct X/Y** (Stage group, *Advanced…*): the switch that uses the measured periodic error – in every X / Y move and every position
+  shown; off at first.  On the S-3000 (2026-12-16) random targets were then reached within 1.2 µm rms, 93 % within 2 µm (off: 5.2 µm).
+  It holds for moves that end with the normal X/Y approach.  Switching it shifts the positions by up to 8 µm: align
+  the chip again.
+  A schedule switches it by its own setting while it runs (*Schedule settings… → Use periodic error correction for XY
+  stage*, on by default) and back afterwards.
 * **Corrected View** (toolbar): the image turned into the **chip's coordinates** (CCS: the chip's map in
   force – typed or measured by Global Align – and the field rotation, so markers look as in the GDS) or the
   **stage's** (STS: the field rotation of the field size's field calibration turned back, the stage mirror
@@ -592,7 +606,7 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
     by a value; a value turns orange while its axis moves, red on a limit or fault), then **R** – an
     angle box with Read and Set (it follows the background reads while it has no focus; R turns
     endlessly, the short way: 359° → 1° is +2°, −5° is 355°) – with Auto-read and **Advanced…** (the
-    X/Y, Z and R approaches) on the line under them, then the
+    X/Y, Z and R approaches and *Correct X/Y*) on the line under them, then the
     **Trackball** slider: Slow, Medium (the SEM PC's) or Fast (twice the SEM PC's fast: gain 8
     instead of 4), sent to the stage controller at once and at every start;
   - the **stage positions**, one per line: *Calibration Position*, *Faraday Cup* and *Stage

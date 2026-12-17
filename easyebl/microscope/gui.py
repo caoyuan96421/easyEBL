@@ -576,7 +576,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.b_r_set)
         lay.addLayout(r)
         self._r_shown = None  # the time of the R read shown in the box
-        # Auto-read, and Advanced…: the approaches
+        # Auto-read, and Advanced…: the approaches and the correction
         r = QtWidgets.QHBoxLayout()
         self.cb_poll = QtWidgets.QCheckBox("Auto-read")
         self.cb_poll.setChecked(st.polling)
@@ -586,7 +586,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.cb_poll)
         r.addStretch(1)
         self.b_advanced = QtWidgets.QPushButton("Advanced…")
-        self.b_advanced.setToolTip("how the stage's moves end (the approaches against backlash)")
+        self.b_advanced.setToolTip("how the stage's moves end (the approaches against backlash), and the correction of X / Y")
         self.b_advanced.clicked.connect(self.stage_advanced)
         r.addWidget(self.b_advanced)
         lay.addLayout(r)
@@ -729,6 +729,11 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                                    "a move ending in − overshoots and comes back), at any angle; 0: off")
         self.r_backlash.valueChanged.connect(self._r_backlash_changed)
         form.addRow("R approach", self.r_backlash)
+        self.cb_correct = QtWidgets.QCheckBox("Correct X/Y")  # the periodic error of the drives: the switch
+        self.cb_correct.toggled.connect(self._correct_changed)
+        self._correct_shown = None
+        self._sync_correct()
+        form.addRow(self.cb_correct)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
         bb.rejected.connect(d.close)
         form.addRow(bb)
@@ -759,6 +764,39 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
     def _r_backlash_changed(self, v):
         self.settings.stage_r_backlash_deg = float(v)
         self.stage.r_backlash_deg = float(v)
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+
+    def _sync_correct(self):
+        """The switch as the stage has it (also changed by SEM → Tool → Stage periodic error and by a schedule)."""
+        c, on = self.stage.correction, self.stage.correcting
+        if self._correct_shown == (c, on) and self.cb_correct.isChecked() == on:
+            return
+        self._correct_shown = (c, on)
+        self.cb_correct.blockSignals(True)
+        self.cb_correct.setChecked(on)
+        self.cb_correct.blockSignals(False)
+        self.cb_correct.setEnabled(c is not None)
+        self.cb_correct.setToolTip(
+            "the stage's X / Y encoders read wrong by a few µm, the same at every turn of the lead screws (1 mm): corrected "
+            "in every move and position shown – "
+            + (c.describe() if c is not None else "not measured yet (SEM → Tool → Stage periodic error…)")
+            + ".  Switching it shifts all positions by up to that much: align the chip again.  A schedule switches it by "
+              "its own setting while it runs")
+
+    def _correct_changed(self, on):
+        try:
+            self.stage.set_correcting(bool(on))
+        except RuntimeError as e:  # the stage is moving
+            self.cb_correct.blockSignals(True)
+            self.cb_correct.setChecked(self.stage.correcting)
+            self.cb_correct.blockSignals(False)
+            self.notify(str(e))
+            return
+        self.settings.stage_correcting = bool(on)
+        self.notify("stage: X / Y " + ("corrected for the drives' periodic error" if on else "as the encoders read"))
         try:
             self.settings.save()
         except OSError:
@@ -957,6 +995,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                 self.dro[a].setStyleSheet(_DRO_STYLE % _STATE_COLOR.get(state, "#7f7"))
                 self.dro[a].setToolTip(f"{a}: {state} – double-click: move {a}")
         self._show_move_state()
+        self._sync_correct()
         self.l_poll.setText(self._poll_text())
 
     def _sync_links(self):

@@ -526,6 +526,23 @@ def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
     w.close()
 
 
+def test_the_switch_of_the_stage_correction(qtbot, bundle):
+    from easyebl.microscope.correction import AxisCorrection, StageCorrection
+    from easyebl.microscope.gui import MicroscopeWindow
+
+    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False)
+    qtbot.addWidget(w)
+    assert not w.cb_correct.isEnabled() and "not measured" in w.cb_correct.toolTip()
+    bundle.stage.set_correction(StageCorrection({"X": AxisCorrection(((1000.0, 5.0, 0.0),))}))
+    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False)
+    qtbot.addWidget(w)
+    assert w.cb_correct.isEnabled() and not w.cb_correct.isChecked()  # off until switched on
+    w.cb_correct.click()
+    assert bundle.stage.correcting and MicroscopeSettings.load(bundle.settings.path).stage_correcting
+    assert bundle.stage.positions["X"] != bundle.stage.encoder["X"]
+    w.cb_correct.click()
+    assert not bundle.stage.correcting and bundle.stage.positions["X"] == bundle.stage.encoder["X"]
+
 def test_the_stage_groups_advanced_dialog(qtbot, bundle):
     from easyebl.microscope.gui import MicroscopeWindow
 
@@ -534,7 +551,7 @@ def test_the_stage_groups_advanced_dialog(qtbot, bundle):
     w.show()
     d = w.advanced_dialog
     assert not d.isVisible() and not d.isModal()
-    assert all(x.window() is d for x in (w.backlash, w.z_backlash, w.r_backlash)) and w.cb_poll.window() is w
+    assert all(x.window() is d for x in (w.backlash, w.z_backlash, w.r_backlash, w.cb_correct)) and w.cb_poll.window() is w
     assert (w.backlash.value(), w.z_backlash.value(), w.r_backlash.value()) == (50.0, 50.0, 1.0)
     w.b_advanced.click()
     assert d.isVisible()

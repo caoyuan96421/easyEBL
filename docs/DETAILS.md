@@ -555,6 +555,7 @@ Top level:
 | `order` | str | "least_travel" | unused |
 | `on_out_of_field` | "ask" / "skip" / "abort" | "ask" | Pattern outside the FoV |
 | `max_z_change_um` | float | 2000.0 | Largest Z move |
+| `periodic_correction` | bool | true | Use periodic error correction for XY stage |
 
 Field setting: `{"column": {…}, "beam_calibration": {…}, "beam_current": {…}, "chips": […]}`. Every step object also has `type`, `label` (str, ""), `enabled` (bool, true; forced true for the 3 fixed steps).
 
@@ -1566,6 +1567,19 @@ Menu *Tool → Stage backlash check…* (`SEMWindow.stage_check`, `StageCheckDia
 - Judged: the offset (true − encoder) of each arrival minus a straight line over time; in X and Y ≤ *Target* (2 µm) → `PASSED`. The encoders' own difference is shown, not counted (exposures correct for the position read).
 - Why not passed: the range of the directions' means > 1.5 × the largest difference between rounds → "the approach is too short", else slips or drift. Needs 2 rounds.
 - No scale test: the image is at the same place each time, a few % of scale error do not matter.
+
+Menu *Tool → Stage periodic error…* (`SEMWindow.stage_periodic_error`, `sem/periodic.py`: `StagePeriodicDialog`, `PeriodicRun`; measurement, fit and files: `imaging/periodic.py`, no Qt).
+
+- Why again: the shape belongs to the screw, the phase to the controller's count. Turned by hand with the controller off, the count stays and the phase is wrong; nothing shows it. `StageControl.reconnected` only reminds of it.
+- Stops: per axis 17 equal steps (117.6 µm) over 2 turns, 18 images, always in +, motors held; the first stop with the stage's own approach. 17, not 16: the second turn's stops lie between the first's, 17 phases. With 8 per turn the sine of the 4th harmonic is 0 at every stop.
+- True movement: each image against the one before in 3 × 3 fixed parts of the field (36 % each). The scan's scale is not calibrated here (measured: Y 7 … 19 % off, X 1 … 4 %): each part is divided by its own scale (median of image step / encoder step), what still differs by a constant is taken out by a median polish (`true_path`). Allowed: ± 35 % (`MAX_SCALE_OFF`). Parts > 3 µm off the others or with a match quality < 6 are not used; fewer than 3 good parts: the image is taken again once, then the measurement ends.
+- Fit (`fit_error`): straight line (scale, drift) + cos, sin of 1000, 500, 333, 250 µm of the encoder's reading; 18 points, 10 parameters. Not used when the scatter is > 1.5 µm (`MAX_SCATTER_UM`).
+- Against the 5.4 mm sweep of 2026-12-16 (real images, 18 stops picked from it, several places): 0.3 … 0.9 µm rms from its curve, one place refused (scatter 3.7 µm).
+- The correction is off while it measures. At the end: new curves → `set_correction`, switched on, saved in `microscope.json`; stopped or refused → curves and switch as before.
+- Needs a field ≥ 726 µm (`PeriodicConfig.validate`): ×100 (default), not ×200.
+- Files: curves `{"kind": "easyEBL stage periodic error", "axes": {"X": [[period, cos, sin], …], "Y": …}, "measured", "note"}`; each run `result.json` (points, waves, scatter, the curves before) and `images`.
+- Correction: `easyebl/microscope/correction.py` (`StageCorrection`, `AxisCorrection`: true = encoder + Σ cos·cos(2π·encoder/P) + sin·sin(…)), in `StageControl` (`set_correction`, `set_correcting`; `correcting` = the switch, `encoder` = the readings as they are): targets → encoder before `M0`, readings → true in `_read_controller`. Kept in `microscope.json`: `stage_correction`, `stage_correcting` (default off). The period is the lead screw's, 1 mm (5.4 turns measured: X 1002, Y 1005 ± 7 µm).
+- Schedules: `ScheduleSettings.periodic_correction` (default true). `LithoHardware.correct_stage(True / False)` before the first move, `correct_stage(None)` at every end. Meanwhile `StageControl.keep_correction` refuses any change (`StageBusy`). Never measured: the run goes on uncorrected with a WARNING in the log.
 
 | Key | Action |
 |---|---|

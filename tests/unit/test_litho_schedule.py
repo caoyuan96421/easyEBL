@@ -2090,3 +2090,20 @@ def test_the_stage_is_held_from_a_fields_move_until_it_is_written_or_given_up(fr
     assert during[first - 1] == ("move", True)  # the move to the field's centre
     moves = [c for c in hw.calls[hw.holds[0][1]:hw.holds[1][1]] if c[0] == "move"]
     assert len(moves) == (2 if how == "retry" else 1)  # in one field: one hold over both
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_the_stage_correction_is_switched_for_the_run(frac_gds, on):
+    """Before anything moves, and back as it was at the end – whatever the end."""
+    _, hw, r, _ = _frac_run(frac_gds)
+    old = r.schedule.to_dict()
+    del old["settings"]["periodic_correction"]
+    assert r.schedule.settings.periodic_correction is True and Schedule.from_dict(old).settings.periodic_correction is True
+    r.schedule.settings.periodic_correction = on
+    assert Schedule.from_dict(r.schedule.to_dict()).settings.periodic_correction is on
+    hw.calls.clear()
+    hw.corrected.clear()
+    hw.fail["move"] = [RuntimeError("no")]
+    assert r.run(N_FIXED) == "failed"
+    first = next(k for k, c in enumerate(hw.calls) if c[0] == "move")
+    assert [c for c, _ in hw.corrected] == [on, None] and hw.corrected[0][1] <= first

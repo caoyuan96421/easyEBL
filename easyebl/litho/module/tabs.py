@@ -1494,7 +1494,7 @@ class ScheduleTab(QtWidgets.QWidget):
         self.settings_dialog = d
         self.b_settings = QtWidgets.QPushButton("Schedule settings…")
         self.b_settings.setToolTip("Pattern outside the FoV, area fill direction, largest Z move, beam delay and image "
-                                   "lag correction")
+                                   "lag correction, stage periodic error correction")
         self.b_settings.clicked.connect(lambda: (self._show_delays(), self.settings_dialog.exec()))
         bar.insertWidget(bar.indexOf(self.b_clear_current), self.b_settings)
         self.s_maxz = _spin(2000.0, 1, 50000, 0, " µm", 100)
@@ -1509,6 +1509,12 @@ class ScheduleTab(QtWidgets.QWidget):
         self.s_lag, self.s_lag_us, self.l_lag = self._delay_row(
             sf, "Lag in images", "The detector signal is late by the beam's and the detector's delay, which shifts an "
             "image along the scan: the run's images (markers, calibrations) are corrected for it", 0.0)
+        self.s_periodic = QtWidgets.QCheckBox("Use periodic error correction for XY stage")
+        self.s_periodic.setToolTip("While the schedule runs, the stage's X / Y moves and positions are corrected for the error that "
+                                   "repeats at every turn of the lead screws (measured with SEM → Tool → Stage periodic "
+                                   "error…).  Afterwards the switch in the Stage group's Advanced… is as before")
+        sf.addRow(self.s_periodic)
+        self.s_periodic.toggled.connect(self._settings_edited)
         self.s_policy.currentIndexChanged.connect(self._settings_edited)
         self.s_fill.currentIndexChanged.connect(self._settings_edited)
         self.s_maxz.valueChanged.connect(self._settings_edited)
@@ -1570,6 +1576,9 @@ class ScheduleTab(QtWidgets.QWidget):
             w.blockSignals(True)
             w.setValue(val)
             w.blockSignals(False)
+        self.s_periodic.blockSignals(True)
+        self.s_periodic.setChecked(bool(st.periodic_correction))
+        self.s_periodic.blockSignals(False)
         for w, val in ((self.s_policy, self.s_policy.findData(st.on_out_of_field)),
                        (self.s_fill, self.s_fill.findText(st.fill_direction.upper())),
                        (self.s_delay, self.s_delay.findData(st.beam_delay)),
@@ -1958,6 +1967,7 @@ class ScheduleTab(QtWidgets.QWidget):
         st.max_z_change_um = float(self.s_maxz.value())
         st.beam_delay, st.beam_delay_us = self.s_delay.currentData(), float(self.s_delay_us.value())
         st.image_lag, st.image_lag_us = self.s_lag.currentData(), float(self.s_lag_us.value())
+        st.periodic_correction = self.s_periodic.isChecked()
         self._show_delays()
         self.changed.emit()
 

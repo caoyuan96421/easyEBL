@@ -6,7 +6,16 @@
   link kept disconnecting and reconnecting) is brought out by dummy reads instead of counting as an error, also right after *Reconnect*.
 - Stage: Z moves now always end with the sample travelling up, by at least the new *Z approach* (50 µm; 0: off). A move
   down goes that much below the target first, never above it.
-- Stage group: the approaches moved to **Advanced…**, next to *Auto-read*.
+- Stage group: the approaches and *Correct X/Y* moved to **Advanced…**, next to *Auto-read*.
+- Stage: **Correct X/Y** (Stage group, *Advanced…*, off at first) corrects the periodic error of the stage's X and Y drives, up to
+  ± 8 µm in X and ± 3 µm in Y, repeating at every 1 mm turn of the lead screws. Tested on the S-3000 with 71 random targets
+  within 5 mm of the Faraday cup: 1.2 µm rms off instead of 5.2, 93 % within 2 µm.
+- SEM: *Tool → Stage periodic error…* measures that error in about 3 minutes (18 images along X, then Y, over two turns), shows
+  it over one turn and puts the new curves to use. The curves can be saved, loaded and cleared. Measure again after X or Y
+  was turned by hand with the stage controller off: the error is then shifted, which easyEBL cannot see.
+- Lithography: *Schedule settings… → Use periodic error correction for XY stage* (on by default, also for older schedules)
+  switches the correction for the run; afterwards that switch is as before. Align the chip again
+  before continuing a job that was aligned without it.
 - Field calibration: the images are mapped through the whole beam calibration (scale, shear and distortion) before they
   are matched; before, the distortion was ignored. A bias of about 2 % of the angle towards zero is gone too. On a
   simulated beam with everything wrong the angle is now right within 0.15 mrad (before: 1 mrad). Measure it again.

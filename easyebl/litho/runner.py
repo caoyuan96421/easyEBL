@@ -315,6 +315,11 @@ class LithoHardware:
         (now, when they were held)."""
         self.stage_held = bool(on)
 
+    def correct_stage(self, on: bool | None) -> str:
+        """The stage's X / Y corrected for the periodic error of its drives (True) or not (False) from now on; None: as it
+        was before the first call.  What came of it, for the log ("": nothing to say)."""
+        return ""
+
     def move_notes(self) -> list:
         """What the moves since the last call had to say (failures and the user's answers), for the log."""
         return []
@@ -590,6 +595,7 @@ class SimulatedHardware(LithoHardware):
         self.error_answers: list = []  # what ask_error() answers, in turn (or f(report)); then "abort"
         self.errors: list = []  # the RunError of each ask_error
         self.holds: list = []  # each hold_stage: (on, how many calls were made before it)
+        self.corrected: list = []  # each correct_stage: (on, how many calls were made before it)
         self.link_state = None  # link_problem() (None: connected); resync_link() clears it
         self.resync_fails = 0  # how many resync_link() calls fail before one works
 
@@ -641,6 +647,10 @@ class SimulatedHardware(LithoHardware):
     def hold_stage(self, on):
         super().hold_stage(on)
         self.holds.append((bool(on), len(self.calls)))
+
+    def correct_stage(self, on):
+        self.corrected.append((on, len(self.calls)))
+        return ""
 
     def move_stage(self, x, y, z=None):
         self.calls.append(("move", x, y) if z is None else ("move", x, y, z))
@@ -1224,6 +1234,9 @@ class ScheduleRunner:
             self._need_link()
             self.hw.prepare_run()
             self.log("SEM: RUN mode, Slow scan 2")
+            said = self.hw.correct_stage(bool(self.schedule.settings.periodic_correction))
+            if said:
+                self.log(said)
             self._prepare_lag()
             if fset is not None and start != self.schedule.field_start(fset):
                 self._resume_column(fset)
@@ -1268,6 +1281,12 @@ class ScheduleRunner:
                 self.hw.set_image_lag(None)
             except Exception as e:  # noqa: BLE001 - the run is over
                 self.log(f"WARNING the SEM window's lag compensation was not set back: {e}")
+            try:
+                said = self.hw.correct_stage(None)
+                if said:
+                    self.log(said)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"WARNING the stage's X / Y correction was not set back: {e}")
         self.log(msg)
         self._emit("finished", state=self.state, message=msg)
         return self.state

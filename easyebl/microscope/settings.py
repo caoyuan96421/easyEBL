@@ -39,6 +39,10 @@ class MicroscopeSettings:
     stage_z_backlash_um: float = 50.0
     #: R one-way approach (backlash clearing), degrees; 0: off
     stage_r_backlash_deg: float = 1.0
+    #: the periodic error of the X / Y drives (easyebl.microscope.correction, StageCorrection.to_dict; None: not
+    #: measured), and the switch: used or not
+    stage_correction: dict | None = None
+    stage_correcting: bool = False
     #: a stage read with no answer (the stage may be in use): tries in all before the stage link is
     #: not connected, and the wait between them (s)
     stage_retry_tries: int = 3

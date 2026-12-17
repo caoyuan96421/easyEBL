@@ -404,7 +404,8 @@ class StageAnalysis:
         self.folder = folder
         self.info = dict(info or {})
         self.check = isinstance(cfg, CheckConfig)
-        self.trials = trials if trials is not None else check_plan(cfg) if self.check else plan(cfg, toward, field_um)
+        self.trials = (trials if trials is not None else check_plan(cfg) if self.check
+                       else plan(cfg, toward, field_um))
         self.records: list = []
         self.on_event = on_event or (lambda kind, data: None)
         self.warning: str | None = None

@@ -1046,6 +1046,8 @@ class ScheduleSettings:
     #: the run's images (marks, calibrations): corrected for the lag of beam + detector – as above
     image_lag: str = "calibrated"
     image_lag_us: float = 0.0  # typed
+    #: the stage's X / Y corrected for the periodic error of its drives while the schedule runs (off: not)
+    periodic_correction: bool = True
 
 
 class Schedule:

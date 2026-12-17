@@ -387,6 +387,9 @@ def test_editor_types_chips_and_warnings(win, demo):
     tab.s_maxz.setValue(1500.0)
     tab.s_policy.setCurrentIndex(tab.s_policy.findData("skip"))
     assert win.schedule.settings.max_z_change_um == 1500.0 and win.schedule.settings.on_out_of_field == "skip"
+    assert tab.s_periodic.text() == "Use periodic error correction for XY stage" and tab.s_periodic.isChecked()
+    tab.s_periodic.click()
+    assert win.schedule.settings.periodic_correction is False
 
 
 def test_menu_bar(win):
@@ -2115,6 +2118,89 @@ def test_stage_backlash_check_in_the_program(ui, qtbot):
     assert d.summary["arrivals"] == 9 and d.text.toPlainText().startswith("PASSED") and "stage check" in d.folder
     assert all(m["own_approach"] for m in sa.load(d.folder)[1]) and b.sem.magnification() == mag
     d.close()
+
+
+def test_stage_periodic_error_in_the_program(ui, qtbot, tmp_path, monkeypatch):
+    """SEM → Tool → Stage periodic error on the simulators with wrong encoders: measured, in use at once, kept in the
+    settings; Stop keeps the old curves; Clear, Save and Load; nothing is changed while a schedule runs."""
+    import os
+
+    from easyebl.app.backend import SIM_STAGE_TO_BEAM
+    from easyebl.microscope.correction import AxisCorrection, StageCorrection
+    from easyebl.microscope.settings import MicroscopeSettings
+
+    sem, b = ui.open("sem"), ui.backend.microscope
+    st = b.stage
+    real = StageCorrection({"X": AxisCorrection(((1000.0, 4.2, 3.7), (500.0, -3.4, -0.3))), "Y": AxisCorrection(((1000.0, 3.1, 1.1),))})
+    st.refresh(("X", "Y")).result(30)
+    b.sem.refresh(("MAG",)).result(30)
+    mag = b.sem.magnification()
+    x0 = np.array([st.encoder[a] for a in "XY"])
+    sem.engine.handle.manager.backend.params.stage_offset = lambda: tuple(np.asarray(SIM_STAGE_TO_BEAM) @ (
+        np.array([real.true(a, st.encoder[a]) for a in "XY"]) - x0))
+    d = sem.stage_periodic_error()
+    assert d.windowTitle() == "Stage periodic error" and "no curve" in d.axes["X"].text.text()
+    assert not d.cb_correct.isEnabled() and not d.b_clear.isEnabled() and not d.b_save.isEnabled() and d.b_load.isEnabled()
+    d.sample.setCurrentIndex(d.sample.findText("Where the stage is now"))
+    d.mag.setCurrentIndex(d.mag.findData(500))
+    assert "too small" in d.info.text() and not d.start(confirm=False)
+    d.mag.setCurrentIndex(d.mag.findData(100))
+    d.pixels.setItemData(0, 384)
+    d.pixels.setCurrentIndex(0)
+    assert "18 images along X, then Y" in d.info.text()
+    assert d.start(confirm=False), d.status.text()
+    assert d.isModal() and not d.b_start.isEnabled() and not d.b_load.isEnabled()
+    qtbot.waitUntil(lambda: d.run is None, timeout=400000)
+    assert "New curves in use" in d.status.text(), d.status.text()
+    assert st.correcting and b.sem.magnification() == mag and not d.isModal()
+    for a in "XY":
+        assert max(abs(st.correction.axes[a].error(v) - real.axes[a].error(v)) for v in range(0, 1000, 20)) < 1.0
+        n = [len(k.getData()[0]) for k in d.axes[a].dots]
+        assert sum(n) == 18 and min(n) >= 8 and len(d.axes[a].c_used.getData()[0]) > 100
+    assert d.cb_correct.isChecked() and "18 of 18 points" in d.axes["Y"].text.text()
+    s = MicroscopeSettings.load(b.settings.path)
+    assert s.stage_correcting and StageCorrection.from_dict(s.stage_correction) == st.correction
+    assert os.path.isfile(os.path.join(d.folder, "result.json")) and len(os.listdir(os.path.join(d.folder, "images"))) == 36
+    # stopped: the old curves stay, switched as before
+    old = st.correction
+    d.cb_correct.click()
+    assert not st.correcting and "switched off" in d.axes["X"].text.text()
+    d.cb_correct.click()
+    assert st.correcting and d.start(confirm=False), d.status.text()
+    qtbot.waitUntil(lambda: len(d._fits) > 0 or d.run is None, timeout=60000)
+    d.b_abort.click()
+    qtbot.waitUntil(lambda: d.run is None, timeout=120000)
+    assert "Stopped" in d.status.text() and st.correction is old and st.correcting, d.status.text()
+    # saved, cleared, loaded
+    path = str(tmp_path / "curve.json")
+    assert d.save(path) and d.clear(confirm=False) and st.correction is None and not st.correcting
+    assert MicroscopeSettings.load(b.settings.path).stage_correction is None and "no curve" in d.axes["X"].text.text()
+    (tmp_path / "bad.json").write_text("{}")
+    assert not d.load(str(tmp_path / "bad.json"), confirm=False) and "Not loaded" in d.status.text()
+    assert d.load(path, confirm=False) and st.correction == old and st.correcting
+    monkeypatch.setattr(sem, "run_lock", "run")
+    assert not d.clear(confirm=False) and st.correction == old and "schedule is running" in d.status.text()
+    d.cb_correct.click()
+    assert st.correcting and d.cb_correct.isChecked()
+    d.close()
+
+
+def test_a_schedule_switches_the_stage_correction(ui, qtbot):
+    """Schedule settings: on (the default) or off while it runs, the Stage panel's switch as before afterwards."""
+    from easyebl.microscope import StageBusy
+    from easyebl.microscope.correction import AxisCorrection, StageCorrection
+
+    hw, st = ui.open("litho").hw, ui.backend.microscope.stage
+    st.refresh(("X", "Y")).result(30)
+    assert "WARNING" in hw.correct_stage(True) and not st.correcting and hw.correct_stage(None) == ""
+    st.set_correction(StageCorrection({"X": AxisCorrection(((1000.0, 5.0, 0.0),))}))
+    assert "corrected" in hw.correct_stage(True) and st.correcting
+    with pytest.raises(StageBusy, match="schedule"):
+        st.set_correcting(False)
+    assert hw.correct_stage(True) and "off again" in hw.correct_stage(None) and not st.correcting  # (Retry of the start: twice)
+    st.set_correcting(True)
+    assert "not corrected" in hw.correct_stage(False) and not st.correcting
+    assert "on again" in hw.correct_stage(None) and st.correcting
 
 
 def test_a_click_right_after_the_magnification_was_turned(ui, qtbot):
