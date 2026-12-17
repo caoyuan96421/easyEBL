@@ -2247,6 +2247,7 @@ Frames (`FramedLineChannel`):
 | `*0C010A<L>--<reply>` | controller's answer, same letter |
 | `*0D010A<l>--<line>` | controller's own message, its own letter (motion events, limit, touch); needs no acknowledgement (doc) |
 
+- The controller can hold an answer back until the next line (seen 2026-12-16, an event at a move's end crossing a read) and stay one behind. After a timeout (2 s) the driver sends up to 3 dummy reads `10R1`, 0.5 s apart; while behind it waits only 0.3 s before one. Reconnect sends them too, before the start-up settings. Commands are never sent again.
 - An answer is accepted once, only for a letter still outstanding; otherwise logged `late answer …` and dropped. Garbage before `*0` is ignored; unframed lines are dropped.
 - Examples: `*0D001AH--00R3` → `*0C010AH--0Q1CD8D20C487F0`; `*0D001AJ--10R1` → `*0C010AJ--1P0001BC`; Z move done `*0D010AI--200`.
 

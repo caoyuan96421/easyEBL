@@ -590,6 +590,9 @@ class FramedStagePort:
         self._outbuf = bytearray()
         self._letters: list[str] = []  # commands not answered yet, oldest first
         self.inner.on_drop = self._dropped  # an answer lost by a fault: its letter goes too
+        #: each answer is kept until the next one is due (one behind, as seen on 2026-12-16 after a move's end)
+        self.hold_back = False
+        self._held: list[bytes] = []
         self._own = 0
         self._lock = threading.Lock()
         self.received: list[str] = []  # framed lines as received
@@ -629,7 +632,9 @@ class FramedStagePort:
                     out.extend(f"*0D010A{letter}--{line}\r".encode("ascii"))
                 else:
                     letter = self._letters.pop(0) if self._letters else "?"
-                    out.extend(f"*0C010A{letter}--{line}\r".encode("ascii"))
+                    self._held.append(f"*0C010A{letter}--{line}\r".encode("ascii"))
+                    while len(self._held) > (1 if self.hold_back else 0):
+                        out.extend(self._held.pop(0))
         return bytes(out)
 
     def _dropped(self, text: str) -> None:

@@ -599,6 +599,15 @@ class StageClient:
         self.query_attempts = 3
         self.retry_quiet_s = 0.3
         self.retries = 0
+        #: on the controller's own port: a request with no answer is followed by up to this many dummy reads (R's
+        #: position), this far apart (s).  The controller was seen to hold an answer back when a move's end came at
+        #: the same moment, and to send every answer only with the next line from then on
+        self.dummy_reads = 3
+        self.dummy_wait_s = 0.5
+        #: the last answer needed a dummy read: the next one is waited for only *behind_wait_s* before a dummy
+        self.behind = False
+        self.behind_wait_s = 0.3
+        self._dummy_answers: int | None = None  # dummy reads answered (None: none are being sent)
         channel.add_handler(self._on_line, first=True)
 
     # ------------------------------------------------------------------ public state
@@ -705,6 +714,9 @@ class StageClient:
             ):
                 p.response = msg
                 notify = False
+            elif self._dummy_answers is not None and isinstance(msg, PositionReply) and msg.controller == Axis.R.controller:
+                self._dummy_answers += 1
+                notify = False
             else:
                 self._observe(f"unmatched stage message {msg.raw!r}")
             self._cond.notify_all()
@@ -732,6 +744,57 @@ class StageClient:
                 return False
             self._cond.wait(remaining)
         return True
+
+    def _await_answer(self, text: str, done, timeout: float) -> tuple[bool, bool]:
+        """Wait for *done*; after *timeout*, on the controller's own port, dummy reads bring out an answer held back
+        (:attr:`dummy_reads`).  *text* itself is not sent again.  Returns (done, the controller answers: False when
+        it did not answer the dummy reads either).  Call with the bus lock held."""
+        framed = hasattr(self.channel, "drop_letters")
+        with self._cond:
+            if self._wait(done, min(timeout, self.behind_wait_s) if framed and self.behind else timeout):
+                self.behind = False
+                return True, True
+            if not framed:
+                return False, False
+            self._dummy_answers = 0
+        letters = []
+        try:
+            for _ in range(self.dummy_reads):
+                letters.append(self.channel.send_line(cmd_read_position(Axis.R), note=f"dummy read: no answer to {text!r}"))
+                with self._cond:
+                    self._wait(lambda: done() or self._dummy_answers, self.dummy_wait_s)
+                    if done():
+                        self.behind = True
+                        return True, True
+                    if self._dummy_answers:  # (answers come in order: the one waited for is lost)
+                        return False, True
+            return False, False
+        finally:
+            with self._cond:
+                self._dummy_answers = None
+            self.channel.drop_letters(letters)
+
+    def sync(self) -> bool:
+        """After the port was opened again: dummy reads until one is answered, so that an answer held back from
+        before is out and :attr:`behind` is known before the first command.  False: none was answered."""
+        if not hasattr(self.channel, "drop_letters"):
+            return True
+        letters = []
+        with self.channel.bus_lock:
+            with self._cond:
+                self._dummy_answers = 0
+            try:
+                for k in range(self.dummy_reads):
+                    letters.append(self.channel.send_line(cmd_read_position(Axis.R), note="dummy read: reconnected"))
+                    with self._cond:
+                        if self._wait(lambda: self._dummy_answers, self.dummy_wait_s):
+                            self.behind = k > 0
+                            return True
+                return False
+            finally:
+                with self._cond:
+                    self._dummy_answers = None
+                self.channel.drop_letters(letters)
 
     def _drop_outstanding(self) -> None:
         """A request given up: on a framed port its answer, if it still comes, is dropped as late."""
@@ -767,8 +830,9 @@ class StageClient:
         with self._cond:
             self._pending = p
         self.channel.send_line(text)
+        answered, _ = self._await_answer(text, lambda: p.ack is not None or p.sem_reject is not None, self.ack_timeout)
         with self._cond:
-            if not self._wait(lambda: p.ack is not None or p.sem_reject is not None, self.ack_timeout):
+            if not answered:
                 raise self._fail(f"no acknowledgement to {text!r} within {self.ack_timeout:g} s")
             self._pending = None
         if p.sem_reject is not None:
@@ -782,26 +846,26 @@ class StageClient:
         """Send R0/R1/R3/R4/R5 and return the response message.
 
         No response: sent again up to :attr:`query_attempts` tries in all, then the link is
-        uncertain.  *recoverable*: sent once, and no response raises :class:`StageNoResponse`
-        without marking the link uncertain (the caller recovers, see easyebl.microscope.stage)."""
+        uncertain.  *recoverable*: sent once – again only when the controller answered a dummy read
+        (:meth:`_await_answer`) – and no response raises :class:`StageNoResponse` without marking
+        the link uncertain (the caller recovers, see easyebl.microscope.stage)."""
         expects_e0 = kind in self.e0_after_queries
         with self.channel.bus_lock:
             if self._uncertain:
                 raise ConnectionUncertain(f"Refusing {text!r}: {self._uncertain}. Call resync(confirm=True).")
-            attempts = 1 if recoverable else max(1, int(self.query_attempts))
+            attempts = 2 if recoverable else max(1, int(self.query_attempts))
             for k in range(attempts):
                 p = _Pending(text, controller, motor, kind, expects_e0)
                 with self._cond:
                     self._pending = p
                 self.channel.send_line(text)
+                ok, alive = self._await_answer(
+                    text, lambda: p.response is not None or p.ack is not None or p.sem_reject is not None,
+                    self.query_timeout)
                 with self._cond:
-                    ok = self._wait(
-                        lambda: p.response is not None or p.ack is not None or p.sem_reject is not None,
-                        self.query_timeout,
-                    )
                     if ok:
                         break
-                    if recoverable:
+                    if recoverable and (k or not alive):
                         self._pending = None
                         self._drop_outstanding()
                         reason = f"no response to {text!r} within {self.query_timeout:g} s"

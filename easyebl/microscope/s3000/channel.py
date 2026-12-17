@@ -300,18 +300,26 @@ class FramedLineChannel(LineChannel):
         with self._write_lock:
             self._outstanding.clear()
 
-    def send_line(self, text: str, *, note: str = "") -> None:
+    def drop_letters(self, letters) -> None:
+        """Answers to these lines are late from now on (dummy reads: nobody waits for them)."""
+        with self._write_lock:
+            for letter in letters:
+                self._outstanding.pop(letter, None)
+
+    def send_line(self, text: str, *, note: str = "") -> str:
+        """Send *text* framed; returns its letter."""
         cmd = text[1:] if text.startswith("#") else text
         validate_line_text(cmd)
         with self._write_lock:  # the letter and the write together: two senders never swap letters
             self._letter_i = (self._letter_i + 1) % len(FRAME_LETTERS)
-            self.letter = FRAME_LETTERS[self._letter_i]
+            letter = self.letter = FRAME_LETTERS[self._letter_i]
             data = validate_line_text(f"*0D001A{self.letter}--{cmd}")
             if self._stop.is_set() or self._transport is None:
                 raise TransportError("port not open" + (f": {self.error}" if self.error else ""))
             self._outstanding[self.letter] = time.monotonic()
             self._transport.write(data)
             self._append_log(LogEntry(time.time(), "TX", data, note))
+            return letter
 
     def _dispatch(self, text: str, raw: bytes) -> None:
         i = text.find("*0")

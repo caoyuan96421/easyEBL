@@ -319,6 +319,7 @@ class MicroscopeLink:
                 session.sem.resync(confirm=True)  # (late lines from before are dropped)
             if self.role == "stage" or not session.separate_stage:
                 session.stage.resync(confirm=True)
+                session.stage.sync()  # (an answer held back from before: out, before the start-up settings)
             self._set_state("connected")
             self.events.emit("info", f"{self.name} connected ({self.port})", role=self.role)
             return True

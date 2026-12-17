@@ -200,9 +200,10 @@ def test_a_read_with_no_answer_is_tried_again_after_the_wait(mic):
     link, sem, stage = mic
     sub = link.events.subscribe()
     sim = link.session.stage_simulator
-    sim.faults.drop_stage_replies = 1
+    sim.faults.drop_stage_replies = 999  # silent: the dummy reads are not answered either
     with pytest.raises(StageRecovering, match="(?i)trying again in 0.6 s"):
         stage.refresh(("X",)).result(10)
+    sim.faults.drop_stage_replies = 0
     assert stage.recovering is not None and link.stage_link.state == "connected"
     with pytest.raises(StageRecovering):  # moves and reads refused meanwhile
         stage.move({"X": 10.0}, relative=True)
@@ -214,12 +215,13 @@ def test_a_read_with_no_answer_is_tried_again_after_the_wait(mic):
 
 def test_the_stage_link_is_not_connected_after_the_last_try(mic):
     link, sem, stage = mic
-    link.session.stage_simulator.faults.drop_stage_replies = 3
+    link.session.stage_simulator.faults.drop_stage_replies = 999
     with pytest.raises(StageRecovering):
         stage.refresh(("Z",)).result(10)
     _wait(lambda: link.stage_link.state == "disconnected")
     assert "3 tries" in link.stage_link.error and stage.recovering is None
     assert link.state == "connected"  # the SEM's link is not affected
+    link.session.stage_simulator.faults.drop_stage_replies = 0
     link.stage_link.reconnect().result(10)
     assert link.stage_link.state == "connected"
     stage.refresh().result(10)
@@ -228,9 +230,10 @@ def test_the_stage_link_is_not_connected_after_the_last_try(mic):
 def test_reconnect_forgets_a_retry_in_progress(mic):
     link, sem, stage = mic
     stage.recover_wait_s = 30.0
-    link.session.stage_simulator.faults.drop_stage_replies = 1
+    link.session.stage_simulator.faults.drop_stage_replies = 999
     with pytest.raises(StageRecovering):
         stage.refresh(("X",)).result(10)
+    link.session.stage_simulator.faults.drop_stage_replies = 0
     link.stage_link.reconnect().result(10)
     assert stage.recovering is None
     stage.refresh(("X",)).result(10)
@@ -239,13 +242,64 @@ def test_reconnect_forgets_a_retry_in_progress(mic):
 def test_the_poller_skips_the_stage_while_waiting(mic):
     link, sem, stage = mic
     stage.recover_wait_s = 30.0
-    link.session.stage_simulator.faults.drop_stage_replies = 1
+    link.session.stage_simulator.faults.drop_stage_replies = 999
     with pytest.raises(StageRecovering):
         stage.refresh(("X",)).result(10)
     stage.set_polling(True)
     n = len(link.session.stage_simulator.received)
     time.sleep(0.5)
     assert len(link.session.stage_simulator.received) == n
+
+
+# ---------------------------------------------------------------- an answer held back, or lost
+def test_answers_one_line_behind_are_brought_out_by_dummy_reads(mic):
+    """As on 2026-12-16 after a move's end: every answer comes only with the next line.  Reads, moves and a
+    reconnect go on without an error, no command is sent twice; in step again, no dummy reads are sent."""
+    link, sem, stage = mic
+    st, sim, port = link.session.stage, link.session.stage_simulator, link.session.stage_channel._transport
+    st.ack_timeout = 0.3
+    sub = link.events.subscribe()
+    port.hold_back = True
+    x0 = stage.refresh(("X",)).result(10)[0]["X"]
+    assert st.behind
+    n = len(sim.received)
+    assert stage.move({"X": x0 + 300.0, "Z": 5000.0}).result(60)["X"] == pytest.approx(x0 + 300.0, abs=1.0)
+    moves = [ln for ln in sim.received[n:] if "M0" in ln]
+    assert len(moves) == len(set(moves))  # each leg's targets once
+    st.behind, n = False, len(sim.received)
+    assert link.stage_link.reconnect().result(10) is True
+    assert sim.received[n:n + 2] == ["#10R1", "#10R1"] and st.behind  # in step before the start-up settings
+    assert stage.started.result(20) is True
+    stage.refresh().result(20)
+    assert link.stage_link.state == "connected" and stage.recovering is None
+    assert not [e for e in sub.drain() if e.kind == "error"]
+    port.hold_back = False
+    for _ in range(3):
+        stage.refresh().result(10)
+    n = len(sim.received)
+    stage.refresh(("X",)).result(10)
+    assert not st.behind and len(sim.received) == n + 1
+
+
+def test_one_lost_answer_is_read_again_at_once(mic):
+    link, sem, stage = mic
+    link.session.stage_simulator.faults.drop_stage_replies = 1
+    assert stage.refresh(("X",)).result(10)[0]["X"] is not None
+    assert stage.recovering is None and link.stage_link.state == "connected"
+
+
+def test_a_lost_acknowledgement_is_never_sent_again(mic):
+    """The controller answers the dummy read but not the command: reported, the command is not repeated."""
+    from easyebl.microscope.s3000 import ConnectionUncertain
+
+    link, sem, stage = mic
+    link.session.stage.ack_timeout = 0.3
+    sim = link.session.stage_simulator
+    n = len(sim.received)
+    sim.faults.drop_stage_replies = 1
+    with pytest.raises(ConnectionUncertain):
+        link.session.stage.set_limit_mode("R", 1)
+    assert [ln for ln in sim.received[n:] if "O2" in ln] == ["#10O2 1"]
 
 
 # ---------------------------------------------------------------- polling during a move

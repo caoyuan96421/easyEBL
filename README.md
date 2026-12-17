@@ -525,8 +525,10 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   settings, then stage moves, then reads, then background polling.  A SEM setting waits at most for
   the transaction already on the wire (replies take 0.25–1 s).  A **SEM read** (`R …`) with no
   reply, or a garbled one, is sent again after 0.3 s (a late reply is set aside, a broken line
-  dropped), up to three tries; only then is the SEM link *not connected*.  A **stage read** with no
-  answer (someone may be using the stage) is tried again after **10 s**, up to three tries, then the
+  dropped), up to three tries; only then is the SEM link *not connected*.  When a **stage
+  answer** does not come, dummy reads of R's position are sent first: the controller sometimes holds
+  an answer back, mostly at the end of a move, and sends it with the next line – that is no error.
+  A **stage read** still with no answer (someone may be using the stage) is tried again after **10 s**, up to three tries, then the
   stage link is *not connected*; meanwhile the stage's reads pause, the status bar shows *stage not
   answering – trying again (n/3)* and a move is refused (`stage_retry_tries` / `stage_retry_wait_s`
   in `microscope.json`).  A stage answer is matched to its command by the letter; one that comes

@@ -56,11 +56,14 @@ T 3528 /°).
   :attr:`StageControl.settle_timeout_s` (30 s); :attr:`StageControl.settling` holds the offsets
   meanwhile.  R does not correct: its one reading after the event must be within 0.01°.  Otherwise
   the Future raises :class:`MotionError`; it resolves with the last reading.
-* **No answer to a read** – someone may be using the stage (its trackball): the read is tried again
+* **An answer held back** – seen when a move ended at the moment of a read; every answer then came only with
+  the next line.  After a timeout (read, setting or move) dummy reads of R bring it out, and the read is
+  tried once more if its answer was lost: no error (the driver's :attr:`StageClient.behind`).
+* **No answer to a read**, nor to the dummy reads – someone may be using the stage (its trackball): the read is tried again
   after :attr:`StageControl.recover_wait_s` (10 s) – the stage's reads pause meanwhile and a move is
   refused (:class:`StageRecovering`) – up to :attr:`StageControl.recover_checks` (3) tries in all;
   then the stage link is not connected (Reconnect: :meth:`StageControl.reconnected` catches up).
-  Moves and stops are never resent: a lost acknowledgement there makes the link not connected at once.
+  Moves and stops are never resent: an acknowledgement the dummy reads do not bring out makes the link not connected.
 * **Stop** never waits in the queue: S0 goes out at once (after at most the request on the wire)
   and a move that has not started is cancelled.
 
