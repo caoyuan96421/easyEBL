@@ -110,7 +110,7 @@ window of the program, which runs in the foreground:
   Preset…, AGA and **Advanced…** – a floating window, not modal, with Read All, stigmation, coarse /
   fine focus, contrast / brightness, scan, detector, beam coarse / fine, Freeze and Scan rotation –
   and Release Beam Blanker at its bottom), **Stage** (the red STOP button – all axes, also Esc –, **Exchange Position**, the X / Y / Z / T readouts in
-  two columns, R, Auto-read, Advanced…, and the **stage positions**: Calibration Position,
+  two columns, Auto-read and Advanced… beside R, and the **stage positions**: Calibration Position,
   Faraday Cup and Stage Center always shown, your own under them – one line each, two lines kept for them, a
   scroll bar once there are more – then Add Custom Location and Align Rotation using Faraday Cup), and the
   **Beam monitor** in the height left (the scan monitor described below).  The SEM and the stage
@@ -602,11 +602,10 @@ from *hitachi_s3000_control_lib*, which was verified on the S-3000. On top of it
   schedule runs, the locked column says so at the right of the Column title.  The **Stage** group,
   under it:
   - the red **STOP** button (all axes; also *Esc*) and the green **Exchange Position**;
-  - large readouts for X, Y, Z and T in two columns, X above Y and Z above T (double-click a value to move that axis to /
-    by a value; a value turns orange while its axis moves, red on a limit or fault), then **R** – an
-    angle box with Read and Set (it follows the background reads while it has no focus; R turns
-    endlessly, the short way: 359° → 1° is +2°, −5° is 355°) – with Auto-read and **Advanced…** (the
-    X/Y, Z and R approaches and *Correct X/Y*) on the line under them, then the
+  - large readouts for X, Y, R and Z, T in two columns (double-click a value to move that axis to /
+    by a value; a value turns orange while its axis moves, red on a limit or fault; R takes
+    any value and turns the nearest way: 359° → 1° is +2°, −5° is 355°), with Auto-read and **Advanced…** (the
+    X/Y, Z and R approaches and *Correct X/Y*) beside R, then the
     **Trackball** slider: Slow, Medium (the SEM PC's) or Fast (twice the SEM PC's fast: gain 8
     instead of 4), sent to the stage controller at once and at every start;
   - the **stage positions**, one per line: *Calibration Position*, *Faraday Cup* and *Stage

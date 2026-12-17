@@ -2409,7 +2409,7 @@ Messages and errors:
 | `the stage needs a port of its own (stage_port)` | `ValueError` | StageControl on a link without stage link |
 
 Stage GUI:
-- Double-click an X/Y/Z/T readout → move dialog (to / by). R box −360…360 with *Read* / *Set* (short way).
+- Double-click an X/Y/Z/R/T readout → move dialog (to / by); R *to* an angle: the short way.
 - On hardware *Set* (R) and *Goto* ask `Move …?`; the double-click dialog does not ask again.
 - Every GUI move opens the application-modal *Stage moving* window (positions, `settling: … off`, STOP, no close button). Its line `The microscope port is reserved for the move: SEM settings wait until it ends.` is outdated: the ports are separate.
 - X/Y/Z/T are decoded unsigned: a raw value just below zero (FFFFFF), if the controller sends one, shows as ≈ 655359.96 µm (X/Y), 751667 µm (Z), 4755.4° (T).

@@ -28,8 +28,9 @@ from .settings import MicroscopeSettings
 from .stage import AXES, TRACKBALL_SPEEDS, StageControl
 
 _DRO_STYLE = "background:#111;color:%s;border:1px solid #333;padding:0px 4px"
-#: the readouts (R: a box with Read / Set)
-DRO_AXES = ("X", "Y", "Z", "T")
+#: the readouts, and where: two columns, X, Y, R | Z, T (beside R: Auto-read and Advanced…)
+DRO_AXES = ("X", "Y", "R", "Z", "T")
+DRO_CELL = {"X": (0, 0), "Y": (1, 0), "R": (2, 0), "Z": (0, 3), "T": (1, 3)}
 _STATE_COLOR = {"moving": "#fb4", "halted": "#f90", "limit": "#f55", "fault": "#f55", "uncertain": "#f55"}
 
 __all__ = ["MicroscopeWindow", "BeamPresetDialog", "StagePositionsPanel"]
@@ -521,12 +522,12 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         r.addWidget(self.b_exchange, 1)
         lay.addLayout(r)
 
-        # --- DRO: two columns, X above Y, Z above T
+        # --- DRO: two columns (DRO_CELL)
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(2)
         self.dro, self.dro_state = {}, {}  # dro_state: the axis's motion state (the value's colour)
-        for i, a in enumerate(DRO_AXES):
+        for a in DRO_AXES:
             name = QtWidgets.QLabel(a)
             fn = QtGui.QFont(name.font())
             fn.setPointSizeF(fn.pointSizeF() * DRO_FONT)
@@ -548,7 +549,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
             val.double_clicked.connect(lambda a=a: self.open_move_dialog(a))
             unit = QtWidgets.QLabel(st.unit(a))
             unit.setMinimumWidth(22)
-            row, c0 = i % 2, 3 * (i // 2)
+            row, c0 = DRO_CELL[a]
             grid.addWidget(name, row, c0)
             grid.addWidget(val, row, c0 + 1)
             grid.addWidget(unit, row, c0 + 2)
@@ -556,40 +557,20 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(4, 1)
         lay.addLayout(grid)
-        # R: read with the others; set by hand
-        r = QtWidgets.QHBoxLayout()
-        lab = QtWidgets.QLabel("R")
-        lab.setStyleSheet("font-weight:bold;color:#9cf")
-        lab.setMinimumWidth(18)
-        r.addWidget(lab)
-        self.r_set = _dspin(-360.0, 360.0, 3, 0.0, 1.0, " °")
-        self.r_set.setToolTip("rotation (follows the background reads while the box has no focus); Set turns R "
-                              "to this angle the short way (359° → 1° is +2°), ending turning + (R approach)")
-        r.addWidget(self.r_set, 1)
-        self.b_r_read = QtWidgets.QPushButton("Read")
-        self.b_r_read.setToolTip("read R now")
-        self.b_r_read.clicked.connect(self.read_r)
-        r.addWidget(self.b_r_read)
-        self.b_r_set = QtWidgets.QPushButton("Set")
-        self.b_r_set.setToolTip("rotate the stage to this angle (asks first)")
-        self.b_r_set.clicked.connect(self.set_r)
-        r.addWidget(self.b_r_set)
-        lay.addLayout(r)
-        self._r_shown = None  # the time of the R read shown in the box
-        # Auto-read, and Advanced…: the approaches and the correction
-        r = QtWidgets.QHBoxLayout()
+        # beside R: Auto-read, and Advanced…: the approaches and the correction
         self.cb_poll = QtWidgets.QCheckBox("Auto-read")
         self.cb_poll.setChecked(st.polling)
         self.cb_poll.setToolTip("Read the stage positions in the background on the stage's own port: X/Y, Z/T "
                                 "and R back to back, also while the stage moves")
         self.cb_poll.toggled.connect(self._stage_poll_changed)
-        r.addWidget(self.cb_poll)
-        r.addStretch(1)
         self.b_advanced = QtWidgets.QPushButton("Advanced…")
         self.b_advanced.setToolTip("how the stage's moves end (the approaches against backlash), and the correction of X / Y")
         self.b_advanced.clicked.connect(self.stage_advanced)
+        r = QtWidgets.QHBoxLayout()
+        r.addWidget(self.cb_poll)
+        r.addStretch(1)
         r.addWidget(self.b_advanced)
-        lay.addLayout(r)
+        grid.addLayout(r, 2, 3, 1, 3)
         self.advanced_dialog = self._build_advanced(w)
         # the trackball's speed (sent to the stage controller at start-up and when changed)
         r = QtWidgets.QHBoxLayout()
@@ -626,12 +607,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
     def _stage_xy(self):
         x, y = self.stage.positions.get("X"), self.stage.positions.get("Y")
         return None if x is None or y is None else (float(x), float(y))
-
-    def read_r(self):
-        return self._call(self.stage.refresh, ("R",), what="stage read R")
-
-    def set_r(self):
-        return self.move({"R": float(self.r_set.value())}, relative=False)
 
     def _exchange_text(self) -> str:
         p = self.positions.settings.exchange_position
@@ -868,7 +843,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
     def _show_move_state(self):
         free = not self.stage.busy
         self.positions.set_motion_enabled(free)
-        self.b_r_set.setEnabled(free)
         self.b_exchange.setEnabled(free and not self.run_lock)
 
     def open_move_dialog(self, axis: str):
@@ -982,10 +956,6 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     def _sync_stage(self):
         st = self.stage
-        tr = st.t_read.get("R")
-        if tr != self._r_shown and st.positions.get("R") is not None and not self.r_set.hasFocus():
-            self._r_shown = tr  # a new reading of R: into the box
-            self.r_set.setValue(float(st.positions["R"]))
         for a in DRO_AXES:
             p = st.positions.get(a)
             self.dro[a].setText("—" if p is None else (f"{p:,.1f}" if st.unit(a) == "µm" else f"{p:.3f}"))
@@ -1331,6 +1301,8 @@ class MoveDialog(QtWidgets.QDialog):
         lay.addRow("Move", r)
         self.val = _dspin(-1e6, 1e6, 1 if unit == "µm" else 3, 0.0, 10.0 if unit == "µm" else 1.0, f" {unit}")
         self.val.setFont(QtGui.QFont("Consolas", 14))
+        if axis == "R":
+            self.val.setToolTip("to: any angle, modulo 360°, the nearest way; by: turned by exactly this much, whole turns too")
         lay.addRow(axis, self.val)
         self.rb_abs.toggled.connect(self._mode)
         if current is None:

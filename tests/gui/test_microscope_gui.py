@@ -458,15 +458,19 @@ def test_the_exchange_position_button(qtbot, bundle, monkeypatch):
 
 
 def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
-    """Read All reads every SEM setting but the focus; Stigmation is under Advanced; R is a box with
-    Read / Set (not polled, not a readout); every move from the window shows the modal Stage moving window."""
+    """Read All reads every SEM setting but the focus; Stigmation is under Advanced; R is a
+    readout like the others, Auto-read and Advanced… beside it; every move from the window shows the modal Stage moving window."""
     from easyebl.microscope.gui import DRO_AXES, MicroscopeWindow
 
     w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False, confirm=False)
     qtbot.addWidget(w)
     w.show()
     assert w.stig_x.parent() is not None and w.adv.isAncestorOf(w.stig_x) and w.adv.isAncestorOf(w.b_read_all)
-    assert "R" not in w.dro and DRO_AXES == ("X", "Y", "Z", "T")
+    assert set(w.dro) == set(DRO_AXES) == set("XYZRT")
+    y = {a: w.dro[a].geometry().center().y() for a in DRO_AXES}
+    assert y["X"] == y["Z"] < y["Y"] == y["T"] < y["R"] and w.dro["R"].x() == w.dro["X"].x()
+    for x in (w.cb_poll, w.b_advanced):
+        assert abs(x.geometry().center().y() - y["R"]) <= 2 and x.x() > w.dro["R"].geometry().right()
     sim = bundle.link.session.simulator
     n = len(sim.received)
     w.b_read_all.click()
@@ -504,13 +508,14 @@ def test_read_all_the_r_row_and_the_move_window(qtbot, bundle):
     assert w.rotation in w.column_controls()
     w.rotation.setValue(0)
     qtbot.waitUntil(lambda: sim.sem["ROTATION"] == "OFF", timeout=5000)
-    # R: Read fills the box; Set moves it, behind the Stage moving window
-    w.b_r_read.click()
-    qtbot.waitUntil(lambda: bundle.stage.positions["R"] is not None, timeout=5000)
-    qtbot.waitUntil(lambda: w.r_set.value() == pytest.approx(bundle.stage.positions["R"], abs=1e-3), timeout=2000)
+    # R: read in the background, moved by the same dialog, behind the Stage moving window
+    bundle.stage.refresh(("R",)).result(10)
+    qtbot.waitUntil(lambda: w.dro["R"].text() == f"{bundle.stage.positions['R']:.3f}", timeout=5000)
     target = round(bundle.stage.positions["R"] + 5.0, 3) % 360
-    w.r_set.setValue(target)
-    w.b_r_set.click()
+    d = w.open_move_dialog("R")
+    assert d.windowTitle() == "Move R" and not d.relative()
+    d.val.setValue(target)
+    d.accept()
     qtbot.waitUntil(lambda: w.move_dialog is not None, timeout=2000)
     assert w.move_dialog.isModal() and w.move_dialog.windowModality() == QtCore.Qt.ApplicationModal
     qtbot.waitUntil(lambda: w.move_dialog is None and not bundle.stage.busy, timeout=20000)
