@@ -307,7 +307,7 @@ def _schedule(gds, current=0.0, mode="centre"):
     s = Schedule.from_ops([ColumnSetting(field_size="100 µm")],
                           chips=[Chip("A", ORIGIN, ChipHeight("constant", 15.0, z_um=15000.0))])
     s[1].mode = "stored"
-    s[2].mode, s[2].current_pa = mode, current
+    s[3].mode, s[3].current_pa = mode, current
     s.add(Exposure(chip="A", path=gds, field_placement="bbox", layers=[(1, 0)], dose_uC_cm2=300.0, step_nm=20.0))
     return s
 
@@ -322,17 +322,17 @@ def test_dose_to_dwell():
 
 
 def test_which_current_applies():
-    # two Field settings (steps 0–2 + chip A's two Exposures, steps 5–7 + chip B's Exposure)
+    # two Field settings (steps 0–3 + chip A's two Exposures, steps 6–9 + chip B's Exposure)
     s = Schedule.from_ops([ColumnSetting(), BeamCalibrationStep(), BeamCurrentStep(current_pa=50.0)])
     s.add(Exposure(chip="A"), Exposure(chip="A"), ColumnSetting(preset="hi"),
           BeamCurrentStep(mode="typed", current_pa=80.0), Exposure(chip="B"))
-    assert beam_current_for(s, 3) == beam_current_for(s, 4) == (50.0, True)  # measured: 50 pA the reference
-    assert beam_current_for(s, 6) == (0.0, False)  # another Field setting: no current until its step
-    assert beam_current_for(s, 8) == (80.0, False)  # Use typed value: its typed current
-    s[2].mode = "typed"
-    assert beam_current_for(s, 3) == (50.0, False)
-    s[7].mode, s[7].current_pa = "centre", 0.0
-    assert beam_current_for(s, 8) == (0.0, True)  # measured at run time, no reference typed
+    assert beam_current_for(s, 4) == beam_current_for(s, 5) == (50.0, True)  # measured: 50 pA the reference
+    assert beam_current_for(s, 7) == (0.0, False)  # another Field setting: no current until its step
+    assert beam_current_for(s, 10) == (80.0, False)  # Use typed value: its typed current
+    s[3].mode = "typed"
+    assert beam_current_for(s, 4) == (50.0, False)
+    s[9].mode, s[9].current_pa = "centre", 0.0
+    assert beam_current_for(s, 10) == (0.0, True)  # measured at run time, no reference typed
 
 
 def test_plan_errors_without_a_current(frac_gds):
@@ -340,17 +340,17 @@ def test_plan_errors_without_a_current(frac_gds):
     bc = [BeamCalibration(condition=Condition(1000.0, None, 15.0, "100 µm"))]
     s = _schedule(frac_gds, current=0.0, mode="typed")
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
-    assert any("no beam current" in e for e in ps[3].errors)
-    s[2].current_pa = 120.0
+    assert any("no beam current" in e for e in ps[4].errors)
+    s[3].current_pa = 120.0
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
-    assert not ps[3].errors and ps[3].current_pa == 120.0 and not ps[3].measured
-    s[2].mode = "centre"  # measured: no error, also with 0 pA typed
-    s[2].current_pa = 0.0
+    assert not ps[4].errors and ps[4].current_pa == 120.0 and not ps[4].measured
+    s[3].mode = "centre"  # measured: no error, also with 0 pA typed
+    s[3].current_pa = 0.0
     ps = plan(s, 1e5, library=lib, positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc)
-    assert not ps[3].errors and ps[3].measured
+    assert not ps[4].errors and ps[4].measured
     no_cup = {k: v for k, v in POS.items() if v.role != "faraday"}
     ps = plan(s, 1e5, library=lib, positions=no_cup, field_sizes=SIZES, calibration=CAL, beamcals=bc)
-    assert any("Faraday cup" in e for e in ps[2].errors)
+    assert any("Faraday cup" in e for e in ps[3].errors)
 
 
 def test_measure_beam_current_then_expose(frac_gds):
@@ -395,7 +395,7 @@ def test_measure_beam_current_then_expose(frac_gds):
         hw.measure_marks = lambda reqs: None
         r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
                            field_sizes=SIZES, calibration=CAL)
-        assert r.run() == "aborted" and r.states[2] == "aborted" and not hw.exposures
+        assert r.run() == "aborted" and r.states[3] == "aborted" and not hw.exposures
     finally:
         faraday.find_cup_centre = real
     # Map beam current: the cup moved to a 3 × 3 grid of the field (80 %), found in a full-field image at
@@ -413,7 +413,7 @@ def test_measure_beam_current_then_expose(frac_gds):
     faraday.find_cup_centre = sometimes
     try:
         s = _schedule(frac_gds)
-        s[2].mode, s[2].map_n, s[2].map_extent = "map", (3, 3), 0.8
+        s[3].mode, s[3].map_n, s[3].map_extent = "map", (3, 3), 0.8
         events = []
         r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
                            calibration=CAL, on_event=lambda k, d: events.append((k, d)))
@@ -430,7 +430,7 @@ def test_measure_beam_current_then_expose(frac_gds):
     cup = [d for k, d in events if k == "cup_current"]
     assert len(cup) == 1 and cup[0]["where"] == "map centre" and cup[0]["current_pa"] > 0
     assert hw.exposures[0]["params"].current_map is m
-    assert any(k == "step" and d["index"] == 2 and "map −4" in d["message"].replace("-", "−") for k, d in events)
+    assert any(k == "step" and d["index"] == 3 and "map −4" in d["message"].replace("-", "−") for k, d in events)
     # the cup found is marked on the SEM image while the current is read (the centre and every map point)
     shows = [c for c in hw.calls if c[0] == "show_cup"]
     assert len([c for c in shows if c[1] is not None]) == 10 and shows[0][2] == "Faraday cup"
@@ -447,31 +447,31 @@ def test_measure_beam_current_then_expose(frac_gds):
     hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0))
     r = ScheduleRunner(s, hw, library=PatternLibrary(), positions=POS, beamcals=bc, field_sizes=SIZES,
                        calibration=CAL, current_maps={})
-    assert r.run() == "failed" and r.states[2] == "failed" and not hw.exposures
+    assert r.run() == "failed" and r.states[3] == "failed" and not hw.exposures
     ps = plan(s, 1e5, library=PatternLibrary(), positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc,
               current_maps={})
-    assert any("no beam current map saved" in e for e in ps[2].errors)
+    assert any("no beam current map saved" in e for e in ps[3].errors)
     ps = plan(s, 1e5, library=PatternLibrary(), positions=POS, field_sizes=SIZES, calibration=CAL, beamcals=bc,
               current_maps={s.field_size: m})
-    assert not ps[2].errors
+    assert not ps[3].errors
     # no cup where the beam is parked: the step fails, nothing is written
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
                        field_sizes=SIZES, calibration=CAL)
-    assert r.run() == "failed" and r.states[2] == "failed" and not hw.exposures
+    assert r.run() == "failed" and r.states[3] == "failed" and not hw.exposures
     # Use typed value: the typed current; none: the Exposure fails
     hw = SimulatedHardware(start=ORIGIN)
     r = ScheduleRunner(_schedule(frac_gds, current=0.0, mode="typed"), hw, library=PatternLibrary(), positions=POS,
                        beamcals=bc, field_sizes=SIZES, calibration=CAL)
-    assert r.run() == "failed" and r.states[2] == "done" and r.states[3] == "failed" and not hw.exposures
+    assert r.run() == "failed" and r.states[3] == "done" and r.states[4] == "failed" and not hw.exposures
     # a run after the fixed steps uses the current measured last
     hw = SimulatedHardware(start=ORIGIN, start_z=15000.0)
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
                        field_sizes=SIZES, calibration=CAL)
-    assert r.run(3) == "failed"  # nothing measured yet
+    assert r.run(4) == "failed"  # nothing measured yet
     r = ScheduleRunner(_schedule(frac_gds), hw, library=PatternLibrary(), positions=POS, beamcals=bc,
                        field_sizes=SIZES, calibration=CAL, measured_pa=90.0)
-    assert r.run(3) == "done" and r.current_pa == 90.0
+    assert r.run(4) == "done" and r.current_pa == 90.0
 
 
 def test_a_failed_measurement_falls_back_when_the_user_says(frac_gds):
@@ -512,7 +512,7 @@ def test_a_failed_map_point_is_retried_alone(frac_gds, answer):
     hw = SimulatedHardware(start=ORIGIN, cup_at=(CUP, 3.0), beam_current_a=250e-12)
     hw.current_profile = lambda x, y: 1.0 + 0.001 * x
     s = _schedule(frac_gds)
-    s[2].mode, s[2].map_n, s[2].map_extent = "map", (3, 3), 0.8
+    s[3].mode, s[3].map_n, s[3].map_extent = "map", (3, 3), 0.8
     real, failed, reads = hw.move_stage, [], []
 
     def move(x, y, z=None):
@@ -578,7 +578,7 @@ def test_the_dose_is_right_with_a_saved_map_when_the_cup_has_shifted(frac_gds):
                                beam_current_a=pa * 1e-12)
         hw.current_profile = profile
         s = _schedule(frac_gds)
-        s[2].mode, s[2].map_n, s[2].map_extent = mode, (3, 3), 0.8
+        s[3].mode, s[3].map_n, s[3].map_extent = mode, (3, 3), 0.8
         found = []
         r = ScheduleRunner(s, hw, on_event=lambda k, d: found.append(d["centre_um"]) if k == "beam_current" else None,
                            **kw, **more)

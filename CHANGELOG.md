@@ -2,6 +2,12 @@
 
 ## After 0.9.5
 
+- Lithography: the **field calibration is a step of each Field setting** again: Off (no rotation), Measure or Use stored, between
+  Beam calibration and Beam current. Older schedules use the stored one, as before; a new Field setting measures.
+- Field calibration: focused first, as the beam calibration is, because scale and shear depend on the WD: Z is moved until the
+  focus is at the chips' WD (measured from *Field sizes…*: the field size's nominal WD). At the Faraday cup it finds the hole and
+  focuses beside it. *Field calibration…* is now *Field calibration setting…*, with the focus options and *Save* /
+  *Save and measure*; the stage is parked at the Faraday cup afterwards. Measure the stored ones again.
 - Stage: an answer the controller holds back (seen at the end of a move; every later answer then came one line late, and the
   link kept disconnecting and reconnecting) is brought out by dummy reads instead of counting as an error, also right after *Reconnect*.
 - Stage: Z moves now always end with the sample travelling up, by at least the new *Z approach* (50 µm; 0: off). A move
@@ -27,6 +33,15 @@
 - Fixed: in the Litho view, the red *imaging* box and the green field outlines ignored the beam calibration. With a large
   one the box was drawn away from the marker being aligned (120 µm at ×40 with 12 % in Y). Only the drawing was wrong: the
   beam scanned the predicted place.
+- Lithography: *Calibration → Field sizes…* now does both calibrations of a field size. *Field calibration…* moved there
+  from the menu and works on the selected field size, *Field calibration result…* shows the stored one, and the table says
+  whether a rotation was measured or only typed. The dialog stays open and no longer blocks the program.
+- Lithography: how a beam calibration is measured (grid pitch, image, largest residual, …) is now kept per field size:
+  *Field sizes… → Beam calibration setting…*, which can also measure it right away. New there: the image's width in % of the field,
+  for a calibration sample smaller than the field. Schedules only keep the mode and *Use autofocus
+  and auto stigmation*, which overrides the field size's. **What
+  older schedules say about it is ignored**: enter it once for each field size that is not measured with the defaults.
+  The field calibration's settings are per field size too; each starts with the ones used until now.
 - Lithography: the stage's X and Y motors stay on from the move to a field's centre until the field is written or
   aborted (before: released right after the move). The S-3000's stage was seen to slide 10 µm when released, after its
   position had been read.

@@ -220,11 +220,11 @@ class BeamCalWindow(QtWidgets.QDialog):
         self.awaiting = False
         z = position[2] if len(position) > 2 and position[2] is not None else None
         self.header.setText(f"<b>Beam calibration</b> at stage ({position[0]:.1f}, {position[1]:.1f}"
-                            + (f", Z {z:.1f}" if z is not None else "") + f") µm · {condition.describe()} · field "
+                            + (f", Z {z:.1f}" if z is not None else "") + f") µm · {condition.describe()} · image "
                             f"{field_um:.4g} µm · {pixels} × {pixels} px ({field_um / max(1, pixels) * 1e3:.0f} nm)")
         self.bar.setRange(0, 0)
         self.bar.show()
-        self.step.setText("Moving to the grid sample, then imaging the whole field…")
+        self.step.setText("Moving to the grid sample, then imaging the grid…")
         self.step.setStyleSheet("")
         self._img.clear()
         self.results.hide()

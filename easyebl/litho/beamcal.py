@@ -349,10 +349,13 @@ class BeamCalibration:
 
 @dataclass
 class BeamCalConfig:
-    """How to calibrate (the Beam calibration step of the schedule)."""
+    """How to calibrate (kept per field size: Field sizes… → Beam calibration setting…)."""
 
     pitch_um: float = 1.0
-    pixels: int = 5000  # image: pixels × pixels over the current full field
+    pixels: int = 5000  # image: pixels × pixels
+    #: the image's width ÷ the field's: below 1 when the grid sample is smaller than the field (the fit is
+    #: extrapolated to the rest of the field)
+    image_fraction: float = 1.0
     frames: int = 1
     speed: str = "Fast 2"  # the image's scan speed (easyEBL's presets: BEAMCAL_SPEEDS)
     max_rms_um: float = 0.05  # a fit worse than this (rms) is refused
@@ -871,16 +874,21 @@ def measure_beam_calibration(hw, config: BeamCalConfig, condition, log: Callable
                              check: Callable[[], None] = lambda: None,
                              on_image: Callable | None = None,
                              on_progress: Callable[[float, str], None] | None = None) -> BeamCalibration:
-    """Image the full field (``hw.capture_image(width_um, px, frames, speed)`` → ``(image,
+    """Image the field, or its middle ``config.image_fraction`` (``hw.capture_image(width_um, px, frames, speed)`` → ``(image,
     (px_um, py_um))``, centred) at ``config.pixels`` and ``config.speed`` and fit the grid.  *check()* raises to abort
     between stages; ``on_image(image, pixel_um)`` after the capture; ``on_progress(fraction, text)``
     while the grid is fitted (:func:`fit_grid`).  A refused fit raises
     :class:`BeamCalError` with the result attached (its condition set)."""
     log = log or (lambda text: None)
     check = check or (lambda: None)
-    field_um = float(hw.field_um())
+    full = float(hw.field_um())
+    if not 0.0 < config.image_fraction <= 1.0:
+        raise BeamCalError(f"the image width must be 0 … 100 % of the field (got {config.image_fraction * 100:g} %)")
+    field_um = full * float(config.image_fraction)
     check()
-    log(f"beam calibration: imaging {field_um:.4g} µm at {config.pixels} px "
+    log(f"beam calibration: imaging {field_um:.4g} µm "
+        + (f"({config.image_fraction * 100:.0f} % of the field) " if config.image_fraction < 1.0 else "") + "at"
+        f" {config.pixels} px "
         f"({field_um / config.pixels * 1e3:.0f} nm pixels), {config.speed} "
         f"(≈ {image_time_s(config.pixels, config.frames, config.speed) / 60:.1f} min), "
         f"grid pitch {config.pitch_um:g} µm")

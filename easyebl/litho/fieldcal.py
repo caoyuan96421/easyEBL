@@ -106,6 +106,11 @@ class FieldCalConfig:
     denoise_px: float = 2.5  # Gaussian low-pass before matching (σ, pixels; 0: off)
     background_fraction: float = 0.125  # subtracted blur (σ as a fraction of the image; 0: off)
     whitening: float = 0.5  # cross-power spectrum ÷ |·|^w: 1 pure phase correlation, 0 plain correlation
+    #: before the images: focused at *focus_magnification* at the position, then Z moved until the focus is at the
+    #: target WD – as :class:`~easyebl.litho.beamcal.BeamCalConfig` says for the beam calibration
+    focus_magnification: int = 10000
+    focus_iterations: int = 6
+    auto_focus: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)

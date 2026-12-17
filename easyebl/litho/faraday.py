@@ -85,6 +85,57 @@ def find_cup_centre(image, pixel_um) -> tuple:
     return float(x), float(y)
 
 
+def cup_radius(image, pixel_um, centre_um) -> tuple | None:
+    """(radius µm, the grey level halfway between the hole and around it) of the hole at *centre_um* (µm from the
+    image centre, x right, y up): along rays from there, how far it is to the edge – the 90th percentile, so a hole
+    a little off-centre or not quite round lies inside.  None: no edge found (no contrast, or the hole runs out of
+    the image on more than half of the sides)."""
+    from scipy import ndimage
+
+    img = np.asarray(image, float)
+    if img.ndim != 2 or min(img.shape) < 8:
+        return None
+    px, py = (float(pixel_um), float(pixel_um)) if np.isscalar(pixel_um) else map(float, pixel_um)
+    ny, nx = img.shape
+    sm = ndimage.gaussian_filter(img, CUP_SMOOTH_PX)
+    c0, r0 = centre_um[0] / px + nx / 2 - 0.5, -centre_um[1] / py + ny / 2 - 0.5
+    if not (0 <= c0 <= nx - 1 and 0 <= r0 <= ny - 1):
+        return None
+    rows, cols = np.ogrid[:ny, :nx]
+    inside = float(np.median(sm[np.hypot(rows - r0, cols - c0) <= 2.5]))
+    around = float(np.percentile(sm, 75))
+    resid = img - sm
+    noise = 1.4826 * float(np.median(np.abs(resid - np.median(resid)))) / (2.0 * np.sqrt(np.pi) * CUP_SMOOTH_PX)
+    if around - inside < CUP_MIN_CONTRAST_SIGMA * max(noise, 1e-12):
+        return None
+    level = 0.5 * (inside + around)
+    p = min(px, py)
+    d = np.arange(0.0, np.hypot(nx * px, ny * py), 0.5 * p)
+    edges = []
+    for a in np.linspace(0.0, 2 * np.pi, 72, endpoint=False):
+        c, r = c0 + d * np.cos(a) / px, r0 - d * np.sin(a) / py
+        ok = (c >= 0) & (c <= nx - 1) & (r >= 0) & (r <= ny - 1)
+        hit = np.flatnonzero(ndimage.map_coordinates(sm, [r[ok], c[ok]], order=1) > level)
+        if len(hit):
+            edges.append(d[hit[0]])
+    if len(edges) < 36:
+        return None
+    return float(np.percentile(edges, 90)), level
+
+
+def clear_of_cup(image, pixel_um, radius_um: float, level: float) -> bool:
+    """Nothing of the hole (darker than *level*, :func:`cup_radius`) within *radius_um* of the image's centre."""
+    from scipy import ndimage
+
+    img = np.asarray(image, float)
+    px, py = (float(pixel_um), float(pixel_um)) if np.isscalar(pixel_um) else map(float, pixel_um)
+    ny, nx = img.shape
+    sm = ndimage.gaussian_filter(img, CUP_SMOOTH_PX)
+    rows, cols = np.ogrid[:ny, :nx]
+    near = np.hypot((rows - (ny - 1) / 2) * py, (cols - (nx - 1) / 2) * px) <= max(float(radius_um), 1.5 * max(px, py))
+    return float(np.mean(sm[near] < level)) < 0.05
+
+
 def _round(mask: np.ndarray) -> tuple:
     """(bounding-circle fill, axis ratio) of the blob *mask*."""
     rows, cols = np.nonzero(mask)

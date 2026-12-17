@@ -2,11 +2,11 @@
 
 * **Field setting** – a field size (a magnification and a nominal WD,
   :class:`~easyebl.litho.settings.FieldSize`; the run sets the magnification and the stage Z
-  ``Z_cal`` = 1000 × the nominal WD; the WD only when more than 2 mm from the nominal) and three
+  ``Z_cal`` = 1000 × the nominal WD; the WD only when more than 2 mm from the nominal) and four
   steps, each of which can be skipped: **Beam setting** (a beam preset of the microscope module),
-  **Beam calibration** (the grid image on the calibration sample, :mod:`easyebl.litho.beamcal`)
-  and **Measure beam current** (the Faraday cup; skipped: a typed current).  The field calibration
-  (stage ↔ beam rotation) is not a step: one is kept per field size and used automatically.
+  **Beam calibration** (the grid image on the calibration sample, :mod:`easyebl.litho.beamcal`),
+  **Field calibration** (the stage ↔ beam rotation, :mod:`easyebl.litho.fieldcal`) and **Measure beam
+  current** (the Faraday cup; skipped: a typed current).
 * **Focus** – the stage Z stays at ``Z_cal``; the focus (WD) does the rest: one WD on a chip, or a
   plane through WDs at ≥ 3 points (:mod:`easyebl.litho.height`), recorded with the stage at ``Z_cal``.
 * **Chip** – a sample with its own chip coordinates (CCS, :mod:`easyebl.litho.coords`) in a Field
@@ -26,7 +26,7 @@
 
   An Exposure without a GDS file aligns only (one field at the Global Align markers).
 
-The runner and the planner walk :attr:`Schedule.operations`: per Field setting its three steps,
+The runner and the planner walk :attr:`Schedule.operations`: per Field setting its four steps,
 then its chips' Exposures.  Saved as JSON (``format: easyebl-schedule``, version 7 only).
 :func:`plan` walks a schedule without hardware: fields, stage targets, maps and warnings per step.
 """
@@ -45,13 +45,12 @@ import numpy as np
 from ..core.transforms import AffineTransform
 from ..microscope.s3000.commands import ALLOWED_MAGNIFICATIONS
 from . import dose as dosemod
-from .beamcal import BeamCalConfig
 from .coords import S3000_AXES, ChipTransform, FieldMap, StageAxes, check_field, stage_rotation
 from .gds import GdsFile, dose_summary, dose_warnings, load_library, pattern_from_file
 from .geometry import Dot, Pattern, Polyline, Shapes, as_shapes, clip_pattern, rectangle
 from .height import ChipHeight
 
-__all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "BeamCurrentStep", "BEAMCAL_MODES", "CURRENT_MODES", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
+__all__ = ["Operation", "ColumnSetting", "BeamCalibrationStep", "FieldCalibrationStep", "BeamCurrentStep", "BEAMCAL_MODES", "FIELDCAL_MODES", "CURRENT_MODES", "Exposure", "Chip", "PatternSpec", "PatternLibrary",
            "FieldDef", "MarkerAssignment", "exposure_fields", "assign_markers", "FIELD0_NAME", "FIELD_PLACEMENTS", "field_name_order", "ScheduleSettings", "Schedule",
            "StepPlan", "FieldPlan", "plan", "OP_TYPES", "SCHEDULE_FORMAT", "ScheduleError", "dummy_pattern",
            "KEEP_AS_IS", "position_problem", "dose_readout", "exposure_points", "format_duration",
@@ -402,33 +401,6 @@ def field_size_of(name: str, field_sizes=None):
     return next((f for f in field_sizes if f.name == name), None)
 
 
-class _CalibrationStep(Operation):
-    """A step with a calibration *config* (a dataclass with ``position``, ``to_dict`` / ``from_dict``)."""
-
-    CONFIG: ClassVar[type] = object
-
-    @property
-    def position(self) -> str:
-        return self.config.position
-
-    @position.setter
-    def position(self, name: str) -> None:
-        self.config.position = str(name)
-
-    def to_dict(self, base_dir: str | None = None) -> dict:
-        d = super().to_dict(base_dir)
-        d["config"] = self.config.to_dict()
-        return d
-
-    @classmethod
-    def from_dict(cls, d: dict, base_dir: str | None = None) -> "Operation":
-        d = dict(d)
-        cfg = cls.CONFIG.from_dict(d.pop("config", None))
-        op = super().from_dict(d, base_dir)
-        op.config = cfg
-        return op
-
-
 #: the Beam calibration step's modes: mode → label
 BEAMCAL_MODES = {
     "off": "Off (identity)",
@@ -438,18 +410,26 @@ BEAMCAL_MODES = {
 
 
 @dataclass
-class BeamCalibrationStep(_CalibrationStep):
+class BeamCalibrationStep(Operation):
     """Beam calibration (*mode*: :data:`BEAMCAL_MODES`): ``measure`` – one image of the calibration
     grid on the calibration sample (at Z_cal, focused by hand), fitted (:mod:`easyebl.litho.beamcal`;
     failed: the user may fall back to ``off``); ``stored`` – the calibration stored for the field size
     (none stored: the run does not start); ``off`` – the identity (the nominal beam: scale 1, no shear,
-    no distortion).  Valid for the field size (at any WD)."""
+    no distortion).  Valid for the field size (at any WD).  How it is measured is the field size's
+    (:attr:`~easyebl.litho.settings.FieldSize.beamcal_config`), but for *auto_focus* (auto focus and stigmation,
+    or by hand), which is the schedule's.  Of an older schedule's ``config`` only that is taken."""
 
     TYPE: ClassVar[str] = "beam_calibration"
     TITLE: ClassVar[str] = "Beam calibration"
-    CONFIG: ClassVar[type] = BeamCalConfig
-    config: BeamCalConfig = field(default_factory=BeamCalConfig)
     mode: str = "measure"
+    auto_focus: bool = True
+
+    @classmethod
+    def from_dict(cls, d: dict, base_dir: str | None = None) -> "Operation":
+        old = d.get("config")
+        if "auto_focus" not in d and isinstance(old, dict) and "auto_focus" in old:
+            d = dict(d, auto_focus=bool(old["auto_focus"]))
+        return super().from_dict(d, base_dir)
 
     def __post_init__(self):
         if self.mode not in BEAMCAL_MODES:
@@ -457,6 +437,37 @@ class BeamCalibrationStep(_CalibrationStep):
 
     def summary(self) -> str:
         return {"off": "off: the identity", "measure": "measured on the calibration sample",
+                "stored": "the stored one of the field size"}[self.mode]
+
+
+#: the Field calibration step's modes: mode → label
+FIELDCAL_MODES = {
+    "off": "Off (no rotation)",
+    "measure": "Measure",
+    "stored": "Use stored",
+}
+
+
+@dataclass
+class FieldCalibrationStep(Operation):
+    """Field calibration, the stage ↔ beam rotation (*mode*: :data:`FIELDCAL_MODES`): ``measure`` – images at
+    known stage shifts at the stage position of the field size's settings
+    (:attr:`~easyebl.litho.settings.FieldSize.fieldcal_config`), focused there at the chips' WD as the beam
+    calibration is (*auto_focus*: the schedule's own), through the beam calibration in force; ``stored`` – the one
+    kept for the field size; ``off`` – no rotation (the stage mirror only), this run only.  Schedules saved before
+    this step existed use the stored one, and so does a step made without a mode."""
+
+    TYPE: ClassVar[str] = "field_calibration"
+    TITLE: ClassVar[str] = "Field calibration"
+    mode: str = "stored"
+    auto_focus: bool = True
+
+    def __post_init__(self):
+        if self.mode not in FIELDCAL_MODES:
+            raise ScheduleError(f"field calibration mode must be one of {', '.join(FIELDCAL_MODES)} (not {self.mode!r})")
+
+    def summary(self) -> str:
+        return {"off": "off: no rotation", "measure": "measured at its stage position",
                 "stored": "the stored one of the field size"}[self.mode]
 
 
@@ -660,24 +671,32 @@ class Exposure(Operation):
         return super().from_dict(d, base_dir)
 
 
-OP_TYPES: dict = {c.TYPE: c for c in (ColumnSetting, BeamCalibrationStep, BeamCurrentStep, Exposure)}
+OP_TYPES: dict = {c.TYPE: c for c in (ColumnSetting, BeamCalibrationStep, FieldCalibrationStep, BeamCurrentStep,
+                                        Exposure)}
 #: the steps of every Field setting, in this order (before its chips' Exposures)
-FIXED_STEPS: tuple = (ColumnSetting, BeamCalibrationStep, BeamCurrentStep)
+FIXED_STEPS: tuple = (ColumnSetting, BeamCalibrationStep, FieldCalibrationStep, BeamCurrentStep)
 
 
 @dataclass
 class FieldSetting:
     """One field size of a schedule: its steps – the field size and beam preset (*column*), the beam
-    calibration and the beam current measurement (each may be skipped) – then its chips' Exposures."""
+    calibration, the field calibration and the beam current measurement (each may be skipped) – then its chips' Exposures."""
 
     column: ColumnSetting = field(default_factory=ColumnSetting)
     beamcal: BeamCalibrationStep = field(default_factory=BeamCalibrationStep)
     current: BeamCurrentStep = field(default_factory=BeamCurrentStep)
     chips: list = field(default_factory=list)  # [Chip]
+    fieldcal: FieldCalibrationStep = field(default_factory=FieldCalibrationStep)
+
+    @classmethod
+    def new(cls) -> "FieldSetting":
+        """As the program makes one: both calibrations measured."""
+        return cls(fieldcal=FieldCalibrationStep(mode="measure"))
 
     def __post_init__(self):
         self.column.enabled = True  # (Beam setting on / off: column.set_beam)
         self.beamcal.enabled = True  # (its mode says what it does)
+        self.fieldcal.enabled = True
         self.current.enabled = True
 
     @property
@@ -690,7 +709,7 @@ class FieldSetting:
 
     @property
     def steps(self) -> list:
-        return [self.column, self.beamcal, self.current]
+        return [self.column, self.beamcal, self.fieldcal, self.current]
 
     @property
     def exposures(self) -> list:
@@ -705,6 +724,7 @@ class FieldSetting:
 
     def to_dict(self, base_dir: str | None = None) -> dict:
         return {"column": self.column.to_dict(base_dir), "beam_calibration": self.beamcal.to_dict(base_dir),
+                "field_calibration": self.fieldcal.to_dict(base_dir),
                 "beam_current": self.current.to_dict(base_dir),
                 "chips": [c.to_dict(base_dir) for c in self.chips]}
 
@@ -717,7 +737,8 @@ class FieldSetting:
             return o
 
         return cls(op("column", ColumnSetting), op("beam_calibration", BeamCalibrationStep),
-                   op("beam_current", BeamCurrentStep), [Chip.from_dict(c, base_dir) for c in d.get("chips", [])])
+                   op("beam_current", BeamCurrentStep), [Chip.from_dict(c, base_dir) for c in d.get("chips", [])],
+                   op("field_calibration", FieldCalibrationStep))
 
 
 def op_from_dict(d: dict, base_dir: str | None = None) -> Operation:
@@ -1053,7 +1074,7 @@ class ScheduleSettings:
 class Schedule:
     """Field settings (each: a field size, its beam steps, its chips with their Exposures), run in
     order.  :attr:`operations` is the flat list of steps the runner and the planner walk: per Field
-    setting its three steps, then its chips' Exposures (chip by chip)."""
+    setting its four steps, then its chips' Exposures (chip by chip)."""
 
     def __init__(self, fields_: list | None = None, name: str = "", settings: ScheduleSettings | None = None,
                  vector_settings: dict | None = None, path: str = ""):
@@ -1092,7 +1113,7 @@ class Schedule:
         return [o for f in self.fields for o in f.operations]
 
     def __len__(self) -> int:
-        return sum(3 + len(f.exposures) for f in self.fields)
+        return sum(len(FIXED_STEPS) + len(f.exposures) for f in self.fields)
 
     def __iter__(self):
         return iter(self.operations)
@@ -1105,7 +1126,7 @@ class Schedule:
         return next((k for k, o in enumerate(self.operations) if o is op), -1)
 
     def add(self, *ops) -> "Schedule":
-        """Append steps: a Field setting step (ColumnSetting) starts a new Field setting; a Beam calibration / Measure beam
+        """Append steps: a Field setting step (ColumnSetting) starts a new Field setting; a Beam calibration / Field calibration / Measure beam
         current step replaces the last Field setting's; an Exposure goes to the end of the chip named by
         its ``chip`` (created in the last Field setting when there is none)."""
         for op in ops:
@@ -1114,6 +1135,9 @@ class Schedule:
                 self.fields.append(FieldSetting(op))
             elif isinstance(op, BeamCalibrationStep):
                 last.beamcal = op
+                op.enabled = True
+            elif isinstance(op, FieldCalibrationStep):
+                last.fieldcal = op
                 op.enabled = True
             elif isinstance(op, BeamCurrentStep):
                 last.current = op
@@ -1149,7 +1173,7 @@ class Schedule:
         if isinstance(x, int):
             n = 0
             for f in self.fields:
-                m = 3 + len(f.exposures)
+                m = len(FIXED_STEPS) + len(f.exposures)
                 if n <= x < n + m:
                     return f
                 n += m
@@ -1165,7 +1189,7 @@ class Schedule:
         for g in self.fields:
             if g is f:
                 return n
-            n += 3 + len(g.exposures)
+            n += len(FIXED_STEPS) + len(g.exposures)
         return -1
 
     def run_start(self, i: int) -> int:
@@ -1475,7 +1499,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
     not run – the column, calibrations and current in force are assumed as it says);
     *measured_pa*: the beam current a Measure beam current step measured (its Exposures' dwell and
     beam time; None: not measured yet).  One :class:`StepPlan` per operation."""
-    from .fieldcal import Condition
+    from .fieldcal import Condition, FieldCalResult
 
     axes = axes or S3000_AXES
     library = library or PatternLibrary()
@@ -1486,6 +1510,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
     cur, measured = 0.0, False
     beams = list(beamcals or [])
     beam_measured: list = []  # conditions a Beam calibration step of the schedule measures
+    field_measured = False  # the Field setting's Field calibration step measures (nothing known before: the nominal rotation)
     fs = fs_name = mag = cal = None
     field_um = float(field_at_1x_um) / 1000
     out = []
@@ -1496,6 +1521,7 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
             mag = fs.magnification if fs is not None else None
             field_um = float(field_at_1x_um) / (mag or 1000)
             cal = calibrations.get(fs_name) if calibrations is not None else calibration
+            field_measured = False
         sp = StepPlan(i, field_um, cur, measured=measured)
         out.append(sp)
         if i < start:  # not run: the Field setting's steps assumed in force
@@ -1505,6 +1531,8 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                 from .beamcal import BeamCalibration
 
                 beams.append(BeamCalibration(condition=Condition(mag, preset, None, fs.name if fs is not None else None)))
+            elif isinstance(op, FieldCalibrationStep) and op.mode == "off":
+                cal = FieldCalResult.typed_rotation(0.0, axes, Condition(mag, None, None, fs_name or None), field_um)
             cur, measured = _current_after(op, i, cur, measured)
             continue
         if not op.enabled and not isinstance(op, (ColumnSetting, BeamCurrentStep)):
@@ -1544,6 +1572,19 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
 
                     sp.beamcal = BeamCalibration(condition=cond)
                     beams.append(sp.beamcal)
+            elif isinstance(op, FieldCalibrationStep):
+                if op.mode == "measure":
+                    field_measured = True
+                    w = None if fs is None else position_problem(fs.fieldcal_config.position, positions,
+                                                                 "field calibration")
+                    if fs is not None and not w and getattr(positions[fs.fieldcal_config.position], "role", "") == "faraday":
+                        w = faraday_problem(positions)
+                    if w:
+                        w += " (Field sizes… → Field calibration setting…)"
+                        sp.errors.append(w)
+                        sp.warnings.append("ERROR: " + w)
+                elif op.mode == "off":
+                    cal = FieldCalResult.typed_rotation(0.0, axes, cond, field_um)
             elif isinstance(op, BeamCurrentStep):
                 if op.active:
                     w = faraday_problem(positions)
@@ -1562,9 +1603,9 @@ def plan(schedule: Schedule, field_at_1x_um: float, axes: StageAxes | None = Non
                 b = cal.stage_to_beam if ok else None
                 bmat = stage_rotation(b, axes) if b is not None else axes.matrix
                 sp.calibrated, sp.beamcal, sp.condition, sp.stage_to_beam = ok, bc, cond, bmat
-                if not ok:
-                    e = (f"no field calibration for field size {fs_name or '?'}: measure it "
-                         "(Calibration → Field calibration…) or type its rotation (Field sizes…)")
+                if not ok and not field_measured:
+                    e = (f"no field calibration for field size {fs_name or '?'}: measure it (its Field setting's "
+                         "Field calibration, or Calibration → Field sizes…) or type its rotation there")
                     sp.errors.append(e)
                     sp.warnings.append("ERROR: " + e)
                 if bc is None and not any(c.matches(cond, False) for c in beam_measured):

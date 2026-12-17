@@ -16,6 +16,11 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
   ``focus_iterations`` tries).  The grid image is taken there and fitted
   (:mod:`easyebl.litho.beamcal`), shown for Accept / Discard (``review_beam``); the stage goes
   back to Z_cal, the focus stays at ``T``.  A failure asks: Retry, Use Off (identity), or Abort.
+* **Field calibration** – by its mode: *Off* – no rotation (this run only); *Use stored* – the field size's;
+  *Measure* – at the stage position of the field size's settings, focused as above (at ``T``), the images at
+  known stage shifts taken there (:mod:`easyebl.litho.fieldcal`), shown for Accept / Discard (``review``).  At the
+  Faraday cup a full-field image finds the hole first: focused beside it, measured with it at the field's centre.
+  A failure asks: Retry, use the stored one (when there is one), or Abort.
 * **Exposure** – every field of the GDS (the Global Align field first), each:
 
   1. stage → ``G(c_f)`` (the chip's CCS → SCS map, nominal from the chip origin until a Global
@@ -31,14 +36,13 @@ Per step (on the calling thread; the litho window runs it on a worker thread):
   3. Local marker (if the field has one): a shift ``δ_f`` (SCS) for this field;
   4. the pattern (FCS) is checked against the field and written through
      ``xcs = beamcal⁻¹(B·(A_g·fcs + G(c_f) − ŝ + δ_f))``, ``B`` the rotation of the field size's
-     field calibration (kept per field size, measured outside a schedule:
-     :meth:`ScheduleRunner.field_calibrate`).
+     field calibration (kept per field size).
 
 A run sets the column to the schedule's field size: its magnification and the stage Z (Z_cal,
 1000 × its nominal WD); the WD is kept when it is within :data:`WD_RANGE_MM` of the nominal WD,
 else set to it; the Beam calibration step then focuses on the calibration sample (auto focus and
 stigmation, else by hand).  A run from a step after the
-three fixed ones (Column setting, Beam calibration, Beam current) skips
+fixed ones (Column setting, Beam calibration, Field calibration, Beam current) skips
 them: the column is set the same way, and a beam calibration of the field size must be in force
 (the beam current: the last measured one, else the Column setting's).
 
@@ -80,11 +84,11 @@ from . import beamdelay
 from . import dose as dosemod
 from .compiler import VectorScanSettings, scan_settings
 from .coords import ChipTransform, FieldMap, StageAxes, check_field, fit_chip, stage_rotation
-from .fieldcal import (Condition, FieldCalConfig, FieldCalError, FieldCalResult, measure_field_calibration,
+from .fieldcal import (WD_TOLERANCE_MM, Condition, FieldCalConfig, FieldCalError, FieldCalResult, measure_field_calibration,
                        shift_pattern)
 from .geometry import as_shapes
 from .height import Z_MATCH_UM
-from .schedule import (FIXED_STEPS, field_pattern, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, PatternLibrary,
+from .schedule import (FIXED_STEPS, field_pattern, BeamCalibrationStep, BeamCurrentStep, ColumnSetting, Exposure, FieldCalibrationStep, PatternLibrary,
                        Schedule,
                        ScheduleError, assign_markers, calibration_problem, exposure_dose_factors, exposure_fields,
                        field_size_of, find_beamcal, position_problem, step_problem)
@@ -882,6 +886,25 @@ class SimulatedHardware(LithoHardware):
 
 
 # ====================================================================== runner
+#: focusing beside the Faraday cup's hole: the zoomed-in view stays at least this far from its edge (µm)
+CUP_CLEARANCE_UM = 5.0
+#: pixels across the full-field images that find the hole and check the view beside it
+CUP_VIEW_PIXELS = 512
+
+
+@dataclass
+class FocusSite:
+    """Where a calibration focuses: the stage position *name*, the stage X / Y (beside the Faraday cup's hole they are
+    not the position's), and how the texts call it."""
+
+    name: str
+    x: float
+    y: float
+    what: str = "the calibration grid"
+    short: str = "the grid"
+    sample: bool = True  # the calibration sample (its last focus: ScheduleRunner.grid_focus)
+
+
 class StageError(RuntimeError):
     pass
 
@@ -898,7 +921,8 @@ class ScheduleRunner:
     position, magnification}), ``"exposed"`` ({index, report}), ``"notice"`` ({title, text}: for the user,
     the run goes on – e.g. the stage Z moved to Z_cal), ``"busy"`` ({text, detail, fraction}: a
     calculation – reading the GDS, preparing or compiling a field; fraction None: unknown) and ``"idle"``
-    ({}: it is over), ``"beamcal_progress"`` ({fraction, text}: the grid fit) and ``"finished"`` ({state,
+    ({}: it is over), ``"grid_focus"`` ({focus}) and ``"position_focus"`` ({name, focus}): where the calibration
+    sample / another position was in focus, ``"beamcal_progress"`` ({fraction, text}: the grid fit) and ``"finished"`` ({state,
     message}).
 
     ``review(result) -> bool`` / ``review_beam(result) -> bool`` (optional, blocking) decide whether
@@ -917,10 +941,14 @@ class ScheduleRunner:
                  beamcals=None, review_beam: Callable | None = None, field_sizes=None,
                  measured_pa: float | None = None, measured_map=None, current_maps: dict | None = None,
                  calibrations: dict | None = None, delay_cal: dict | None = None,
-                 grid_focus: dict | None = None):
+                 grid_focus: dict | None = None, position_focus: dict | None = None):
         self.schedule = schedule
         #: the focus used last on the calibration sample (LithoSettings.grid_focus; None: not known)
         self.grid_focus = grid_focus
+        #: the same at the other positions a field calibration focuses at: {name: {wd_mm, z_um}}
+        self.position_focus = {k: dict(v) for k, v in (position_focus or {}).items()}
+        self._site: FocusSite | None = None  # where the calibration being measured focuses
+        self._cup_image = None  # (image, pixel µm) the Faraday cup was looked for in last
         #: the best sharpness of the first auto focus of a beam calibration (after a focus by hand: of the next
         #: one): a later one clearly below it is stigmated too
         self._sharpest: float | None = None
@@ -935,6 +963,13 @@ class ScheduleRunner:
         #: the field size in force (the Field setting being run)
         self.fset = schedule.fields[0] if schedule.fields else None
         self.fs_name = self.fset.field_size if self.fset is not None else ""
+        #: a calibration outside a schedule (:meth:`run_beam_calibration`, :meth:`run_field_calibration`): as if the chips were in focus
+        #: at the field size's nominal WD
+        self.nominal_wd = False
+        #: what is measured outside a schedule ("beam" | "field"; "": a schedule runs), a field calibration's settings
+        self.alone = ""
+        self._fieldcal_cfg: FieldCalConfig | None = None
+        self._stored_fieldcals: dict = {}  # {field size name: the field calibration a step set to Off replaced}
         self.positions = {k: replace(v) for k, v in (positions or {}).items()}
         self.tolerance = float(stage_tolerance_um)
         self.hw.stage_tolerance_um = self.tolerance
@@ -1212,18 +1247,18 @@ class ScheduleRunner:
         self._guard(i, where, self._need_link, ("retry", "abort"))
 
     # ---------------------------------------------------------------- run
-    def run(self, start: int = 0, stop: int | None = None) -> str:
+    def run(self, start: int = 0, stop: int | None = None, only: tuple | None = None) -> str:
         """Run the steps ``start … stop − 1`` (*stop* None: to the end); returns the final state
         (done / aborted / failed).  A *start* at a Field setting's step runs that whole Field setting;
         one at an Exposure skips its Field setting's steps – the column is set to its field size, and
-        a beam calibration of the field size must be in force."""
+        a beam calibration of the field size must be in force.  *only*: just these of the steps."""
         self.state = "running"
         msg = ""
         start = self.schedule.run_start(start)
         fset = self.fset = self.schedule.field_of(start)
         self.fs_name = fset.field_size if fset is not None else ""
         end = len(self.schedule) if stop is None else min(int(stop), len(self.schedule))
-        steps = list(range(start, end))
+        steps = [k for k in range(start, end) if only is None or k in only]
         i = start
         self.ignored = []  # the errors the user ignored
         self.last_ignored = ""
@@ -1258,7 +1293,10 @@ class ScheduleRunner:
                     continue
                 self._step(i, "skipped" if result == "skipped" else "done", "" if result == "skipped" else result)
             self.state = "done"
-            msg = f"schedule finished ({len(steps)} steps)"
+            msg = ("beam calibration finished" if self.alone == "beam"
+                   else f"field calibration: {self.calibration.describe(self.axes)}"
+                   if self.alone == "field" and self.calibration is not None
+                   else f"schedule finished ({len(steps)} steps)")
             if self._guard(len(self.states), "the stage to the Faraday cup", self._park,
                            ("retry", "ignore")) == _IGNORED:
                 self.log("WARNING the stage was not parked at the Faraday cup")
@@ -1454,7 +1492,9 @@ class ScheduleRunner:
         if first.beam():
             self.preset = first.beam()
         if fset.beamcal.mode == "off":
-            self._identity_beamcal(next(k for k, o in enumerate(self.schedule.operations) if o is fset.beamcal), "off")
+            self._identity_beamcal(self.schedule.index(fset.beamcal), "off")
+        if fset.fieldcal.mode == "off":
+            self._no_rotation(self.schedule.index(fset.fieldcal))
         cond = self.condition
         bc = self.beamcal(cond)
         if bc is None:
@@ -1469,6 +1509,8 @@ class ScheduleRunner:
         self._set_magnification(f"step {i + 1}")  # whatever happened since: every step at the field size's
         if isinstance(op, BeamCalibrationStep):
             return self._beam_calibrate(i, op)
+        if isinstance(op, FieldCalibrationStep):
+            return self._field_calibrate(i, op)
         if isinstance(op, BeamCurrentStep):
             return self._beam_current(i, op)
         if isinstance(op, Exposure):
@@ -1589,6 +1631,7 @@ class ScheduleRunner:
 
         self._set_magnification(f"step {i + 1}")
         image, pix = self.hw.capture_image(width, int(pixels))
+        self._cup_image = (image, pix)
         self._emit("beam_current_image", index=i, image=image, pixel_um=pix)
         try:
             return find_cup_centre(image, pix)
@@ -1686,7 +1729,9 @@ class ScheduleRunner:
                 raise ScheduleError(f"no beam calibration stored for {cond.describe()}")
             self.log(f"step {i + 1}: the stored beam calibration for {cond.describe()}: {bc.describe()}")
             return f"stored: {bc.describe()}"
-        return self._with_fallback(i, lambda: self._measure_beamcal(i, op),
+        if self.nominal_wd:  # (outside a schedule: nothing follows that could go on without one)
+            return self._measure_beamcal(i)
+        return self._with_fallback(i, lambda: self._measure_beamcal(i, op.auto_focus),
                                    [("Use Off (identity) and continue", lambda: self._identity_beamcal(i, "fell back"))])
 
     def _identity_beamcal(self, i: int, why: str) -> str:
@@ -1699,25 +1744,24 @@ class ScheduleRunner:
         self.log(f"step {i + 1}: beam calibration {why}: the identity (the nominal beam) for {cond.describe()}")
         return "off: the identity" if why == "off" else "fell back to Off: the identity"
 
-    def _measure_beamcal(self, i: int, op: BeamCalibrationStep) -> str:
-        """Measure: focused on the calibration sample (at the chips' WD when they have heights),
-        the grid imaged and fitted, reviewed."""
+    def _measure_beamcal(self, i: int, auto_focus: bool | None = None) -> str:
+        """Measure as the field size says (its ``beamcal_config``; *auto_focus*: the schedule's instead of its own): focused on the calibration sample (at
+        the chips' WD when they have heights), the grid imaged and fitted, reviewed."""
         from .beamcal import BeamCalError, measure_beam_calibration
 
-        cfg = op.config
+        cfg = self._need_field_size().beamcal_config
+        if auto_focus is not None:
+            cfg = replace(cfg, auto_focus=bool(auto_focus))
         p = self._need_calibration_sample()
         x, y, zc = p.x, p.y, self.z_cal
         self._sharpest = None
+        self._site = FocusSite(p.name, x, y)
         self._focus_as_last(i)
         self.move_stage(x, y, zc)
-        found = self._first_focus(i, cfg)
-        target = self.target_wd()
-        z = zc
-        if target is not None:
-            z = self._focus_at_target(i, cfg, p, target, found)
+        z, target = self._focus_pass(i, cfg)
         self._set_magnification(f"step {i + 1}")
         cond = self.condition
-        field = float(self.hw.field_um())
+        field = float(self.hw.field_um()) * float(cfg.image_fraction)
         self._emit("beamcal_start", index=i, position=(x, y, z), condition=cond, field_um=field,
                    pixels=int(cfg.pixels))
 
@@ -1747,19 +1791,35 @@ class ScheduleRunner:
                 raise RunAborted("beam calibration discarded")
         self.beamcals = [b for b in self.beamcals if not b.condition.matches(cond, preset=False)] + [res]
         self._emit("beamcal", result=res)
-        if target is not None:
-            self._check()
-            if abs(z - zc) > 1e-6:  # (the calibration is done: an error asks about this move only)
-                self._guard(i, "the stage back to Z_cal", lambda: self.move_stage(x, y, zc), ("retry", "abort"))
-            self.hw.set_working_distance(round(target, 4))
-            self.log(f"step {i + 1}: stage back at Z_cal {zc:.1f} µm, the focus at the chips' WD {target:.4f} mm")
+        self._back_to_z_cal(i, x, y, z, target)
         return res.describe() + (f" (at WD {target:.4f} mm)" if target is not None else "")
+
+    def _focus_pass(self, i: int, cfg) -> tuple:
+        """Focused at :attr:`_site` (the stage there, at Z_cal): (the stage Z, the target WD) – in focus at the target
+        (:meth:`target_wd`; None: none, at Z_cal where the focus was found)."""
+        found = self._first_focus(i, cfg)
+        target = self.target_wd()
+        return (self.z_cal if target is None else self._focus_at_target(i, cfg, target, found)), target
+
+    def _back_to_z_cal(self, i: int, x: float, y: float, z: float, target: float | None) -> None:
+        """After a calibration at stage Z *z*: back at Z_cal, the focus at the target WD."""
+        if target is None:
+            return
+        zc = self.z_cal
+        self._check()
+        if abs(z - zc) > 1e-6:  # (the calibration is done: an error asks about this move only)
+            self._guard(i, "the stage back to Z_cal", lambda: self.move_stage(x, y, zc), ("retry", "abort"))
+        self.hw.set_working_distance(round(target, 4))
+        self.log(f"step {i + 1}: stage back at Z_cal {zc:.1f} µm, the focus at the {self._wd_name} {target:.4f} mm")
 
     def target_wd(self) -> float | None:
         """The WD the beam is calibrated at: the mean of the heights (WD2, or the mean of WD2x) of
         the chips the Field setting in force exposes (with enabled Exposures – also when only its
         steps run; heights recorded at Z_cal).  None: none of them has a height – the calibration
-        stays at the focus found on the grid."""
+        stays at the focus found on the grid.  Outside a schedule: the field size's nominal WD."""
+        if self.nominal_wd:
+            fs = self.field_size
+            return None if fs is None else float(fs.wd_mm)
         fset = self.fset
         wds = []
         for chip in (fset.chips if fset is not None else []):
@@ -1769,6 +1829,11 @@ class ScheduleRunner:
             if w:
                 wds.append(float(np.mean(w)))
         return float(np.mean(wds)) if wds else None
+
+    @property
+    def _wd_name(self) -> str:
+        """What :meth:`target_wd` is, for the texts."""
+        return "field size's nominal WD" if self.nominal_wd else "chips' WD"
 
     def focus_tolerance_mm(self) -> float:
         """How close the focus found must be to the target WD: a quarter of the depth of focus, at
@@ -1786,52 +1851,54 @@ class ScheduleRunner:
         return max(lo, float(dof) / 4.0 if dof else 0.0)
 
     def _focus_as_last(self, i: int) -> None:
-        """The focus to where the calibration sample was in focus last (:attr:`grid_focus`), at Z_cal: the
-        first focus starts close.  Not known: it stays."""
-        g = self.grid_focus
+        """The focus to where :attr:`_site` was in focus last (:attr:`grid_focus`, :attr:`position_focus`), at
+        Z_cal: the first focus starts close.  Not known: it stays."""
+        s = self._site
+        g = self.grid_focus if s.sample else self.position_focus.get(s.name)
         if not g:
             return
         wd = round(g["wd_mm"] + (self.z_cal - g["z_um"]) / 1000.0, 4)
         if 4.0 <= wd <= 60.0:
             self.hw.set_working_distance(wd)
-            self.log(f"step {i + 1}: the focus at the calibration sample's last WD, {wd:.4f} mm")
+            self.log(f"step {i + 1}: the focus at the {'calibration sample' if s.sample else s.name}'s last WD, {wd:.4f} mm")
 
-    def _focus_at_target(self, i: int, cfg, p, target: float, found: float) -> float:
-        """Bring the focus on the calibration sample to *target* (mm) from *found* (focused at Z_cal):
+    def _focus_at_target(self, i: int, cfg, target: float, found: float) -> float:
+        """Bring the focus at :attr:`_site` to *target* (mm) from *found* (focused at Z_cal):
         the focus set to it, Z moved by the WD still missing, focused again – by auto focus
         near there (*cfg.auto_focus*; by hand when it fails; stigmated only when clearly less sharp than
         the first one), else by hand – until the focus found is
         within :meth:`focus_tolerance_mm` of it.  Not within *cfg.focus_iterations* tries: the next one is
         by hand, saying so, and it goes on.  Returns the stage Z there (µm)."""
+        p = self._site
         zc = self.z_cal
         tol = self.focus_tolerance_mm()
         if abs(target - found) < tol:
-            self.log(f"step {i + 1}: the grid in focus at WD {found:.4f} mm, within {tol * 1e3:.2f} µm of the "
-                     f"chips' WD {target:.4f} mm: calibrated at Z_cal")
+            self.log(f"step {i + 1}: {p.short} in focus at WD {found:.4f} mm, within {tol * 1e3:.2f} µm of the "
+                     f"{self._wd_name} {target:.4f} mm: calibrated at Z_cal")
             return zc
         n = max(1, int(getattr(cfg, "focus_iterations", 6)))
         auto = bool(getattr(cfg, "auto_focus", True))
         z = z1 = zc + (target - found) * 1000.0
         z_max = float(self.schedule.settings.max_z_change_um)
-        self.log(f"step {i + 1}: the chips' WD {target:.4f} mm (the grid in focus at {found:.4f} mm): Z moves to bring the "
-                 f"calibration sample into focus there (tolerance {tol * 1e3:.2f} µm)")
+        self.log(f"step {i + 1}: the {self._wd_name} {target:.4f} mm ({p.short} in focus at {found:.4f} mm): Z moves to bring "
+                 f"{'the calibration sample' if p.sample else 'it'} into focus there (tolerance {tol * 1e3:.2f} µm)")
         k = 0
         while True:
             k += 1
             self._check()
             if abs(z - z1) > z_max:  # (the tries do not end by themselves)
-                raise ScheduleError(f"the search for the chips' WD {target:.4f} mm has moved the stage Z by "
+                raise ScheduleError(f"the search for the {self._wd_name} {target:.4f} mm has moved the stage Z by "
                                     f"{z - z1:+.0f} µm, more than the schedule allows ({z_max:g} µm): does the focus "
                                     "follow the stage Z?")
             # (an error asks about this move only: the focus found so far is kept)
             self._guard(i, "the stage to the focus height", lambda: self.move_stage(p.x, p.y, z), ("retry", "abort"))
             self.hw.set_working_distance(round(target, 4))
             late = k % (n + 1) == 0  # tried n times since the user was asked last
-            text = (f"Step {i + 1}: focus and stigmate on the calibration grid again ({p.name}, Z {z:.1f} µm, "
-                    f"try {k}) – the focus is at the chips' WD {target:.4f} mm and should be close – then "
+            text = (f"Step {i + 1}: focus and stigmate on {p.what} again ({p.name}, Z {z:.1f} µm, "
+                    f"try {k}) – the focus is at the {self._wd_name} {target:.4f} mm and should be close – then "
                     "Continue.\n\nDo not move the stage Z.")
             if late:
-                why = (f"the focus did not reach the chips' WD {target:.4f} mm within {n} tries (last {found:.4f} mm, "
+                why = (f"the focus did not reach the {self._wd_name} {target:.4f} mm within {n} tries (last {found:.4f} mm, "
                        f"tolerance {tol * 1e3:.2f} µm)")
                 self.log(f"step {i + 1}: WARNING {why}: asking for a focus by hand")
                 text = f"{why[0].upper() + why[1:]}.  Continue goes on trying from this focus.\n\n{text}"
@@ -1849,7 +1916,8 @@ class ScheduleRunner:
         """Auto focus and stigmation (*how* "far"), or the focus only, near the present WD ("near"); None:
         done, else why not."""
         far = how == "far"
-        self._emit("auto_focus", index=i, far=far)
+        self._emit("auto_focus", index=i, far=far,
+                   at="the calibration sample" if self._site is None or self._site.sample else self._site.what)
         try:
             r = self.hw.focus_far() if far else self.hw.focus_near(self._sharpest)
             why = None if r.ok else r.message
@@ -1881,7 +1949,7 @@ class ScheduleRunner:
                 ok = why is None
                 if not ok:
                     self._sharpest = None  # the next auto focus is the reference
-                    self._emit("focus_request", index=i, position=self.cal_position.name, magnification=mag)
+                    self._emit("focus_request", index=i, position=self._site.name, magnification=mag)
                     ok = self.hw.ask_focus((f"Auto focus{' / stigmation' if auto == 'far' else ''} failed: "
                                             f"{why}.\n\n" if why else "") + prompt)
             finally:
@@ -1910,79 +1978,223 @@ class ScheduleRunner:
         wd = round(wd, 4)
         if not 4.0 <= wd <= 60.0:
             raise ScheduleError(f"the WD after the focus ({wd:g} mm) is outside 4–60 mm")
-        self.grid_focus = {"wd_mm": wd, "z_um": float(zr)}
-        self._emit("grid_focus", focus=dict(self.grid_focus))
+        focus = {"wd_mm": wd, "z_um": float(zr)}
+        if self._site.sample:
+            self.grid_focus = focus
+            self._emit("grid_focus", focus=dict(focus))
+        else:
+            self.position_focus[self._site.name] = focus
+            self._emit("position_focus", name=self._site.name, focus=dict(focus))
         return wd
 
     def _first_focus(self, i: int, cfg) -> float:
-        """Zoom in on the calibration sample at Z_cal: auto focus and stigmation (*cfg.auto_focus*), by hand when
+        """Zoom in at :attr:`_site` (None: the calibration sample) at Z_cal: auto focus and stigmation (*cfg.auto_focus*), by hand when
         they fail or are off; returns the WD in focus."""
         auto = bool(getattr(cfg, "auto_focus", True))
-        p = self.cal_position
+        if self._site is None:
+            c = self.cal_position
+            self._site = FocusSite(c.name, c.x, c.y)
+        p = self._site
         z, zc = self.hw.stage_z(), self.z_cal
         if z is None or zc is None:
             raise ScheduleError("the stage Z or the field size's Z is not known")
         if abs(z - zc) > max(self.tolerance, Z_MATCH_UM):
             self._move_z_back(z, zc, f"Step {i + 1}: the stage Z was {z:.1f} µm, not the field size's Z {zc:.1f} "
-                                     f"µm – moved it to {zc:.1f} µm before the focus on the calibration grid.")
+                                     f"µm – moved it to {zc:.1f} µm before the focus on {p.what}.")
         self.log(f"step {i + 1}: ×{int(cfg.focus_magnification):g} on {p.name!r}: "
                  + ("auto focus and stigmation" if auto else "focus and stigmate by hand"))
-        wd = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on the calibration grid ({p.name}, "
+        wd = self._ask_focus(i, cfg, f"Step {i + 1}: focus and stigmate on {p.what} ({p.name}, "
                                      f"×{int(cfg.focus_magnification):,}) – then Continue.\n\nDo not move the "
                                      "stage Z: the chip heights are WDs at this Z.  (A. F. and A. Stig in the SEM window "
                                      "work meanwhile.)", self.z_cal, auto="far" if auto else "")
-        self.log(f"step {i + 1}: the grid in focus at WD {wd:g} mm")
+        self.log(f"step {i + 1}: {p.short} in focus at WD {wd:g} mm")
         return wd
 
-    # ---------------------------------------------------------------- field calibration (standalone)
-    def field_calibrate(self, config: FieldCalConfig) -> FieldCalResult:
-        """The field calibration of the schedule's field size (outside a run): the column set to it
-        (:meth:`_set_column`), at the stage position of *config* (X, Y at Z_cal; the focus stays).
-        Returns the result (also :attr:`calibration`, ``"calibration"`` event)."""
-        self._need_field_size()
-        self._need_calibration_sample()
-        p = self._position(config.position, "field calibration")
-        self._set_column("field calibration")
-        self.move_stage(p.x, p.y, self.z_cal)
+    # ---------------------------------------------------------------- field calibration
+    def _field_calibrate(self, i: int, op: FieldCalibrationStep) -> str:
+        """The field calibration by the step's mode (:data:`~easyebl.litho.schedule.FIELDCAL_MODES`): off – no
+        rotation; stored – the field size's; measure – a failure asks the user: Retry, use the stored one (when
+        there is one; not outside a schedule), or Abort."""
+        if op.mode == "off" and not self.alone:
+            return self._no_rotation(i)
+        if op.mode == "stored" and not self.alone:
+            return self._stored_fieldcal(i)
+        auto = None if self.alone else op.auto_focus
+        stored = self._stored_fieldcals.get(self.fs_name) or self.calibration
+        if self.alone or stored is None or not stored.valid_for(self.condition):
+            return self._guard(i, "", lambda: self._measure_fieldcal(i, auto), ("retry", "abort"))
+
+        def fall_back():
+            z, zc = self.hw.stage_z(), self.z_cal
+            if z is None or abs(z - zc) > max(self.tolerance, Z_MATCH_UM):  # (left where it was focused)
+                x, y = self.hw.read_stage()[:2]
+                self.move_stage(x, y, zc)
+            return self._stored_fieldcal(i)
+
+        return self._with_fallback(i, lambda: self._measure_fieldcal(i, auto),
+                                   [("Use the stored field calibration and continue", fall_back)])
+
+    def _no_rotation(self, i: int) -> str:
+        """No rotation between stage and beam (the stage mirror only) for the field size, this run only (not stored)."""
+        if self.calibration is not None:
+            self._stored_fieldcals.setdefault(self.fs_name, self.calibration)
+        cond = self.condition
+        self.calibration = FieldCalResult.typed_rotation(0.0, self.axes, cond, float(self.field or 0.0))
+        self.log(f"step {i + 1}: field calibration off: no rotation for {cond.describe()}")
+        return "off: no rotation"
+
+    def _stored_fieldcal(self, i: int) -> str:
+        """The field size's stored field calibration in force."""
+        cond = self.condition
+        cal = self._stored_fieldcals.pop(self.fs_name, None) or self.calibration
+        if cal is None or not cal.valid_for(cond):  # (an Exposure says no; only the steps may be run without one)
+            self.log(f"step {i + 1}: WARNING no field calibration stored for {cond.describe()}")
+            return "none stored"
+        self.calibration = cal
+        self.log(f"step {i + 1}: the stored field calibration for {cond.describe()}: {cal.describe(self.axes)}")
+        self._check_cal_wd(i, "the stored field calibration", cal, self.target_wd())
+        return f"stored: {cal.describe(self.axes)}"
+
+    def _check_cal_wd(self, i: int, what: str, cal, wd: float | None) -> None:
+        """Warns when calibration *cal* was measured at another WD than *wd* (its scale and shear change with it)."""
+        at = getattr(getattr(cal, "condition", None), "wd_mm", None)
+        if at is not None and wd is not None and abs(float(at) - float(wd)) > WD_TOLERANCE_MM:
+            self.log(f"step {i + 1}: WARNING {what} was measured at WD {at:.3f} mm, {abs(at - wd):.3f} mm from "
+                     f"{wd:.3f} mm used now: scale and shear change with the WD")
+
+    def _beside_cup(self, i: int, p, cfg) -> tuple:
+        """With the stage at the Faraday cup *p*: a full-field image finds the hole; when the view at the focus
+        magnification would show any of it the stage is moved to bring the rim there, checked in another image
+        and corrected once.  Returns (the stage X, Y with the hole at the field's centre, the X, Y to focus at,
+        None or why the view there may still show the hole)."""
+        from .faraday import FaradayCupError, clear_of_cup, cup_radius, find_cup_centre
+
+        label = f"step {i + 1}"
+        mag = int(cfg.focus_magnification)
+        self._set_magnification(label)
+        width = float(self.hw.field_um())
+        here = np.array([float(p.x), float(p.y)])
+        self.log(f"{label}: imaging {width:.4g} µm to find the Faraday cup's hole")
+        hole = self._find_cup(i, width, CUP_VIEW_PIXELS, (float(p.x), float(p.y)), (0.0, 0.0), "")
+        self._check()
+        image, pix = self._cup_image
+        cond = self.condition
+        bc = self.beamcal(cond)
+        to_stage = np.linalg.inv(self.stage_to_beam(cond)[0])  # (a feature moves by −B·Δs)
+
+        def true_um(xy):
+            return np.asarray(xy, float) if bc is None else np.asarray(bc.to_bcs(np.array([xy], float)), float)[0]
+
+        c = true_um(hole)
+        centre = here + to_stage @ c
+        got = cup_radius(image, pix, hole)
+        if got is None:
+            return tuple(map(float, centre)), tuple(map(float, centre)), "the edge of its hole was not found in the image"
+        radius, level = got
+        half = float(self.hw.field_at_1x_um()) / mag / math.sqrt(2.0)  # the view's half diagonal
+        gap = max(CUP_CLEARANCE_UM, 2.0 * float(np.max(pix)), 0.1 * radius)
+        need = radius + half + gap
+        self.log(f"{label}: the hole at ({hole[0]:+.2f}, {hole[1]:+.2f}) µm in the field, radius {radius:.1f} µm")
+        at = here
+        if float(np.hypot(*c)) >= need:
+            self.log(f"{label}: the view at ×{mag:,} is clear of the hole")
+            return tuple(map(float, centre)), tuple(map(float, at)), None
+        for k in range(2):
+            d = float(np.hypot(*c))
+            u = c / d if d > 1e-6 else np.array([1.0, 0.0])  # the hole pushed on the way it is off already,
+            tries = [at + to_stage @ (c - need * v) for v in (u, -u, np.array([-u[1], u[0]]), np.array([u[1], -u[0]]))]
+            at = next((t for t in tries if t.min() >= 0), tries[0])  # unless the stage would go below 0
+            self.log(f"{label}: the stage to ({at[0]:.1f}, {at[1]:.1f}) µm, to focus beside the hole")
+            self.move_stage(float(at[0]), float(at[1]), self.z_cal)
+            self._check()
+            image, pix = self.hw.capture_image(width, CUP_VIEW_PIXELS)
+            if clear_of_cup(image, pix, half + 0.5 * gap, level):
+                self.log(f"{label}: the view at ×{mag:,} is clear of the hole")
+                return tuple(map(float, centre)), tuple(map(float, at)), None
+            if k == 0:
+                try:
+                    c = true_um(find_cup_centre(image, pix))
+                except FaradayCupError:
+                    break
+                centre = at + to_stage @ c
+        return (tuple(map(float, centre)), tuple(map(float, at)),
+                f"the view at ×{mag:,} beside its hole still shows some of it")
+
+    def _measure_fieldcal(self, i: int, auto_focus: bool | None = None) -> str:
+        """Measure as the field size says (its ``fieldcal_config``; *auto_focus*: the schedule's instead of its own):
+        focused at its stage position as the beam calibration is (at the chips' WD; outside a schedule the nominal
+        one), the images at known stage shifts taken there, fitted, reviewed."""
+        label = f"step {i + 1}"
+        cfg = self._fieldcal_cfg or self._need_field_size().fieldcal_config
+        if auto_focus is not None:
+            cfg = replace(cfg, auto_focus=bool(auto_focus))
+        p = self._position(cfg.position, "field calibration")
+        cup = p.role == "faraday"
+        sample = p.role == "calibration"
+        zc = self.z_cal
+        self._set_magnification(label)  # (a Retry does not start the step again)
+        self._sharpest = None
+        self._site = FocusSite(p.name, p.x, p.y, "the rim of the Faraday cup's hole" if cup else
+                               "the calibration sample" if sample else "the structure there",
+                               "the rim" if cup else "the sample", sample)
+        self._focus_as_last(i)
+        self.move_stage(p.x, p.y, zc)
+        self._check()
+        x, y = float(p.x), float(p.y)
+        if cup:
+            (x, y), (self._site.x, self._site.y), why = self._beside_cup(i, p, cfg)
+            if why:
+                self.log(f"{label}: WARNING {why}: focus by hand")
+                self._site.what += f" – {why}: zoom or pan to the rim in the SEM window –"
+                cfg = replace(cfg, auto_focus=False)
+        z, target = self._focus_pass(i, cfg)
+        self._set_magnification(label)
+        self.move_stage(x, y, z)
         cond = self.condition
         bc = self.beamcal(cond)
         if bc is None:
-            self.log(f"field calibration: no beam calibration for {cond.describe()} – measured with the nominal beam")
-        n = len(shift_pattern(config.pattern, 1.0))
-        self._emit("calibration_start", index=-1, n=n, position=(p.x, p.y), condition=cond, field_um=self.field)
+            self.log(f"{label}: WARNING no beam calibration for {cond.describe()} – the field calibration is measured "
+                     "with the nominal beam")
+        elif not bc.is_identity:
+            self._check_cal_wd(i, "the beam calibration the images go through", bc, cond.wd_mm)
+        n = len(shift_pattern(cfg.pattern, 1.0))
+        self._emit("calibration_start", index=i, n=n, position=(x, y), condition=cond, field_um=self.field)
 
         def on_image(k, n, shift, image, reference):
             self._emit("calibration_image", k=k, n=n, shift=shift, image=image, reference=reference)
 
         try:
-            res = measure_field_calibration(self.hw, config, (p.x, p.y), cond, self.log, self._check,
+            res = measure_field_calibration(self.hw, cfg, (x, y), cond, self.log, self._check,
                                             self.axes, on_image=on_image, beamcal=bc)
-            self._magnification_kept("field calibration", "the field calibration")
+            self._magnification_kept(label, "the field calibration")
         except FieldCalError as e:
             if e.result is None or self.review is None or not self.review(e.result):
                 raise
             res = e.result
-            self.log(f"field calibration: WARNING the refused field calibration is used (override): {e}")
+            self.log(f"{label}: WARNING the refused field calibration is used (override): {e}")
         else:
             if self.review is not None and not self.review(res):
                 raise RunAborted("field calibration discarded")
         self.calibration = res
+        self._stored_fieldcals.pop(self.fs_name, None)
         self._emit("calibration", result=res)
-        return res
+        self._back_to_z_cal(i, x, y, z, target)
+        return res.describe(self.axes)
 
-    def run_field_calibration(self, config: FieldCalConfig) -> str:
-        """:meth:`field_calibrate` with the run bookkeeping (``"finished"``); returns done / aborted / failed."""
-        self.state = "running"
-        try:
-            res = self.field_calibrate(config)
-            self.state, msg = "done", f"field calibration: {res.describe(self.axes)}"
-        except RunAborted as e:
-            self.state, msg = "aborted", str(e) or "aborted"
-        except Exception as e:  # noqa: BLE001 - reported
-            self.state, msg = "failed", f"field calibration: {type(e).__name__}: {e}"
-        self.log(msg)
-        self._emit("finished", state=self.state, message=msg)
-        return self.state
+    def run_field_calibration(self, config: FieldCalConfig | None = None) -> str:
+        """The field calibration of the schedule's field size outside a run (Field sizes…): as its step in a run,
+        as if the chips were in focus at the field size's nominal WD, by *config* (None: the field size's own).
+        The stage is parked afterwards.  Returns done / aborted / failed."""
+        self.nominal_wd, self.alone = True, "field"
+        self._fieldcal_cfg = config
+        return self.run(0, only=(0, self.schedule.index(self.schedule.fields[0].fieldcal)))
+
+    def run_beam_calibration(self) -> str:
+        """The beam calibration of the schedule's field size outside a run (Field sizes…): its two first steps as in
+        a run – the column set, the calibration measured and reviewed, the stage parked – as if the chips were
+        in focus at the field size's nominal WD.  Returns done / aborted / failed."""
+        self.nominal_wd, self.alone = True, "beam"
+        return self.run(0, stop=2)
 
     # ---------------------------------------------------------------- exposure
     def _measure(self, i: int, op: Exposure, marks: list, g: ChipTransform, nominal: ChipTransform,
@@ -2105,7 +2317,7 @@ class ScheduleRunner:
         bc = self.beamcal(cond)
         if not calibrated:
             raise ScheduleError(f"no field calibration for {cond.describe()}: measure it (Calibration → Field "
-                                "calibration…) or type its rotation (Field sizes…)")
+                                "sizes…) or type its rotation there")
         if bc is None:
             raise ScheduleError(f"no beam calibration for {cond.describe()}: add a Beam calibration step or type it "
                                 "(Field sizes…)")

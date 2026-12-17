@@ -7,9 +7,10 @@ import math
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..coords import S3000_AXES, StageAxes
-from .tabs import _selected_row, _spin, _table
+from .tabs import _selected_row, _spin, _table, mag_combo
 
-__all__ = ["ExchangePositionDialog", "SampleStagesDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog", "FieldCalSetupDialog"]
+__all__ = ["ExchangePositionDialog", "SampleStagesDialog", "StageAxesDialog", "MoveFieldsDialog", "MoveStageDialog", "FieldSizesDialog",
+           "FieldCalSettingsDialog", "FieldCalResultDialog", "BeamCalSettingsDialog"]
 
 
 class SampleStagesDialog(QtWidgets.QDialog):
@@ -556,20 +557,35 @@ class FieldSizesDialog(QtWidgets.QDialog):
     """The exposure field sizes: name, magnification, nominal WD and scan rotation (a schedule's Field
     setting has one; its run sets it), with the calibrations of each: the field calibration's rotation and the
     beam calibration's sx, sy and shear – shown, and typed here (NaN: not set; an Exposure needs
-    both).  :meth:`value` is the edited list of :class:`~easyebl.litho.settings.FieldSize`,
+    both) – and how each is measured (Field calibration setting…, Beam calibration setting…).  Not modal: it
+    stays open while a calibration started here runs (:meth:`set_running`); the window stores the table first
+    and shows what was measured (:meth:`reload`, :meth:`set_stored`).  :meth:`value` is the edited list of :class:`~easyebl.litho.settings.FieldSize`,
     :meth:`calibrations` the field and beam calibrations to store (ValueError for a bad row)."""
 
     COLS = ["Name", "Magnification", "Nominal WD (mm)", "Scan rotation (°)", "Field (µm)", "Field cal rot (mrad)",
-            "Beam sx", "Beam sy", "Beam shear (mrad)", "Beam distortion", "Beam current map"]
+            "Field cal from", "Beam sx", "Beam sy", "Beam shear (mrad)", "Beam distortion", "Beam current map"]
     C_SCANROT, C_FIELD = 3, 4
-    C_ROT, C_SX, C_SY, C_SHEAR, C_DIST, C_MAP = 5, 6, 7, 8, 9, 10
+    C_ROT, C_FROM, C_SX, C_SY, C_SHEAR, C_DIST, C_MAP = 5, 6, 7, 8, 9, 10, 11
     _ORIG = QtCore.Qt.UserRole  # on the Name item: the field size's name when the dialog opened
     _BASE = QtCore.Qt.UserRole + 1  # on a calibration item: its text as stored (unchanged: kept as is)
+    _KEY = QtCore.Qt.UserRole + 2  # on the Name item: the row's key in :attr:`configs`
+
+    #: measure ("field" | "beam") the field size of a row with its settings
+    calibrateRequested = QtCore.Signal(str, int)
+    #: (field size name as stored, "field" | "beam", its settings): Save pressed
+    configSaved = QtCore.Signal(str, str, object)
 
     def __init__(self, sizes, field_at_1x_um: float | None = None, parent=None, fieldcals: dict | None = None,
-                 beamcals=None, axes: StageAxes | None = None, current_maps: dict | None = None):
+                 beamcals=None, axes: StageAxes | None = None, current_maps: dict | None = None,
+                 positions=None, select: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Field sizes")
+        self.positions = positions or (lambda: {})  # () -> {name: StagePosition}
+        self.configs: dict = {}  # {row key: {"beam": BeamCalConfig, "field": FieldCalConfig}}
+        self._next_key = 0
+        self.forgotten: set = set()  # the field sizes whose map was dropped here, not stored yet
+        self.running = False  # a run / calibration goes on: nothing is edited
+        self._valid = True
         self.maps = dict(current_maps or {})  # {field size name as opened: CurrentMap} (Forget removes)
         self.k = field_at_1x_um
         self.fieldcals = dict(fieldcals or {})
@@ -581,13 +597,15 @@ class FieldSizesDialog(QtWidgets.QDialog):
             "a schedule's run sets them, and the WD only when more than 2 mm from the nominal.  The calibrations are kept per field size: the "
             "field calibration's rotation (stage ↔ beam) and the beam calibration (sx, sy, shear; its third-order "
             "distortion is measured only – largest over the field shown).  NaN: not set – "
-            "an Exposure needs both: measure them, or type them here.")
+            "an Exposure needs both: measure them (the buttons below, for the selected field size), or type them "
+            "here.  Measuring stores the table first.")
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
         self.table = _table(self.COLS)
+        self._triggers = self.table.editTriggers()
         self.table.itemChanged.connect(self._changed)
         for s_ in sizes:
-            self._add_row(s_.name, s_.magnification, s_.wd_mm, orig=s_.name, rot=s_.rotation_deg)
+            self._add_size(s_)
         b_add = QtWidgets.QPushButton("Add")
         b_add.clicked.connect(lambda: self._add_row("new", 1000, 15.0))
         b_del = QtWidgets.QPushButton("Delete")
@@ -600,11 +618,27 @@ class FieldSizesDialog(QtWidgets.QDialog):
         self.b_dist.setToolTip("the selected field size's beam calibration: scale, shear, each third-order "
                                "distortion term, the beam position error over the field and the fit residual")
         self.b_dist.clicked.connect(lambda: self.show_distortion())
+        self.b_fcal = QtWidgets.QPushButton("Field calibration setting…")
+        self.b_fcal.setToolTip("how the selected field size's field calibration (the stage ↔ beam rotation) is measured – "
+                               "here and by every schedule; or measure it now")
+        self.b_fcal.clicked.connect(lambda: self.show_field_calibration())
+        self.b_fres = QtWidgets.QPushButton("Field calibration result…")
+        self.b_fres.setToolTip("the selected field size's field calibration: rotation, scale, shear, the fit and each "
+                               "image's shift; or that it was typed")
+        self.b_fres.clicked.connect(lambda: self.show_field_result())
+        self.b_bset = QtWidgets.QPushButton("Beam calibration setting…")
+        self.b_bset.setToolTip("how the selected field size's beam calibration is measured – here and by every "
+                               "schedule; or measure it now")
+        self.b_bset.clicked.connect(lambda: self.show_beam_settings())
+        self.b_edit = (b_add, b_del)
         self.table.itemSelectionChanged.connect(self._map_button)
         h = QtWidgets.QHBoxLayout()
         h.addWidget(b_add)
         h.addWidget(b_del)
         h.addStretch(1)
+        h.addWidget(self.b_fcal)
+        h.addWidget(self.b_fres)
+        h.addWidget(self.b_bset)
         h.addWidget(self.b_dist)
         h.addWidget(self.b_map)
         self.msg = QtWidgets.QLabel()
@@ -620,22 +654,79 @@ class FieldSizesDialog(QtWidgets.QDialog):
         lay.addWidget(self.msg)
         lay.addWidget(self.bb)
         self._update()
-        self.resize(1150, 340)
+        self.table.resizeColumnsToContents()
+        self.table.setColumnWidth(self.C_FROM, max(140, self.table.columnWidth(self.C_FROM)))
+        self.resize(1300, 360)
+        self.select(select)
         self._map_button()
 
     # ---------------------------------------------------------------- rows
-    def _add_row(self, name, mag, wd, orig: str | None = None, rot: int = 0) -> None:
+    def _add_size(self, fs) -> None:
+        self._add_row(fs.name, fs.magnification, fs.wd_mm, orig=fs.name, rot=fs.rotation_deg,
+                      configs={"beam": fs.beamcal_config, "field": fs.fieldcal_config})
+
+    def select(self, name: str) -> None:
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).text() == name:
+                self.table.selectRow(r)
+
+    def reload(self, sizes, fieldcals: dict, beamcals, current_maps: dict) -> None:
+        """Show what is stored now (the edits were stored); the selected row stays."""
+        row = _selected_row(self.table)
+        self.fieldcals, self.beamcals, self.maps = dict(fieldcals), list(beamcals), dict(current_maps)
+        self.forgotten = set()
+        self.configs = {}
+        self.table.setRowCount(0)
+        for s_ in sizes:
+            self._add_size(s_)
+        if 0 <= row < self.table.rowCount():
+            self.table.selectRow(row)
+        self._update()
+
+    def set_stored(self, fieldcals: dict, beamcals, current_maps: dict) -> None:
+        """A calibration or a map was stored (measured, forgotten) meanwhile: shown; the cells edited here keep
+        their text."""
+        self.fieldcals, self.beamcals = dict(fieldcals), list(beamcals)
+        self.maps = {k: m for k, m in current_maps.items() if k not in self.forgotten}
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            self._load_cals(r, keep_edits=True)
+            self.table.item(r, self.C_MAP).setText(_map_text(self._map_of(r)[1]))
+        self.table.blockSignals(False)
+        self._update()
+
+    def set_running(self, on: bool) -> None:
+        """A run or a calibration goes on: the dialog can be looked at, not edited."""
+        self.running = bool(on)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers if on else self._triggers)
+        for b in self.b_edit:
+            b.setEnabled(not on)
+        self._update()
+
+    def _config(self, r: int) -> dict:
+        return self.configs[self.table.item(r, 0).data(self._KEY)]
+
+    def _add_row(self, name, mag, wd, orig: str | None = None, rot: int = 0, configs: dict | None = None) -> None:
+        from copy import deepcopy
+
+        from ..beamcal import BeamCalConfig
+        from ..fieldcal import FieldCalConfig
+
         self.table.blockSignals(True)
         r = self.table.rowCount()
         self.table.insertRow(r)
         m = self.maps.get(orig) if orig else None
         for c, v in enumerate((name, f"{int(mag)}", f"{float(wd):g}", f"{int(rot)}", "", "", "", "", "", "",
-                               _map_text(m))):
+                               "", _map_text(m))):
             it = QtWidgets.QTableWidgetItem(v)
-            if c in (self.C_FIELD, self.C_DIST, self.C_MAP):
+            if c in (self.C_FIELD, self.C_FROM, self.C_DIST, self.C_MAP):
                 it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
             self.table.setItem(r, c, it)
         self.table.item(r, 0).setData(self._ORIG, orig)
+        self._next_key += 1
+        self.configs[self._next_key] = deepcopy(configs) if configs else {"beam": BeamCalConfig(),
+                                                                          "field": FieldCalConfig()}
+        self.table.item(r, 0).setData(self._KEY, self._next_key)
         self._load_cals(r)
         self.table.blockSignals(False)
         self._update()
@@ -659,8 +750,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
             fc = None
         return fc, find_beamcal(self.beamcals, cond)
 
-    def _load_cals(self, r: int) -> None:
-        """Show what is stored for row *r* (at its magnification)."""
+    def _load_cals(self, r: int, keep_edits: bool = False) -> None:
+        """Show what is stored for row *r* (at its magnification; *keep_edits*: not in the cells changed here)."""
         fc, bc = self._stored(r)
         vals = {self.C_ROT: f"{fc.rotation_mrad(self.axes):.4f}" if fc is not None else "NaN",
                 self.C_SX: f"{bc.sx:.7f}" if bc is not None else "NaN",
@@ -671,7 +762,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
         tips[self.C_SY] = tips[self.C_SHEAR] = tips[self.C_SX]
         for c, v in vals.items():
             it = self.table.item(r, c)
-            it.setText(v)
+            if not (keep_edits and it.text().strip() != (it.data(self._BASE) or "")):
+                it.setText(v)
             it.setData(self._BASE, v)
             it.setToolTip(tips[c])
         it = self.table.item(r, self.C_DIST)
@@ -719,7 +811,66 @@ class FieldSizesDialog(QtWidgets.QDialog):
         if hasattr(self, "b_map"):
             self.b_map.setEnabled(self._map_of(r)[1] is not None)
         if hasattr(self, "b_dist"):
-            self.b_dist.setEnabled(r >= 0 and self._stored(r)[1] is not None)
+            fc, bc = self._stored(r) if r >= 0 else (None, None)
+            self.b_dist.setEnabled(bc is not None)
+            self.b_fres.setEnabled(fc is not None)
+            for b in (self.b_fcal, self.b_bset):
+                b.setEnabled(r >= 0 and self._valid and not self.running)
+
+    # ---------------------------------------------------------------- calibrations
+    def show_field_calibration(self, row: int | None = None, exec_: bool = True):
+        """How the selected field size (*row*) field calibration is measured; *Save and measure* starts it."""
+        r = _selected_row(self.table) if row is None else row
+        if r < 0 or self.running:
+            return None
+        fc = self._stored(r)[0]
+        d = FieldCalSettingsDialog(self._config(r)["field"], self.positions(), self.table.item(r, 0).text(),
+                                   fc.describe(self.axes) if fc is not None else None, self.table.item(r, 2).text(),
+                                   self)
+        self._fieldcal_dialog = d
+        if not exec_:
+            return d
+        ans = d.exec()
+        if ans in (QtWidgets.QDialog.Accepted, FieldCalSettingsDialog.MEASURE):
+            self._set_config(r, "field", d.value())
+            if ans == FieldCalSettingsDialog.MEASURE:
+                self.calibrateRequested.emit("field", r)
+        return d
+
+    def show_field_result(self, row: int | None = None, exec_: bool = True):
+        """The field calibration stored for the selected field size (*row*)."""
+        r = _selected_row(self.table) if row is None else row
+        fc = self._stored(r)[0] if r >= 0 else None
+        if fc is None:
+            return None
+        d = FieldCalResultDialog(fc, self.axes, self.table.item(r, 0).text(), self)
+        self._result_dialog = d
+        if exec_:
+            d.exec()
+        return d
+
+    def show_beam_settings(self, row: int | None = None, exec_: bool = True):
+        """How the selected field size's (*row*) beam calibration is measured; *Save and measure* starts it."""
+        r = _selected_row(self.table) if row is None else row
+        if r < 0 or self.running:
+            return None
+        d = BeamCalSettingsDialog(self._config(r)["beam"], self.table.item(r, 0).text(),
+                                  self.table.item(r, 2).text(), self)
+        self._beamset_dialog = d
+        if not exec_:
+            return d
+        ans = d.exec()
+        if ans in (QtWidgets.QDialog.Accepted, BeamCalSettingsDialog.MEASURE):
+            self._set_config(r, "beam", d.value())
+            if ans == BeamCalSettingsDialog.MEASURE:
+                self.calibrateRequested.emit("beam", r)
+        return d
+
+    def _set_config(self, r: int, kind: str, cfg) -> None:
+        self._config(r)[kind] = cfg
+        orig = self.table.item(r, 0).data(self._ORIG)
+        if orig:
+            self.configSaved.emit(orig, kind, cfg)
 
     def show_distortion(self, row: int | None = None, exec_: bool = True):
         """The beam calibration stored for the selected field size (*row*): its terms and maps."""
@@ -751,6 +902,7 @@ class FieldSizesDialog(QtWidgets.QDialog):
         orig, _ = self._map_of(r)
         if orig:
             self.maps.pop(orig, None)
+            self.forgotten.add(orig)
             self.table.blockSignals(True)
             self.table.item(r, self.C_MAP).setText(_map_text(None))
             self.table.blockSignals(False)
@@ -785,7 +937,8 @@ class FieldSizesDialog(QtWidgets.QDialog):
             if mag not in MAGNIFICATIONS:
                 raise ValueError(f"Row {r + 1}: ×{mag} is not a magnification the SEM accepts")
             try:
-                out.append(FieldSize(name, mag, wd, rot))
+                cfg = self._config(r)
+                out.append(FieldSize(name, mag, wd, rot, cfg["beam"], cfg["field"]))
             except ValueError as e:
                 raise ValueError(f"Row {r + 1}: {e}") from e
         names = [f.name for f in out]
@@ -876,6 +1029,7 @@ class FieldSizesDialog(QtWidgets.QDialog):
                 it = self.table.item(r, c)
                 nan = it.text().strip().lower() in ("", "nan")
                 it.setForeground(QtGui.QColor("#888") if nan else self.table.palette().text())
+            self._show_source(r)
         self.table.blockSignals(False)
         try:
             self.calibrations()
@@ -884,7 +1038,35 @@ class FieldSizesDialog(QtWidgets.QDialog):
         except ValueError as e:
             self.msg.setText(str(e))
             ok = False
-        self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(ok)
+        if self.running:
+            self.msg.setText("A run or a calibration is going on: the field sizes can be edited when it has ended.")
+        self._valid = ok
+        self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(ok and not self.running)
+        self._map_button()
+
+    def _show_source(self, r: int) -> None:
+        """Where the rotation shown comes from: measured (when), or typed."""
+        fc = self._stored(r)[0]
+        rot, it = self.table.item(r, self.C_ROT), self.table.item(r, self.C_FROM)
+        text = rot.text().strip()
+        typed = text != (rot.data(self._BASE) or "") or (fc is not None and fc.typed)
+        if text.lower() in ("", "nan"):
+            it.setText("—")
+            it.setToolTip("")
+        elif typed:
+            it.setText("Typed")
+            it.setToolTip("not measured: an error puts a field away from the Global Align markers off by the error × the "
+                          "distance (1 mrad: 1 µm per mm)")
+        else:
+            it.setText(f"Measured {_date(fc.timestamp)}")
+            it.setToolTip(fc.describe(self.axes))
+        it.setForeground(QtGui.QColor("#fb4") if it.text() == "Typed" else self.table.palette().text())
+
+
+def _date(t: float) -> str:
+    from datetime import datetime
+
+    return datetime.fromtimestamp(float(t)).strftime("%Y-%m-%d")
 
 
 def _map_text(m) -> str:
@@ -997,23 +1179,178 @@ class CurrentMapDialog(QtWidgets.QDialog):
         self.resize(640, 600)
 
 
-class FieldCalSetupDialog(QtWidgets.QDialog):
-    """The field calibration (outside a schedule): the stage position with a feature with structure
-    and how to measure, at the schedule's field size (*field_size*; the measurement sets its
-    magnification and stage Z).  :meth:`value` is the edited
-    :class:`~easyebl.litho.fieldcal.FieldCalConfig`; OK (*Measure*) starts it."""
+class FieldCalResultDialog(QtWidgets.QDialog):
+    """A stored field calibration: as the Field calibration window showed it when measured (its images are not
+    kept); a typed one: its rotation."""
 
-    def __init__(self, config, positions: dict, field_size: str = "", current=None, parent=None):
+    def __init__(self, cal, axes: StageAxes, field_size: str = "", parent=None):
+        super().__init__(parent)
+        from datetime import datetime
+
+        from .fieldcal_window import FieldCalResults
+
+        self.setWindowTitle(f"Field calibration – {field_size}" if field_size else "Field calibration")
+        self.cal = cal
+        when = datetime.fromtimestamp(float(cal.timestamp)).strftime("%Y-%m-%d %H:%M")
+        info = QtWidgets.QLabel((f"Typed {when}" if cal.typed else
+                                 f"Measured {when} at stage ({cal.position[0]:.1f}, {cal.position[1]:.1f}) µm · "
+                                 f"{cal.n_images} images") + " · only the rotation is used")
+        info.setStyleSheet("color:#9aa")
+        info.setWordWrap(True)
+        self.results = FieldCalResults()
+        self.results.set_result(cal, axes)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        bb.rejected.connect(self.reject)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(info)
+        lay.addWidget(self.results, 1)
+        lay.addWidget(bb)
+        self.resize(*((460, 240) if cal.typed else (900, 700)))
+
+
+def _focus_rows(form, cfg, on: str) -> tuple:
+    """The focus before a calibration's images (the beam's and the field's: *cfg* has the same fields for both; *on*:
+    what is focused on): (magnification combo, tries, auto focus check box), added to *form*."""
+    mm = mag_combo(cfg.focus_magnification, lambda m: setattr(cfg, "focus_magnification", int(m)))
+    mm.setToolTip(f"each focus, automatic or by hand: zoomed in on {on} at this magnification (then at the chips' "
+                  "WD – it should be close); the WD found is the one the calibration is made at")
+    form.addRow("Focus at", mm)
+    it = QtWidgets.QSpinBox()
+    it.setRange(1, 20)
+    it.setValue(int(cfg.focus_iterations))
+    it.setKeyboardTracking(False)
+    it.valueChanged.connect(lambda v: setattr(cfg, "focus_iterations", int(v)))
+    it.setToolTip("Z moved and focused again this many times to bring the focus to the chips' WD (within depth "
+                  "of focus / 4, at least 4 fine-focus steps); more: you are asked to focus by hand, then it "
+                  "goes on")
+    form.addRow("Focus tries at the chips' WD", it)
+    af = QtWidgets.QCheckBox("Use autofocus and auto stigmation")
+    af.setToolTip("the first focus: auto focus within ±1 mm of WD, auto stigmation over the whole range, the "
+                  "focus again.  Each later one (at the chips' WD): auto focus within ±0.3 mm, and auto "
+                  "stigmation only when the sharpness is more than 10 % below the first one's.  When one "
+                  "finds no peak you focus by hand.  Off: every focus by hand.  "
+                  "For Save and measure here: a schedule has its own")
+    af.setChecked(bool(cfg.auto_focus))
+    af.toggled.connect(lambda v: setattr(cfg, "auto_focus", bool(v)))
+    form.addRow(af)
+    return mm, it, af
+
+
+class BeamCalSettingsDialog(QtWidgets.QDialog):
+    """How a field size's beam calibration is measured (kept with the field size; a schedule's Measure
+    uses it too).  :meth:`value` is the edited :class:`~easyebl.litho.beamcal.BeamCalConfig`; *Save* closes it
+    with Accepted, *Save and measure* with :attr:`MEASURE`."""
+
+    MEASURE = 2
+
+    def __init__(self, config, field_size: str = "", wd_text: str = "", parent=None):
+        super().__init__(parent)
+        from ...imaging.engine.settings import speed_by_name
+        from ..beamcal import BEAMCAL_SPEEDS, BeamCalConfig
+
+        self.setWindowTitle(f"Beam calibration setting – {field_size}" if field_size else "Beam calibration setting")
+        self.cfg = BeamCalConfig.from_dict(config.to_dict())
+        info = QtWidgets.QLabel(
+            f"Field size {field_size or '?'}: how its beam calibration is measured on the calibration sample.  A "
+            "schedule whose Beam calibration is set to Measure uses these settings and calibrates at its chips' WD.  "
+            f"Save and measure does the same now, at the field size's nominal WD ({wd_text or '?'} mm): the stage goes "
+            "to the calibration sample, and to the Faraday cup afterwards.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#9aa")
+        f = QtWidgets.QFormLayout()
+
+        def spin(label, name, scale=1.0, **kw):
+            w = _spin(getattr(self.cfg, name) * scale, **kw)
+            w.valueChanged.connect(lambda v: setattr(self.cfg, name, float(v) / scale))
+            f.addRow(label, w)
+            return w
+
+        def whole(label, name, lo, hi, step=1, suffix=""):
+            w = QtWidgets.QSpinBox()
+            w.setRange(lo, hi)
+            w.setSingleStep(step)
+            w.setSuffix(suffix)
+            w.setValue(int(getattr(self.cfg, name)))
+            w.setKeyboardTracking(False)
+            w.valueChanged.connect(lambda v: (setattr(self.cfg, name, int(v)), self._show_time()))
+            f.addRow(label, w)
+            return w
+
+        self.image_time = QtWidgets.QLabel()
+        self.image_time.setStyleSheet("color:#9aa")
+        self.pixels = whole("Image", "pixels", 200, 20000, 500, " px across")
+        self.image_width = spin("Image width", "image_fraction", 100.0, lo=20, hi=100, decimals=0,
+                                suffix=" % of the field", step=5)
+        self.image_width.setToolTip("less than 100 % when the calibration sample is smaller than the field: the middle of "
+                                    "the field is imaged.  Outside it the calibration is extrapolated – its distortion "
+                                    "less certain there; as wide as the sample allows is best")
+        self.pitch = spin("Grid pitch", "pitch_um", lo=0.05, hi=100, decimals=3, suffix=" µm", step=0.1)
+        self.frames = whole("Frames averaged", "frames", 1, 64)
+        self.max_rms = spin("Refuse a fit worse than", "max_rms_um", 1e3, lo=1, hi=5000, decimals=0, suffix=" nm",
+                            step=10)
+        self.low_pass = spin("Low-pass", "filter_periods", lo=0.5, hi=20, decimals=1, suffix=" periods", step=0.5)
+        sc = QtWidgets.QComboBox()
+        for name in BEAMCAL_SPEEDS:
+            sc.addItem(speed_by_name(name).label(), name)
+        sc.setCurrentIndex(max(0, sc.findData(self.cfg.speed)))
+        sc.setToolTip("the scan speed of the grid image (easyEBL's scan presets: the pixel dwell)")
+        sc.currentIndexChanged.connect(lambda _: (setattr(self.cfg, "speed", sc.currentData()), self._show_time()))
+        self.speed_combo = sc
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(sc, 1)
+        row.addWidget(self.image_time)
+        f.addRow("Scan speed", row)
+        self.focus_mag, self.focus_tries, self.auto_focus = _focus_rows(f, self.cfg, "the grid")
+        sk = spin("Skip the left edge", "skip_left_um", lo=0, hi=1000, decimals=1, suffix=" µm", step=5)
+        sk.setToolTip("the strip at the image's left edge left out of the fit and of the residuals: every line "
+                      "starts there right after the flyback, while the deflection is still settling")
+        self.skip_left = sk
+        self._show_time()
+        self.bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        self.b_measure = self.bb.addButton("Save and measure", QtWidgets.QDialogButtonBox.ActionRole)
+        self.b_measure.setAutoDefault(False)  # (Enter in a box does not start it)
+        self.b_measure.clicked.connect(lambda: self.done(self.MEASURE))
+        self.bb.accepted.connect(self.accept)
+        self.bb.rejected.connect(self.reject)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(info)
+        lay.addLayout(f)
+        lay.addWidget(self.bb)
+        self.resize(560, 480)
+
+    def _show_time(self) -> None:
+        from ..beamcal import image_time_s
+
+        try:
+            t = image_time_s(self.cfg.pixels, self.cfg.frames, self.cfg.speed)
+            self.image_time.setText(f"≈ {t / 60:.1f} min" if t >= 60 else f"≈ {t:.0f} s")
+        except Exception:  # noqa: BLE001
+            self.image_time.setText("")
+
+    def value(self):
+        return self.cfg
+
+
+class FieldCalSettingsDialog(QtWidgets.QDialog):
+    """How a field size's field calibration is measured (kept with the field size; a schedule's Measure uses it
+    too): the stage position with a feature with structure, the focus there and the images.  :meth:`value` is the
+    edited :class:`~easyebl.litho.fieldcal.FieldCalConfig`; *Save* closes it with Accepted, *Save and measure*
+    with :attr:`MEASURE`."""
+
+    MEASURE = 2
+
+    def __init__(self, config, positions: dict, field_size: str = "", current=None, wd_text: str = "", parent=None):
         super().__init__(parent)
         from ..fieldcal import FieldCalConfig
 
-        self.setWindowTitle("Field calibration")
+        self.setWindowTitle(f"Field calibration setting – {field_size}" if field_size else "Field calibration setting")
         self.cfg = FieldCalConfig.from_dict(config.to_dict())
         info = QtWidgets.QLabel(
-            f"Field size {field_size or '(the schedule has none)'}: images at known stage shifts of a "
+            f"Field size {field_size or '?'}: images at known stage shifts of a "
             "feature with structure give the stage ↔ beam rotation (through the beam calibration of the field size).  "
-            "One is kept per field size, across sessions; the schedules use it automatically.  The stage goes to the "
-            "position (X, Y at Z_cal) after the magnification and Z of the field size are set; the focus stays."
+            "A schedule whose Field calibration is set to Measure uses these settings and calibrates at its chips' WD.  "
+            f"Save and measure does the same now, at the field size's nominal WD ({wd_text or '?'} mm): the stage goes "
+            "to the position, is focused there, and goes to the Faraday cup afterwards."
             + (f"\n\nIn force now: {current}" if current else "\n\nNone in force for this field size."))
         info.setWordWrap(True)
         info.setStyleSheet("color:#9aa")
@@ -1027,6 +1364,9 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
         pos.setCurrentIndex(max(0, pos.findData(self.cfg.position)))
         pos.currentIndexChanged.connect(lambda _: (setattr(self.cfg, "position", pos.currentData() or ""),
                                                    self._update()))
+        pos.setToolTip("a place with a feature with structure.  At the Faraday cup a full-field image finds the hole "
+                       "first, and the stage is moved to focus beside it; the images are then taken with the hole at "
+                       "the field's center")
         self.position = pos
         f.addRow("At", pos)
         pat = QtWidgets.QComboBox()
@@ -1066,8 +1406,11 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
         bg.setSpecialValueText("Off")
         wh = spin("Whitening", "whitening", lo=0, hi=1, decimals=2, suffix="", step=0.1)
         wh.setToolTip("1: pure phase correlation; lower is more robust on noisy, low-contrast images")
-        self.bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        self.bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Measure")
+        self.focus_mag, self.focus_tries, self.auto_focus = _focus_rows(f, self.cfg, "the position's structure")
+        self.bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        self.b_measure = self.bb.addButton("Save and measure", QtWidgets.QDialogButtonBox.ActionRole)
+        self.b_measure.setAutoDefault(False)  # (Enter in a box does not start it)
+        self.b_measure.clicked.connect(lambda: self.done(self.MEASURE))
         self.bb.accepted.connect(self.accept)
         self.bb.rejected.connect(self.reject)
         lay = QtWidgets.QVBoxLayout(self)
@@ -1079,7 +1422,7 @@ class FieldCalSetupDialog(QtWidgets.QDialog):
         self.resize(560, 560)
 
     def _update(self) -> None:
-        self.bb.button(QtWidgets.QDialogButtonBox.Ok).setEnabled(bool(self.cfg.position and self.field_size))
+        self.b_measure.setEnabled(bool(self.cfg.position and self.field_size))
 
     def value(self):
         return self.cfg

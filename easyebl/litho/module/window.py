@@ -15,6 +15,7 @@ import threading
 import time
 
 import numpy as np
+import shiboken6
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ...gui.folders import documents_dir
@@ -22,14 +23,14 @@ from ..coords import SCAN_ROTATION_SIGN, stage_rotation
 from ..height import Z_MATCH_UM
 from ..fieldcal import Condition
 from ..runner import LithoHardware, ScheduleRunner
-from ..schedule import (FIXED_STEPS, ColumnSetting, Exposure, PatternLibrary, Schedule, ScheduleError,
+from ..schedule import (FIXED_STEPS, ColumnSetting, Exposure, FieldSetting, PatternLibrary, Schedule, ScheduleError,
                         assign_markers, beam_current_for, calibration_problem, exposure_fields, field_size_of,
                         find_beamcal, format_duration, plan)
 from ..settings import LithoSettings, default_litho_settings_path
 from ..beamdelay import beam_delay_us, image_lag_us
 from .beamcal_window import BeamCalWindow
 from .beamdelay_window import BeamDelayWindow
-from .dialogs import FieldCalSetupDialog, FieldSizesDialog, MoveFieldsDialog, MoveStageDialog, StageAxesDialog
+from .dialogs import FieldSizesDialog, MoveFieldsDialog, MoveStageDialog, StageAxesDialog
 from .fieldcal_window import FieldCalWindow
 from .hardware import GuiBridge, show_prompt
 from .tabs import PositionsHub, ScheduleTab, _idx
@@ -97,7 +98,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.run_lock = ""
         self.axes = self.hw.stage_axes()  # Hardware → Configure… → Microscope
         self.library = PatternLibrary()
-        self.schedule = Schedule()
+        self.schedule = Schedule([FieldSetting.new()])
         self.chips: dict = {}  # chip name -> measured ChipTransform (this window session only)
         self.fieldcal_window: FieldCalWindow | None = None
         self.beamcal_window: BeamCalWindow | None = None
@@ -106,6 +107,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         self._cal_future = None  # a result waiting for Accept / Discard
         self._beam_future = None
         self._cal_in_schedule = False
+        self._sizes_dialog: FieldSizesDialog | None = None  # open (not modal)
         self.last_map = None  # FieldMap of the field written last
         self.runner: ScheduleRunner | None = None
         self._thread: threading.Thread | None = None
@@ -178,6 +180,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         ed.field_centres = self._field_centres
         ed.field_sizes = lambda: self.settings.field_sizes
         ed.stored_beamcal = self._stored_beamcal
+        ed.stored_fieldcal = self._stored_fieldcal
         ed.pickGdsRequested.connect(self.pattern_for_selected)
         ed.reloadGdsRequested.connect(self.reload_pattern_for_selected)
         ed.pickMarkersRequested.connect(lambda kind, k: self.pick_markers(kind, k))
@@ -284,7 +287,6 @@ class LithoWindow(QtWidgets.QMainWindow):
         m = mb.addMenu("&Calibration")
         self.a_run_cal = act(m, "Run the selected Field setting's steps only (field size, beam setting, beam "
                                 "calibration, beam current)", self.run_calibration_steps, "Ctrl+K")
-        self.a_fieldcal = act(m, "Field calibration…", lambda: self.field_calibration_dialog())
         self.a_sizes = act(m, "Field sizes…", lambda: self.field_sizes_dialog())
         self.a_beamdelay = act(m, "Beam delay…", self.beam_delay_dialog)
         m.addSeparator()
@@ -717,6 +719,14 @@ class LithoWindow(QtWidgets.QMainWindow):
             return None
         return find_beamcal(self.settings.beamcals, Condition(float(fs.magnification), None, None, fs.name))
 
+    def _stored_fieldcal(self, field_size: str):
+        """(text, when) of the field calibration stored for a field size, if it applies at its magnification (else None)."""
+        fs = field_size_of(field_size, self.settings.field_sizes)
+        fc = self.settings.fieldcal(field_size)
+        if fs is None or fc is None or not fc.valid_for(Condition(float(fs.magnification), None, None, fs.name)):
+            return None
+        return fc.describe(self.axes), time.strftime("%Y-%m-%d %H:%M", time.localtime(fc.timestamp))
+
     def _beamcal_now(self):
         """The beam calibration at the column's magnification (a run's: the one it uses; None: none)."""
         r = self.runner
@@ -1010,7 +1020,7 @@ class LithoWindow(QtWidgets.QMainWindow):
     def new_schedule(self):
         if self._running() or not self._confirm_discard():
             return
-        self.set_schedule(Schedule())
+        self.set_schedule(Schedule([FieldSetting.new()]))
 
     def open_dialog(self):
         if self._running() or not self._confirm_discard():
@@ -1520,10 +1530,12 @@ class LithoWindow(QtWidgets.QMainWindow):
             self.stop_pick()
         self.tab_schedule.set_running(on)
         for a in [self.a_new, self.a_open, self.a_reset, self.a_run, self.a_run_from, self.a_run_cal,
-                  self.a_forget_cal, self.a_forget_beam, self.a_fieldcal, self.a_sizes] + self.field_actions:
+                  self.a_forget_cal, self.a_forget_beam, self.a_sizes] + self.field_actions:
             a.setEnabled(not on)
         self.a_pause.setEnabled(on)
         self.a_abort.setEnabled(on)
+        if self._open_sizes() is not None:
+            self._open_sizes().set_running(on)
 
     # ================================================================ alignment
     def edit_axes(self):
@@ -1584,22 +1596,76 @@ class LithoWindow(QtWidgets.QMainWindow):
         if name and self.settings.fieldcals.pop(name, None) is not None:
             self._save_settings()
             self.log(f"field calibration of field size {name} forgotten (nominal stage ↔ beam rotation)")
+            self._sizes_stored()
         self._update_status()
         self._replan_soon()
 
-    def field_sizes_dialog(self, exec_: bool = True):
-        """Calibration → Field sizes…: edit the list (shared with the Microscope window)."""
+    def field_sizes_dialog(self, show: bool = True):
+        """Calibration → Field sizes…: edit the list, see and measure each one's calibrations.  Not modal: it stays
+        open while a calibration started in it runs (*show* False: made, not shown)."""
+        d = self._open_sizes()
+        if d is not None and show:
+            d.show()
+            d.raise_()
+            d.activateWindow()
+            return d
         if self._running():
             return None
-        d = FieldSizesDialog(self.settings.field_sizes, self._field_at_1x(), self, fieldcals=self.settings.fieldcals,
-                             beamcals=self.settings.beamcals, axes=self.axes, current_maps=self.settings.current_maps)
+        st = self.settings
+        d = FieldSizesDialog(st.field_sizes, self._field_at_1x(), self, fieldcals=st.fieldcals,
+                             beamcals=st.beamcals, axes=self.axes, current_maps=st.current_maps,
+                             positions=st.positions, select=self._field_size())
         self._sizes_dialog = d
-        if not exec_:
-            return d
-        if d.exec() == QtWidgets.QDialog.Accepted:
-            self.settings.current_maps = d.current_maps()
-            self.set_field_sizes(d.value(), d.calibrations())
+        d.accepted.connect(lambda: self._store_sizes(d))
+        d.finished.connect(lambda _: self._sizes_closed(d))
+        d.configSaved.connect(self._store_config)
+        d.calibrateRequested.connect(lambda kind, row: self._calibrate_row(d, kind, row))
+        if show:
+            d.show()
         return d
+
+    def _open_sizes(self):
+        """The Field sizes dialog while it exists (None: none)."""
+        d = self._sizes_dialog
+        return d if d is not None and shiboken6.isValid(d) else None
+
+    def _sizes_closed(self, d) -> None:
+        if self._sizes_dialog is d:
+            self._sizes_dialog = None
+        d.deleteLater()
+
+    def _sizes_stored(self) -> None:
+        """A calibration or a map was stored or forgotten: the open Field sizes dialog shows it."""
+        d = self._open_sizes()
+        if d is not None:
+            d.set_stored(self.settings.fieldcals, self.settings.beamcals, self.settings.current_maps)
+
+    def _store_sizes(self, d) -> None:
+        maps, sizes, cals = d.current_maps(), d.value(), d.calibrations()
+        self.settings.current_maps = maps
+        self.set_field_sizes(sizes, cals)
+
+    def _store_config(self, name: str, kind: str, cfg) -> None:
+        """Save in Beam calibration setting… or Field calibration setting…: kept with field size *name*."""
+        fs = self.settings.find_field_size(name)
+        if fs is None:
+            return
+        setattr(fs, "beamcal_config" if kind == "beam" else "fieldcal_config", cfg)
+        self._save_settings()
+        self.log(f"{kind} calibration setting of field size {name} saved")
+
+    def _calibrate_row(self, d, kind: str, row: int) -> bool:
+        """Field sizes…: its table stored, then the field size of *row* calibrated."""
+        if self._running():
+            return False
+        name = d.table.item(row, 0).text().strip()
+        try:
+            self._store_sizes(d)
+        except ValueError as e:  # (the buttons are off then)
+            self._notice("Field sizes", str(e), QtWidgets.QMessageBox.Warning)
+            return False
+        d.reload(self.settings.field_sizes, self.settings.fieldcals, self.settings.beamcals, self.settings.current_maps)
+        return self.run_beam_calibration(name) if kind == "beam" else self.run_field_calibration(name)
 
     def set_field_sizes(self, sizes, calibrations: tuple | None = None) -> None:
         """The field sizes (and, from Field sizes…, *calibrations*: ({name: field calibration},
@@ -1622,45 +1688,46 @@ class LithoWindow(QtWidgets.QMainWindow):
         self.tab_schedule.refresh(select=self.tab_schedule.selected())
         self._replan_soon()
 
-    def field_calibration_dialog(self, exec_: bool = True):
-        """Calibration → Field calibration…: set it up, then measure (the schedule's field size)."""
-        if self._running():
-            return None
-        cur = self.calibration
-        d = FieldCalSetupDialog(self.settings.fieldcal_config, self.settings.positions(), self._field_size(),
-                                cur.describe(self.axes) if cur is not None else None, self)
-        self._fieldcal_dialog = d
-        if not exec_:
-            return d
-        if d.exec() == QtWidgets.QDialog.Accepted:
-            self.settings.fieldcal_config = d.value()
-            self._save_settings()
-            self.run_field_calibration()
-        return d
+    def run_field_calibration(self, name: str | None = None) -> bool:
+        """Measure the field calibration of field size *name* (None: the selected Field setting's) as a schedule's
+        Field calibration step does, at the field size's nominal WD."""
+        return self._run_calibration("field", name)
 
-    def run_field_calibration(self) -> bool:
-        """Measure the field calibration of the selected field size (on the runner thread): the run
-        sets its magnification and stage Z first."""
+    def run_beam_calibration(self, name: str | None = None) -> bool:
+        """Measure the beam calibration of field size *name* (None: the selected Field setting's) as a schedule's
+        Beam calibration step does, at the field size's nominal WD."""
+        return self._run_calibration("beam", name)
+
+    def _run_calibration(self, kind: str, name: str | None) -> bool:
         if self._running():
             return False
-        name = self._field_size()
-        if not name:
-            self.log("field calibration: the Field setting has no field size")
+        name = name or self._field_size()
+        fs = self.settings.find_field_size(name)
+        if fs is None:
+            self.log(f"{kind} calibration: the Field setting has no field size")
             return False
         s = Schedule.from_ops([ColumnSetting(field_size=name)])
+        s.settings = replace(self.schedule.settings)  # (the images' lag, the largest Z move)
         self.bridge.cancelled.clear()
         self._cal_in_schedule = False
+        # (its steps are not the schedule's: not shown in the tree)
         self.runner = ScheduleRunner(s, self.hw, self.axes, self.library,
-                                     on_event=lambda kind, data: self.sig.event.emit(kind, data),
+                                     on_event=lambda k, data: None if k == "step" else self.sig.event.emit(k, data),
                                      positions=self.settings.positions(),
                                      stage_tolerance_um=self.settings.stage_tolerance_um,
                                      review=self._review_calibration, beamcals=self.settings.beamcals,
-                                     field_sizes=self.settings.field_sizes)
+                                     review_beam=self._review_beamcal, field_sizes=self.settings.field_sizes,
+                                     delay_cal=self.settings.beam_delay_measured, grid_focus=self.settings.grid_focus,
+                                     position_focus=self.settings.position_focus)
+        if kind == "beam":
+            job, args = self.runner.run_beam_calibration, ()
+        else:
+            job, args = self.runner.run_field_calibration, (fs.fieldcal_config,)
+        self._run_msg = None
         self._set_running_ui(True)
-        self._set_run_text("field calibration")
-        self.log(f"field calibration of field size {name}")
-        self._thread = threading.Thread(target=self.runner.run_field_calibration,
-                                        args=(self.settings.fieldcal_config,), name="litho-fieldcal", daemon=True)
+        self._set_run_text(f"{kind} calibration")
+        self.log(f"{kind} calibration of field size {name}")
+        self._thread = threading.Thread(target=job, args=args, name=f"litho-{kind}cal", daemon=True)
         self._thread.start()
         return True
 
@@ -1733,6 +1800,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         if self.settings.forget_beamcal(cond):
             self._save_settings()
             self.log(f"beam calibration for {cond.describe()} forgotten")
+            self._sizes_stored()
         self._update_status()
         self._replan_soon()
 
@@ -1746,7 +1814,8 @@ class LithoWindow(QtWidgets.QMainWindow):
                               review_beam=self._review_beamcal, field_sizes=self.settings.field_sizes,
                               measured_pa=self.measured_pa, measured_map=self.measured_map,
                               current_maps=self.settings.current_maps,
-                              delay_cal=self.settings.beam_delay_measured, grid_focus=self.settings.grid_focus)
+                              delay_cal=self.settings.beam_delay_measured, grid_focus=self.settings.grid_focus,
+                              position_focus=self.settings.position_focus)
 
     # ---------------------------------------------------------------- calibration windows
     def _calwin(self) -> FieldCalWindow:
@@ -1971,9 +2040,13 @@ class LithoWindow(QtWidgets.QMainWindow):
         changes = [f"magnification ×{mag:g} → ×{fs.magnification:g}" if mag else f"magnification ×{fs.magnification:g}",
                    f"stage Z {'?' if z is None else f'{z:.0f}'} → {zc:.0f} µm"]
         then = ""
-        if self.schedule.run_start(start) == self.schedule.field_start(f) and f.beamcal.mode == "measure":
-            then = ("then focuses and stigmates on the calibration sample (you are asked if that fails).  "
-                    if f.beamcal.config.auto_focus else "then asks you to focus by hand.  ")
+        if self.schedule.run_start(start) == self.schedule.field_start(f):
+            then = "".join(
+                (f"then focuses and stigmates on {at} (you are asked if that fails).  " if op.auto_focus
+                 else f"then asks you to focus by hand on {at}.  ")
+                for op, at in ((f.beamcal, "the calibration sample"),
+                               (f.fieldcal, f"{fs.fieldcal_config.position or '?'} for the field calibration"))
+                if op.mode == "measure")
         if not self._question("Run schedule", f"The run sets field size {fs.describe()}:\n\n"
                               + "\n".join(changes) + "\n\n" + then + "Run?"):
             self.log(f"run cancelled: field size {fs.name} not set")
@@ -1987,7 +2060,7 @@ class LithoWindow(QtWidgets.QMainWindow):
 
     def run_calibration_steps(self) -> bool:
         """Only the selected Field setting's steps: the field size (focus by hand), the beam setting, the
-        beam calibration and the beam current."""
+        beam and field calibration and the beam current."""
         s0 = self.schedule.field_start(self._selected_field())
         return self.run(s0, stop=s0 + len(FIXED_STEPS))
 
@@ -2124,11 +2197,15 @@ class LithoWindow(QtWidgets.QMainWindow):
             if name:
                 self.settings.fieldcals[name] = res
                 self._save_settings()
+                self._sizes_stored()
             self.log(f"field calibration of field size {name}: {res.describe(self.axes)} (saved)")
             self._update_status()
             self._replan_soon()
         elif kind == "grid_focus":  # focused by hand on the calibration sample
             self.settings.grid_focus = dict(data["focus"])
+            self._save_settings_quietly()
+        elif kind == "position_focus":  # the same at another position (a field calibration)
+            self.settings.position_focus[data["name"]] = dict(data["focus"])
             self._save_settings_quietly()
         elif kind == "beamcal_start":
             w = self._beamwin()
@@ -2154,6 +2231,7 @@ class LithoWindow(QtWidgets.QMainWindow):
         elif kind == "beamcal":
             self.settings.set_beamcal(data["result"])
             self._save_settings()
+            self._sizes_stored()
             self.log(f"beam calibration: {data['result'].describe()} (saved for {data['result'].condition.describe()})")
             self._update_status()
             self._replan_soon()
@@ -2175,11 +2253,12 @@ class LithoWindow(QtWidgets.QMainWindow):
             if fs:
                 self.settings.current_maps[fs] = self.measured_map
                 self._save_settings()
+                self._sizes_stored()
             self.log(f"beam current {self.measured_map.describe()}: the following Exposures' dwell is corrected by it"
                      + (f"; saved for field size {fs}" if fs else ""))
             self.replan()
         elif kind == "auto_focus":
-            self._run_msg = f"auto focus{' and stigmation' if data['far'] else ''} on the calibration sample"
+            self._run_msg = f"auto focus{' and stigmation' if data['far'] else ''} on {data['at']}"
             self._update_status()
         elif kind == "focus_request":
             self._run_msg = f"focus and stigmate by hand at ×{data['magnification']:,}"

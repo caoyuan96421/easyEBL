@@ -9,7 +9,7 @@ import re
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..beamdelay import DELAY_MODES, beam_delay_us, chosen_us, image_lag_us
-from ..schedule import (BEAMCAL_MODES, CURRENT_MODES, FIXED_STEPS, KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep,
+from ..schedule import (BEAMCAL_MODES, CURRENT_MODES, FIELDCAL_MODES, FIXED_STEPS, KEEP_AS_IS, MAGNIFICATIONS, BeamCalibrationStep, FieldCalibrationStep,
                         BeamCurrentStep, ColumnSetting,
                         Exposure, FieldSetting, Operation, dose_readout, format_duration, written_point)
 from ..writer import ORDERS
@@ -582,7 +582,7 @@ def _parse_layers(text: str):
 # ====================================================================== op editor
 class OpEditor(QtWidgets.QWidget):
     """Form for an Exposure (:meth:`set_op`) or a Field setting (:meth:`set_field`: its Beam setting,
-    Beam calibration and Beam current, each in a group of its own – a *compact* editor
+    Beam calibration, Field calibration and Beam current, each in a group of its own – a *compact* editor
     each); edits apply at once (``changed``).
 
     The window sets the providers: ``presets()`` (beam preset names | None), ``positions()``
@@ -590,10 +590,11 @@ class OpEditor(QtWidgets.QWidget):
     ``local_fields(op)`` (the field name of each Local marker | None), ``current_for(op)`` ((current
     pA, measured) in force at that step), ``fields_info(op)`` (text about the Exposure's fields and
     markers), ``field_centres(op)`` (CCS centres of its fields), ``field_sizes()`` ([FieldSize]) and
-    ``stored_beamcal(field_size)`` (the beam calibration stored for a field size | None)."""
+    ``stored_beamcal(field_size)`` / ``stored_fieldcal(field_size)`` (what is stored for a field size | None: the
+    beam calibration; (text, when) of the field calibration)."""
 
     PROVIDERS = ("presets", "positions", "top_cells", "dose_text", "local_fields", "current_for", "plan_of",
-                 "fields_info", "field_centres", "field_sizes", "stored_beamcal")
+                 "fields_info", "field_centres", "field_sizes", "stored_beamcal", "stored_fieldcal")
 
     changed = QtCore.Signal()
     pickGdsRequested = QtCore.Signal()
@@ -606,7 +607,7 @@ class OpEditor(QtWidgets.QWidget):
         super().__init__(parent)
         self.op: Operation | None = None
         self.fset = None  # the Field setting shown (set_field)
-        self.subs: dict = {}  # its editors: column / beamcal / current
+        self.subs: dict = {}  # its editors: column / beamcal / fieldcal / current
         self.compact = compact  # a Field setting's step: no title, no label
         self.schedule = None  # the schedule of the op
         self.presets = lambda: None
@@ -620,6 +621,7 @@ class OpEditor(QtWidgets.QWidget):
         self.field_centres = lambda op: []
         self.field_sizes = lambda: []
         self.stored_beamcal = lambda field_size: None
+        self.stored_fieldcal = lambda field_size: None
         self.readout = None
         self.info = None
         self.lay = QtWidgets.QVBoxLayout(self)
@@ -720,12 +722,14 @@ class OpEditor(QtWidgets.QWidget):
             self._column(top)
         elif isinstance(op, BeamCalibrationStep):
             self._beamcal(top)
+        elif isinstance(op, FieldCalibrationStep):
+            self._fieldcal(top)
         elif isinstance(op, BeamCurrentStep):
             self._beam_current(top)
         capitalize_texts(self.body)
 
     def set_field(self, fset) -> None:
-        """A Field setting: its three steps, each in a group (the field size is chosen in the tree)."""
+        """A Field setting: its four steps, each in a group (the field size is chosen in the tree)."""
         self._clear()
         self.fset = fset
         self.op = fset.column
@@ -733,6 +737,7 @@ class OpEditor(QtWidgets.QWidget):
         v = QtWidgets.QVBoxLayout(self.body)
         v.setContentsMargins(0, 0, 0, 0)
         for key, title, op in (("column", "Beam setting", fset.column), ("beamcal", "Beam calibration", fset.beamcal),
+                               ("fieldcal", "Field calibration", fset.fieldcal),
                                ("current", "Beam current", fset.current)):
             g = QtWidgets.QGroupBox(title)
             gl = QtWidgets.QVBoxLayout(g)
@@ -748,29 +753,6 @@ class OpEditor(QtWidgets.QWidget):
         capitalize_texts(self.body)
 
     # ---------------------------------------------------------------- column
-    def _cfg(self, name, value) -> None:
-        """Set a field of the step's calibration config."""
-        if self.op is not None and getattr(self.op.config, name) != value:
-            setattr(self.op.config, name, value)
-            self.changed.emit()
-
-    def _cfg_spin(self, form, label, name, scale=1.0, **kw):
-        s = _spin(getattr(self.op.config, name) * scale, **kw)
-        s.valueChanged.connect(lambda v, n=name: self._cfg(n, float(v) / scale))
-        form.addRow(label, s)
-        return s
-
-    def _int_spin(self, form, label, name, lo, hi, step=1, suffix=""):
-        s = QtWidgets.QSpinBox()
-        s.setRange(lo, hi)
-        s.setSingleStep(step)
-        s.setSuffix(suffix)
-        s.setValue(int(getattr(self.op.config, name)))
-        s.setKeyboardTracking(False)
-        s.valueChanged.connect(lambda v, n=name: self._cfg(n, int(v)))
-        form.addRow(label, s)
-        return s
-
     def _step_switch(self, f, text: str, on: bool, tip: str, setter):
         """The first row of a Field setting's step: a check box turning it on / off; returns the form the
         step's own rows go to (enabled with it)."""
@@ -833,63 +815,39 @@ class OpEditor(QtWidgets.QWidget):
             "run does not start).",
             lambda m: m == "measure")
         self.mode_combo.currentIndexChanged.connect(lambda _: self._stored_text())
-        self._int_spin(f, "Image", "pixels", 200, 20000, 500, " px across")
-        self._cfg_spin(f, "Grid pitch", "pitch_um", lo=0.05, hi=100, decimals=3, suffix=" µm", step=0.1)
-        self._int_spin(f, "Frames averaged", "frames", 1, 64)
-        self._cfg_spin(f, "Refuse a fit worse than", "max_rms_um", 1e3, lo=1, hi=5000, decimals=0, suffix=" nm",
-                       step=10)
-        self._cfg_spin(f, "Low-pass", "filter_periods", lo=0.5, hi=20, decimals=1, suffix=" periods", step=0.5)
-        from ..beamcal import BEAMCAL_SPEEDS, image_time_s
-        from ...imaging.engine.settings import speed_by_name
+        self._calibration_rows(f, "Beam calibration setting…")
 
-        sc = QtWidgets.QComboBox()
-        for name in BEAMCAL_SPEEDS:
-            sc.addItem(speed_by_name(name).label(), name)
-        sc.setCurrentIndex(max(0, sc.findData(op.config.speed)))
-        sc.setToolTip("the scan speed of the grid image (easyEBL's scan presets: the pixel dwell)")
-        self.speed_combo = sc
-        self.image_time = QtWidgets.QLabel()
-        self.image_time.setStyleSheet("color:#9aa")
+    def _fieldcal(self, f) -> None:
+        f = self._step_mode(
+            f, "Field calibration", FIELDCAL_MODES, self.op.mode,
+            "Off (no rotation): the beam's axes along the stage's (its mirror setting only), for this run.\n"
+            "Measure: at the stage position chosen in Field calibration setting…, focused, then – when the chips have "
+            "heights – Z moved and focused again until the beam is in focus at their WD, as the beam calibration "
+            "does.  At the Faraday cup it is focused beside the hole.  Images at known stage shifts give the stage ↔ "
+            "beam rotation; kept for the field size.  A failure asks: Retry, use the stored one, or Abort.\n"
+            "Use stored: the calibration stored for the field size, nothing measured (none stored: the run does not "
+            "start).",
+            lambda m: m == "measure")
+        self.mode_combo.currentIndexChanged.connect(lambda _: self._stored_text())
+        self._calibration_rows(f, "Field calibration setting…")
 
-        def show_time(*_):
-            c = self.op.config
-            try:
-                t = image_time_s(c.pixels, c.frames, c.speed)
-                self.image_time.setText(f"≈ {t / 60:.1f} min" if t >= 60 else f"≈ {t:.0f} s")
-            except Exception:  # noqa: BLE001
-                self.image_time.setText("")
-
-        sc.currentIndexChanged.connect(lambda _: (self._cfg("speed", sc.currentData()), show_time()))
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(sc, 1)
-        row.addWidget(self.image_time)
-        f.addRow("Scan speed", row)
-        for w in self.body.findChildren(QtWidgets.QSpinBox):  # pixels / frames change the time too
-            w.valueChanged.connect(show_time)
-        show_time()
-        mm = mag_combo(op.config.focus_magnification, lambda m: self._cfg("focus_magnification", int(m)))
-        mm.setToolTip("each focus, automatic or by hand: zoomed in on the grid at this magnification (then at the chips' WD – it "
-                      "should be close); the WD found is the one the beam is calibrated at")
-        self.focus_mag = mm
-        f.addRow("Focus by hand at", mm)
-        it = self._int_spin(f, "Focus tries at the chips' WD", "focus_iterations", 1, 20)
-        it.setToolTip("Z moved and focused again this many times to bring the focus to the chips' WD (within depth "
-                      "of focus / 4, at least 4 fine-focus steps); more: you are asked to focus by hand, then it "
-                      "goes on")
-        self.focus_tries = it
+    def _calibration_rows(self, f, setting: str) -> None:
+        """What the Beam calibration and the Field calibration step have in common: the auto focus, where the rest
+        is set, what is stored."""
         af = QtWidgets.QCheckBox("Use autofocus and auto stigmation")
         af.setToolTip("the first focus: auto focus within ±1 mm of WD, auto stigmation over the whole range, the "
                       "focus again.  Each later one (at the chips' WD): auto focus within ±0.3 mm, and auto "
                       "stigmation only when the sharpness is more than 10 % below the first one's.  When one "
-                      "finds no peak you focus by hand.  Off: every focus by hand")
-        af.setChecked(bool(op.config.auto_focus))
-        af.toggled.connect(lambda on: self._cfg("auto_focus", bool(on)))
+                      "finds no peak you focus by hand.  Off: every focus by hand.  "
+                      "This schedule's: the field size's own setting is for measuring from Field sizes… only")
+        af.setChecked(bool(self.op.auto_focus))
+        af.toggled.connect(lambda on: self._set("auto_focus", bool(on)))
         self.auto_focus = af
         f.addRow(af)
-        sk = self._cfg_spin(f, "Skip the left edge", "skip_left_um", lo=0, hi=1000, decimals=1, suffix=" µm", step=5)
-        sk.setToolTip("the strip at the image's left edge left out of the fit and of the residuals: every line "
-                      "starts there right after the flyback, while the deflection is still settling")
-        self.skip_left = sk
+        hint = QtWidgets.QLabel(f"How else it is measured is kept with the field size: Calibration → Field sizes… → {setting}")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9aa")
+        f.addRow(hint)
         self.stored = QtWidgets.QLabel()
         self.stored.setWordWrap(True)
         self.outer_form.addRow(self.stored)  # shown also when the step is off
@@ -996,7 +954,7 @@ class OpEditor(QtWidgets.QWidget):
         for sub in self.subs.values():
             sub._stored_text()
         lab = getattr(self, "stored", None)
-        if lab is None or not isinstance(self.op, BeamCalibrationStep):
+        if lab is None or not isinstance(self.op, (BeamCalibrationStep, FieldCalibrationStep)):
             return
         try:
             lab.text()
@@ -1004,18 +962,21 @@ class OpEditor(QtWidgets.QWidget):
             return
         f = self.schedule.field_of(self.op) if self.schedule is not None else None
         fs = f.field_size if f is not None else ""
-        bc = self.stored_beamcal(fs)
+        field = isinstance(self.op, FieldCalibrationStep)
+        bc = None if field else self.stored_beamcal(fs)
+        got = self.stored_fieldcal(fs) if field else None if bc is None else (bc.describe(), bc.created.replace("T", " "))
         mode = self.op.mode
         if not fs:
             text, col = "no field size chosen", "#fb4"
         elif mode == "off":
-            text, col = "the identity (the nominal beam) is used – nothing stored is used", "#9aa"
-        elif bc is None:
+            text, col = (("no rotation" if field else "the identity (the nominal beam)")
+                         + " is used – nothing stored is used", "#9aa")
+        elif got is None:
             text, col = ((f"none stored for field size {fs}: the step measures one", "#9aa") if mode == "measure" else
                          (f"none stored for field size {fs}: the run will not start – measure one, or type it "
                           "(Field sizes…)", "#f88"))
         else:
-            text = (f"stored for field size {fs} ({bc.created.replace('T', ' ')}): {bc.describe()}"
+            text = (f"stored for field size {fs} ({got[1]}): {got[0]}"
                     + (" – used, nothing measured" if mode == "stored" else " – not used: the step measures a new one"))
             col = "#5d5" if mode == "stored" else "#9aa"
         lab.setText(cap(text))
@@ -1396,7 +1357,7 @@ class ScheduleTab(QtWidgets.QWidget):
     current, a chip's focus, an Exposure's dose · dwell · point step), the editor of the selected row,
     the schedule settings and the run controls.
 
-    Steps are addressed by their index in :attr:`Schedule.operations` (a Field setting's three steps
+    Steps are addressed by their index in :attr:`Schedule.operations` (a Field setting's four steps
     show in its row)."""
 
     changed = QtCore.Signal()
@@ -1616,7 +1577,7 @@ class ScheduleTab(QtWidgets.QWidget):
         return self.schedule.index(obj.column if isinstance(obj, FieldSetting) else obj)
 
     def _item_of_step(self, index: int):
-        """The row showing step *index* (a Field setting's three steps: its row)."""
+        """The row showing step *index* (a Field setting's four steps: its row)."""
         if self.schedule is None or not 0 <= index < len(self.schedule):
             return None
         op = self.schedule[index]
@@ -1722,7 +1683,7 @@ class ScheduleTab(QtWidgets.QWidget):
         return self.plans[i] if self.plans is not None and 0 <= i < len(self.plans) else None
 
     def _field_state(self, f) -> tuple:
-        """(state, message, warnings) of Field setting *f*'s three steps."""
+        """(state, message, warnings) of Field setting *f*'s four steps."""
         s0 = self.schedule.field_start(f)
         ks = range(s0, s0 + len(FIXED_STEPS))
         sts = [self.states[k] if k < len(self.states) else "pending" for k in ks]
@@ -2018,8 +1979,8 @@ class ScheduleTab(QtWidgets.QWidget):
         self.changed.emit()
 
     def add_field(self) -> None:
-        """A new Field setting (the default field size, its three steps) after the selected one."""
-        f = FieldSetting()
+        """A new Field setting (the default field size, its four steps) after the selected one."""
+        f = FieldSetting.new()
         sel = self.selected_field()
         k = _idx(self.schedule.fields, sel) + 1 if sel is not None else len(self.schedule.fields)
         self.schedule.fields.insert(k, f)

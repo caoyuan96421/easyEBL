@@ -69,14 +69,15 @@ Press **Color by Dose** to check which copy gets which dose. The lowest dose is 
 
 ## Step 5. Check the field setting
 
-Select **Field setting** at the top of the schedule. Its three steps run before anything is written.
+Select **Field setting** at the top of the schedule. Its four steps run before anything is written.
 
 ![The field setting](images/field-setting.png)
 
 1. **Field size:** 500 µm. This sets the magnification (×250), the WD range and the stage Z.
 2. **Beam setting:** tick *Recall a beam preset* and choose **300 pA**.
 3. **Beam calibration:** **Measure**.
-4. **Beam current** (scroll down): **Measure at centre**. Also type **300 pA** as the *Typed value*. It is only an estimate used for planning until the current has been measured.
+4. **Field calibration:** **Measure**. It needs a stage position, chosen once per field size in *Calibration → Field sizes… → Field calibration setting…*, for example the Faraday cup.
+5. **Beam current** (scroll down): **Measure at centre**. Also type **300 pA** as the *Typed value*. It is only an estimate used for planning until the current has been measured.
 
 Press **F7** (*Schedule → Validate*) to check for problems, and **Ctrl+S** to save.
 

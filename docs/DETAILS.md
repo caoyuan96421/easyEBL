@@ -110,12 +110,12 @@ Scope: `easyebl/litho/**`. `file.py:symbol` is relative to `easyebl/litho/`; `mo
 | `demo.py` | `python -m easyebl.litho.demo [folder]` → `multifield_demo.gds`, `multifield_demo.ebls.json`, `dummy_demo.ebls.json` (default `examples/litho`) |
 | `module/window.py` | `LithoWindow`: menus, run control, runner events, background GDS reading |
 | `module/tabs.py` | `ScheduleTab` (tree, run buttons), `OpEditor`, `ChipEditor`, `PositionsHub` |
-| `module/dialogs.py` | `FieldSizesDialog`, `FieldCalSetupDialog`, `StageAxesDialog` (Stage settings), `MoveFieldsDialog` (Move pattern), `MoveStageDialog`, `SampleStagesDialog`, `BeamDistortionDialog`, `CurrentMapDialog` |
+| `module/dialogs.py` | `FieldSizesDialog`, `BeamCalSettingsDialog`, `FieldCalSettingsDialog`, `StageAxesDialog` (Stage settings), `MoveFieldsDialog` (Move pattern), `MoveStageDialog`, `SampleStagesDialog`, `BeamDistortionDialog`, `CurrentMapDialog` |
 | `module/hardware.py` | `BackendHardware` (real hardware glue), `GuiBridge` (runner thread → GUI thread), `FocusPrompt` |
 | `module/view.py`, `module/raster.py`, `module/simulate.py` | Stage plot, marker snapping, Show dots; numpy frame buffer; Simulate write (all display only) |
 | `module/beamcal_window.py`, `module/fieldcal_window.py` | Calibration progress / result windows (Accept, Use anyway, Discard, Abort) |
 
-Structure: `Schedule` → `[FieldSetting]` → 3 fixed steps (`FIXED_STEPS`: ColumnSetting, BeamCalibrationStep, BeamCurrentStep) + `[Chip]` → `[Exposure]`. `operations` = per Field setting its 3 steps, then its Exposures chip by chip. The first Exposure of the first Field setting is therefore **step 4** in messages, but number **1** in the tree (the tree numbers Exposures only).
+Structure: `Schedule` → `[FieldSetting]` → 4 fixed steps (`FIXED_STEPS`: ColumnSetting, BeamCalibrationStep, FieldCalibrationStep, BeamCurrentStep) + `[Chip]` → `[Exposure]`. `operations` = per Field setting its 4 steps, then its Exposures chip by chip. The first Exposure of the first Field setting is therefore **step 5** in messages, but number **1** in the tree (the tree numbers Exposures only).
 
 ### Coordinate chain
 
@@ -207,7 +207,23 @@ Per step: pause / abort check → disabled Exposure: state `skipped` ("disabled"
 5. Full-field grid image, fit, review window.
 6. Stage back to `Z_cal` when Z was moved; WD set to `T`. The result replaces the stored one of the same condition and is saved at once.
 
-#### Step 3: Beam current (`_beam_current`)
+#### Step 3: Field calibration (`_field_calibrate`)
+
+| Mode (`FIELDCAL_MODES`) | Label | Action |
+|---|---|---|
+| `off` | Off (no rotation) | rotation 0 (the stage mirror only) in force for this run, nothing stored |
+| `stored` (schedules without the step) | Use stored | the one of the field size's name and magnification; none: the plan refuses the Exposures |
+| `measure` (a new Field setting in the program) | Measure | below |
+
+1. Stage to `fieldcal_config.position` X/Y at `Z_cal`; the WD to where that position was in focus last (`litho.json:position_focus`, for the calibration sample `grid_focus`).
+2. Faraday cup only (`_beside_cup`): a full-field image of 512 px, the hole's centre (`find_cup_centre`, else clicked) and radius (`cup_radius`). Hole centre nearer to the field centre than radius + half diagonal of the view at `focus_magnification` + margin (largest of 5 µm, 2 pixels, 10 % of the radius) → the stage moves it out that far; another image checks it (`clear_of_cup`), corrected once. Not clear, or no edge found → every focus by hand.
+3. Focus and Z iteration as for the beam calibration (`_focus_pass`), same target `T`.
+4. Stage to the position (the hole at the field's centre) at that Z; the images, the fit, the review window. Warning when the beam calibration in force is from a WD more than 0.1 mm away.
+5. Stage back to `Z_cal`, WD set to `T`. The result replaces the field size's stored one and is saved at once.
+
+A failure asks Retry / *Use the stored field calibration and continue* (Z back to `Z_cal`; only when one is stored) / Abort. Discard of a good one aborts the run.
+
+#### Step 4: Beam current (`_beam_current`)
 
 See *Beam current and map*. Z is not moved.
 
@@ -221,7 +237,7 @@ See *Beam current and map*. Z is not moved.
    1. pause / abort check, link check;
    2. stage X/Y → `G(c_f)`, position checked, WD set; the X/Y motors stay on (`hw.hold_stage(True)`) until the field is done, skipped, ignored or aborted – also during prompts and Retry;
    3. Global Align when this is the Global Align field → new chip map `G`, used from here on;
-   4. Local marker when assigned → `δ_f = measured − G(marker)`;
+   4. Local marker when assigned → `δ_f = measured − G(marker)`, for this field only;
    5. pattern built (same-field arrays clipped); every vertex checked against ±field/2 (`check_field`);
    6. compiled (before the DAQ is reserved), then streamed under an exclusive DAQ lease with the SEM on external scan; background microscope reads held.
 
@@ -261,19 +277,20 @@ Symbols: `ScheduleRunner._ask_focus`, `_auto_focus`, `_first_focus`, `_focus_at_
 
 ### Beam calibration: algorithm and acceptance
 
-`BeamCalConfig` (editor label):
+`BeamCalConfig`, one per field size (`FieldSize.beamcal_config`; *Field sizes… → Beam calibration setting…*; label):
 
 | Key | Default | Label, GUI range |
 |---|---|---|
 | `pixels` | 5000 | Image, 200–20000 px across |
+| `image_fraction` | 1.0 | Image width, 20–100 % of the field: the middle imaged, for a grid smaller than the field; the fit is extrapolated outside |
 | `pitch_um` | 1.0 | Grid pitch |
 | `frames` | 1 | Frames averaged, 1–64 |
 | `max_rms_um` | 0.05 | Refuse a fit worse than (nm) |
 | `filter_periods` | 3.0 | Low-pass (σ in periods) |
 | `speed` | "Fast 2" | Scan speed: Fast 1 / Fast 2 / Slow 1 / Slow 2 / Slow 3 = 1 / 2 / 5 / 10 / 20 µs per pixel |
-| `focus_magnification` | 10000 | Focus by hand at |
+| `focus_magnification` | 10000 | Focus at |
 | `focus_iterations` | 6 | Focus tries at the chips' WD, 1–20 |
-| `auto_focus` | true | Use autofocus and auto stigmation |
+| `auto_focus` | true | Use autofocus and auto stigmation (for *Save and measure*; a schedule's step has its own) |
 | `skip_left_um` | 20.0 | Skip the left edge |
 | `position` | "" | ignored by a run (the calibration sample is found by its role) |
 
@@ -309,9 +326,11 @@ Closing the window = Discard.
 | `the fit did not converge` | with result (Use anyway offered) |
 | `the grid does not fit well (rms {a} nm > {b} nm)` | vibration, drift, charging, low contrast; with result |
 
+*Save and measure* (`LithoWindow.run_beam_calibration` → `ScheduleRunner.run_beam_calibration`): the first two steps of a schedule of that field size, with the target WD = its nominal WD (`nominal_wd`) instead of the chips'; a failure offers no *Use Off*; parked at the Faraday cup at the end. The open schedule's settings (largest Z move, image lag) apply.
+
 ### Field calibration: algorithm and acceptance
 
-Started only by *Calibration → Field calibration…*, for the **selected** Field setting's field size (`ScheduleRunner.field_calibrate`). Sets the column first (magnification, scan rotation, Z_cal, WD rule), then goes to the chosen stage position at Z_cal. One result per field size name in litho.json, valid for that name and magnification. The scan rotation is **not** part of the condition (known bug 10).
+Measured by a Field setting's Field calibration step (above), or by *Calibration → Field sizes… → Field calibration setting… → Save and measure* for the field size **selected there** (`ScheduleRunner.run_field_calibration`): the Field setting's steps 1 and 3, with the target WD = its nominal WD instead of the chips'; a failure offers no stored one; parked at the Faraday cup at the end. Settings: `FieldSize.fieldcal_config`. One result per field size name in litho.json, valid for that name and magnification. The scan rotation is **not** part of the condition (known bug 10).
 
 | `FieldCalConfig` key | Default | Label |
 |---|---|---|
@@ -326,6 +345,9 @@ Started only by *Calibration → Field calibration…*, for the **selected** Fie
 | `denoise_px` | 2.5 | De-noise (σ px) |
 | `background_fraction` | 0.125 | Flatten (background) |
 | `whitening` | 0.5 | Whitening (1 = pure phase correlation) |
+| `focus_magnification` | 10000 | Focus at |
+| `focus_iterations` | 6 | Focus tries at the chips' WD |
+| `auto_focus` | on | Use autofocus and auto stigmation (outside a schedule; a schedule has its own) |
 
 - Reference image at shift (0, 0) first; stage re-read before every image; stage returned to the position at the end, also on failure.
 - De-noised and flattened, matched by partially whitened phase correlation, sub-pixel by a 100× upsampled DFT (`SUBPIXEL`). Each image is tried for all 4 mirrorings; the best peak-to-sidelobe ratio wins. Below `WEAK_MATCH_PSR = 6.0` = "low" (display only).
@@ -572,7 +594,8 @@ Field setting: `{"column": {…}, "beam_calibration": {…}, "beam_current": {�
 | Key | Type | Default |
 |---|---|---|
 | `mode` | "off" / "measure" / "stored" | "measure" |
-| `config` | object (`BeamCalConfig`, table above) | defaults |
+| `auto_focus` | bool | true; overrides the field size's in a run |
+| `config` | older files: only its `auto_focus` is taken (the rest per field size, litho.json) | – |
 
 `beam_current` (`"type": "beam_current"`):
 
@@ -639,9 +662,9 @@ Older files that also say version 7 but have `reuse` (beam calibration) and `ski
 | `stage_positions` | [{`name`, `x`, `y`, `role`}] SCS µm | Calibration sample (`calibration`, 0, 0); Faraday cup (`faraday`, 0, 0); Stage center (`centre`, 60000, 25000); the user's: role "" |
 | `stage_tolerance_um` | float | 1.0 |
 | `beamcals` | [BeamCalibration] | []; one per field size + magnification |
-| `field_sizes` | [{`name`, `magnification`, `wd_mm`, `rotation_deg`}] | 100 / 250 / 500 µm |
+| `field_sizes` | [{`name`, `magnification`, `wd_mm`, `rotation_deg`, `beamcal_config`, `fieldcal_config`}] | 100 / 250 / 500 µm; the two configs: tables above |
 | `fieldcals` | {field size name: FieldCalResult} | {} |
-| `fieldcal_config` | FieldCalConfig | table above |
+| `fieldcal_config` | older files only: what every field size without its own starts with | – |
 | `current_maps` | {field size name: {`points_um`, `percent`, `reference_pa`, `field_um`, `measured`}} | {} (`ratio` also read) |
 | `last_dir` | str | "" |
 | `sample_stages` | {name: diameter mm} | 15mm Hitachi mount 15, 40mm Hitachi mount 40, 150mm Wafer mount 150 (display only) |
@@ -653,6 +676,7 @@ Older files that also say version 7 but have `reuse` (beam calibration) and `ski
 - FieldCalResult: `stage_to_beam` [2 × 2], `condition`, `field_um`, `position`, `residual_um`, `n_images`, `timestamp`, `shifts`, `predicted`, `quality`, `rejected`, `drift`, `pixel_um`, `problem`, `beamcal_id`, `typed`.
 - `condition`: `magnification`, `preset`, `wd_mm`, `field_size`; matched by magnification and field size only.
 - Field sizes…: NaN = none; typing a value stores a *typed* calibration; sx, sy, shear go together. Renaming keeps the calibrations; changing the **magnification** leaves them without effect (they match by it).
+- Field sizes… is not modal: measuring stores its table first (`_calibrate_row`), then it is locked (`set_running`) and shows the result (`set_stored`; cells edited keep their text).
 - Field sizes… errors: `Row {n}: ×{m} is not a magnification the SEM accepts`; `Row {n}: a name, a whole magnification, a WD in mm and a scan rotation in degrees`; `Row {n}: the nominal WD must be 4–60 mm (got {x})`; `Row {n}: the scan rotation is whole degrees −180 … 359 (got {x})`; `Row {n}: type the beam sx, sy and shear together (or NaN in all three)`; `Row {n}: the beam sx and sy are above 0`; `Two field sizes have the same name`.
 
 ### Validation messages
@@ -663,7 +687,7 @@ Blocking (`LithoWindow.run_problems`):
 
 | Message | Cause / fix |
 |---|---|
-| `no field calibration for field size {fs}: measure it (Calibration → Field calibration…) or type its rotation (Field sizes…)` | none for this name and magnification; 0 may be typed |
+| `no field calibration for field size {fs}: measure it (its Field setting's Field calibration, or Calibration → Field sizes…) or type its rotation there` | none for this name and magnification; 0 may be typed |
 | `no beam calibration for {cond}: set its Field setting's Beam calibration to Measure (or Off), or type one (Field sizes…)` | |
 | `no beam calibration stored for field size {fs}: measure one (Beam calibration: Measure) or type it (Field sizes…)` | mode *Use stored*, nothing stored |
 | `no beam calibration for {cond}: run its Field setting first` | run from an Exposure, nothing stored |
@@ -809,7 +833,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 |---|---|
 | Schedule | New Ctrl+N; Open… Ctrl+O; Save Ctrl+S; Save as… (platform shortcut); Validate F7; Run F5; Run from the selected step Shift+F5; Pause after this step; Abort; Reset the alignment of all chips |
 | Step | Add Exposure Ctrl+E; Add Exposure of a GDS file… Ctrl+I; Add Chip; Add Field setting; Duplicate Ctrl+D; Delete; Move up Ctrl+Up; Move down Ctrl+Down; Move pattern… Ctrl+M |
-| Calibration | Run the selected Field setting's steps only Ctrl+K; Field calibration…; Field sizes…; Forget the beam calibration of this field size; Forget the field calibration of this field size |
+| Calibration | Run the selected Field setting's steps only Ctrl+K; Field sizes… (with Field calibration setting…, Field calibration result…, Beam calibration setting…); Forget the beam calibration of this field size; Forget the field calibration of this field size |
 | View | Zoom to all Ctrl+0; Zoom to the selected step Ctrl+9; Show as the SEM image (flip mirrored stage axes) |
 | Stage | Move stage…; Go to the selected step's first field; Sample stages…; Exchange position…; Stage settings… |
 | Toolbar | Zoom to pattern; Move pattern; Move stage; Show Stage; Color by Field; Color by Dose; Simulate write (1×, 10×, 100× default, 1000×); Show dots |
@@ -846,7 +870,6 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 | README | Code |
 |---|---|
 | Beam calibration and Beam current have their own check box to skip them; beam calibration off = the stored one is used | only Beam setting has a check box; the others have modes; Off = identity, *Use stored* = stored |
-| Without a field calibration "the nominal rotation is used (a warning)" | blocking error |
 | `D⁻¹` by 4 fixed-point steps (twice) | until < 1e-7 µm, at most 30 steps |
 | Run position tolerance "default 0.5 µm" (Stage section, last bullet) | 1.0 µm (as the bullet before it says) |
 | "no Faraday cup recorded: the stage stays"; a run is refused without a calibration sample | both positions always exist, (0, 0) when never set |
@@ -858,7 +881,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Refused: "no field calibration for field size …" | none for that name and magnification | Field calibration…, or type the rotation in Field sizes… |
+| Refused: "no field calibration for field size …" | none for that name and magnification | set the Field setting's Field calibration to Measure, or type the rotation in Field sizes… |
 | Run from selected refused: "no beam calibration for … run its Field setting first" | nothing stored, or mode Off (bug 5) | run from the Field setting; or type 1 / 1 / 0 |
 | "no beam current measured yet …" | run from an Exposure in a new session or after Clear Measured Current | Ctrl+K first, or *Use typed value* |
 | "schedule file version 3 is not supported …" | old format | build it again; there is no converter |

@@ -791,12 +791,27 @@ the **focus** does the rest:
 
 **Calibrations per field size.**  *Field sizes…* also shows each field size's calibrations at its
 magnification: the field calibration's **rotation** (mrad, stage ↔ beam) and the beam calibration's
-**sx, sy, shear** (mrad).  Each is **NaN** until measured (*Field calibration…*, a Beam calibration
-step) or typed there; typed or edited values are stored marked *typed*, and NaN removes one (the
+**sx, sy, shear** (mrad).  Each is **NaN** until measured (below, or by a schedule's Beam
+calibration and Field calibration steps) or typed there; typed or edited values are stored marked *typed*, and NaN removes one (the
 beam's three go together).  The **Beam distortion** column shows the largest third-order beam
 distortion over the field (each term in its tooltip; measured only, not typed), and *Beam
 distortion…* the selected field size's terms with the maps of the beam position error and the fit
-residual.  Renaming a field size keeps its calibrations.  Selecting a field size
+residual.  **Field cal from** says whether the rotation was *Measured* (when) or only *Typed*: an error in it puts a
+field away from the Global Align markers off by 1 µm per mm and mrad.  Renaming a field size keeps its calibrations.
+
+The buttons work on the selected field size; the dialog stays open and blocks nothing:
+- **Field calibration setting…**: how its field calibration is measured (stage position, stage shifts, images, focusing …; see
+  *Field calibration* below), kept with the field size for every schedule that measures it.  *Save and measure* also measures
+  it now, at the field size's nominal WD.  **Field calibration result…** shows the stored one: rotation, scale, shear, the fit and each image's shift.
+- **Beam calibration setting…**: how its beam calibration is measured (image, its width – less than the field when the sample is
+  smaller –, grid pitch, the largest residual, scan
+  speed, focusing …).  Kept with the field size, not in the schedule: every schedule that measures uses it.  *Save and
+  measure* also measures it now, as the Beam calibration step does, but at the field size's nominal WD (there are no
+  chips); the stage ends at the Faraday cup.
+
+Measuring stores the table first; while it runs nothing can be edited.
+
+Selecting a field size
 (its magnification, WD and Z) needs no calibration, but **an Exposure needs both**: without a field
 calibration, or a beam calibration (stored, or measured by an earlier Beam calibration step), the
 plan shows an error and the step fails before anything is written.
@@ -840,10 +855,10 @@ The stage mirror is a hardware setting: *Hardware → Configure… → Devices �
 
 ### Calibrations
 
-Every **Field setting** has three steps, each shown as a group when the Field setting is
-selected, each with its own check box to skip it: **Beam setting** (a beam preset; off: the beam
-kept as it is), **Beam calibration** (off: the calibration stored for the field size is used) and
-**Beam current measurement** (off: the typed current is used).  Its field size is set first (the
+Every **Field setting** has four steps, each shown as a group when the Field setting is
+selected: **Beam setting** (a beam preset; its check box off: the beam
+kept as it is), **Beam calibration**, **Field calibration** and **Beam current**, each with a menu that says whether it
+is measured or a stored / typed one is used.  Its field size is set first (the
 magnification and Z).  *Calibration → Run the selected Field setting's steps only* (Ctrl+K) runs
 just these.  A new Field setting forgets the beam current in force (its own measurement gives the
 new one).
@@ -856,8 +871,9 @@ new one).
   - **Measure** (default): below.  A failure – no grid found, a fit refused for its residual and
     discarded – asks: *Retry*, **Use Off (identity) and continue** (this run only), or *Abort the run*.
 
-  Measure: the stage goes to the calibration sample (its X, Y, Z_cal); the focus stays.  The column
-  zooms to ×10k (*focus by hand at*) and focuses: auto focus within ± 1 mm of WD, auto stigmation over the whole range,
+  How it measures is the field size's *Beam calibration setting* (*Calibration → Field sizes…*); only
+  **Use autofocus and auto stigmation** is the schedule's own, and overrides the field size's.  Measure: the stage goes to the calibration sample (its X, Y, Z_cal); the focus stays.  The column
+  zooms to ×10k (*Focus at*) and focuses: auto focus within ± 1 mm of WD, auto stigmation over the whole range,
   the focus again within ± 0.3 mm – the last two repeated while the stigmator still moves (by more than 32 counts) and the
   image gets sharper, at most 6 times.  When that fails, or with **Use autofocus and auto stigmation** off, by hand: the
   SEM window scans live, and a prompt waits – it does not block the other windows: focus and
@@ -944,18 +960,32 @@ new one).
     drops it).
   - While the current is read – at the centre and at every map point – the cup's centre found is
     marked on the SEM image (a yellow ring).
-* **Field calibration** is not a step: *Calibration → Field calibration…* measures it outside a
-  schedule, at the schedule's field size (its magnification and Z set first), at a chosen stage
-  position with a structured feature (its X, Y at Z_cal; the focus stays): a reference image, then one at each of a 3 × 3 grid (or 5-point
+* **Field calibration** (stage ↔ beam rotation) – one menu:
+  - **Off (no rotation)**: the beam's axes along the stage's (only the stage's mirror setting), for this run only.
+  - **Use stored**: the one stored for the field size.  None stored: the run does not start.  Schedules saved before this
+    step existed use it.
+  - **Measure** (default for a new Field setting): below.  A failure asks: *Retry*, **Use the stored field calibration and
+    continue** (when there is one), or *Abort the run*.
+
+  How it is measured is the field size's *Field calibration setting…* (*Calibration → Field sizes…*), but for **Use autofocus
+  and auto stigmation**, which is the schedule's own.  *Save and measure* there does the same outside a schedule.
+  Measure: the stage goes to the chosen position with a structured feature.  Scale and shear depend on the WD, so it is
+  **focused as the beam calibration is** (above): zoomed in (*Focus at*), then Z moved until the focus is at the chips' WD – from
+  *Save and measure* at the field size's nominal WD.  easyEBL remembers where each position was in focus last and starts there.
+  At the **Faraday cup** a full-field image finds the hole first (you click it when that fails).  If the zoomed-in view would
+  show any of it, the stage moves so that the view is on the rim, and another image checks that.  If the view is still not clear, you focus
+  by hand.  The calibration images are then taken with the hole at the field's center.  Afterwards Z goes back to
+  Z_cal and the focus stays at that WD.  The log warns when the beam calibration the images go through, or a stored field
+  calibration, was measured more than 0.1 mm of WD away.  The images: a reference image, then one at each of a 3 × 3 grid (or 5-point
   cross) of stage shifts of ±30 % of the field; the images are de-noised (Gaussian, 2.5 px) and
   flattened (a wide blur subtracted), matched by partially whitened phase correlation (sub-pixel;
   quality: the peak-to-sidelobe ratio), and an image far off the others is left out of the fit;
   the shifts, converted to BCS through the beam calibration, give `B`.  Only its **stage ↔ beam
   rotation** is used; its scale (stage encoder against the grid) is a check.  A window shows the
   progress and the result; *Accept* keeps it – **one per field size, across sessions** (in
-  `litho.json`) – and the schedules use it automatically; *Discard* keeps the one in force.  Each
+  `litho.json`); *Discard* keeps the one before, and a schedule's run stops.  Each
   image is matched for every mirroring, so a wrong mirror setting shows as a mismatch, pointing to
-  the hardware setting.  Without one for the field size the nominal rotation is used (a warning).
+  the hardware setting.  Without one for the field size an Exposure does not run.
 
 A fit that is refused (rms over the limit, weak matches, …) is shown with **Use anyway** next to
 *Discard*: an override – the refused calibration is used (logged as such); *Discard* fails the
@@ -1031,7 +1061,7 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
     …
   ```
 
-  *Add* ▾: **Field setting** (with its three steps), **Chip** (in the selected Field setting, its
+  *Add* ▾: **Field setting** (with its four steps), **Chip** (in the selected Field setting, its
   origin at the stage, in focus at the field size's nominal WD) and **Exposure** (on the selected
   chip).  *Dup*, *Del* (a Field setting or a chip with its contents, asked first; never the last
   Field setting), ▲ / ▼ (a chip or an Exposure at the edge moves on to the neighbouring Field setting
@@ -1051,7 +1081,7 @@ a 1 µm grid).  *Save* keeps it in `litho.json`.  It does not see a slow settlin
   else a new point –, *Click & Select* (a click on the plot adds a point there at the WD in focus
   now; a field centre snaps), *Go to* a point – Z_cal and its WD – and *Delete*); the WD range over
   the chip's fields.
-* **Field setting**: its three steps' groups (see *Calibrations*).
+* **Field setting**: its four steps' groups (see *Calibrations*).
 * **Exposure**: a whole GDS file on its chip (top cell, layers, offset of the GDS origin in CCS); choosing the
     file – also the same one again – reads it from disk, and **⟳** next to it reloads it after it changed.
     Each top-level cell (the references placed by the top cell, array elements included) is one

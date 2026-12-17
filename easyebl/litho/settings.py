@@ -9,6 +9,8 @@ positions, the beam calibrations and the field calibration of each field size.
   own come after them.
 * **Field calibrations** – one per field size, kept across sessions (only its stage ↔ beam
   rotation is used).
+* **How to calibrate** – each field size has its own beam calibration and field calibration settings
+  (Calibration → Field sizes…).
 
 Stored per user in ``%APPDATA%\\easyEBL\\litho.json`` (Windows) or
 ``~/.config/easyebl/litho.json``; ``EASYEBL_LITHO_SETTINGS`` overrides the path.  The stage axes
@@ -21,7 +23,7 @@ import json
 import math
 import os
 
-from .beamcal import BeamCalibration
+from .beamcal import BeamCalConfig, BeamCalibration
 from .fieldcal import Condition, FieldCalConfig, FieldCalResult
 
 __all__ = ["SAMPLE_STAGES", "SAMPLE_STAGE_CENTRE_UM", "LithoSettings", "StagePosition", "FieldSize", "DEFAULT_FIELD_SIZES", "default_litho_settings_path",
@@ -49,12 +51,15 @@ def default_litho_settings_path() -> str:
 class FieldSize:
     """An exposure field size: *name* (e.g. "100 µm"), the *magnification*, the nominal WD and the
     SEM's *scan rotation* (whole degrees, −180 … 359 – sent modulo 360; 0: off) – it turns the external X / Y scan too, so it can
-    bring the beam's X close to the stage's (the field rotation near zero)."""
+    bring the beam's X close to the stage's (the field rotation near zero).  *beamcal_config* /
+    *fieldcal_config*: how its beam calibration and its field calibration are measured."""
 
     name: str
     magnification: int
     wd_mm: float
     rotation_deg: int = 0
+    beamcal_config: BeamCalConfig = field(default_factory=BeamCalConfig)
+    fieldcal_config: FieldCalConfig = field(default_factory=FieldCalConfig)
 
     def __post_init__(self):
         self.name = str(self.name).strip()
@@ -77,11 +82,13 @@ class FieldSize:
 
     def to_dict(self) -> dict:
         return {"name": self.name, "magnification": self.magnification, "wd_mm": self.wd_mm,
-                "rotation_deg": self.rotation_deg}
+                "rotation_deg": self.rotation_deg,
+                "beamcal_config": self.beamcal_config.to_dict(), "fieldcal_config": self.fieldcal_config.to_dict()}
 
     @classmethod
     def from_dict(cls, d: dict) -> "FieldSize":
-        return cls(d["name"], d["magnification"], d["wd_mm"], d.get("rotation_deg", 0))
+        return cls(d["name"], d["magnification"], d["wd_mm"], d.get("rotation_deg", 0),
+                   BeamCalConfig.from_dict(d.get("beamcal_config")), FieldCalConfig.from_dict(d.get("fieldcal_config")))
 
 
 #: the sample stages (mounts) configured at first: {name: diameter (mm)} – all round (the list is
@@ -148,7 +155,6 @@ class LithoSettings:
     beamcals: list = field(default_factory=list)  # [BeamCalibration], one per condition (field size, magnification)
     field_sizes: list = field(default_factory=DEFAULT_FIELD_SIZES)  # [FieldSize]
     fieldcals: dict = field(default_factory=dict)  # {field size name: FieldCalResult}
-    fieldcal_config: FieldCalConfig = field(default_factory=FieldCalConfig)
     #: {field size name: CurrentMap} – the relative beam current map (Map beam current), kept for later runs
     current_maps: dict = field(default_factory=dict)
     last_dir: str = ""
@@ -167,6 +173,9 @@ class LithoSettings:
     #: the focus used last on the calibration sample: {wd_mm, z_um} – noted while the stage is near it, and after
     #: a run's focus by hand there; None: never.  A beam calibration starts focused at it
     grid_focus: dict | None = None
+    #: the same at the other stage positions a field calibration focuses at (the Faraday cup …):
+    #: {position name: {wd_mm, z_um}}, noted by the runs only
+    position_focus: dict = field(default_factory=dict)
     #: the Exchange Position button's {axis: µm / deg} (Stage → Exchange position…); not a :class:`StagePosition`:
     #: it has Z, T and R, and is in no list of positions
     exchange_position: dict = field(default_factory=lambda: dict(EXCHANGE_POSITION))
@@ -281,6 +290,7 @@ class LithoSettings:
         if self.stage_positions[i].fixed:
             raise ValueError(f"{name!r} is always kept (set it again instead)")
         del self.stage_positions[i]
+        self.position_focus.pop(name, None)
 
     def set_position(self, name: str, x: float, y: float) -> StagePosition:
         """Position *name* to (x, y)."""
@@ -305,6 +315,8 @@ class LithoSettings:
         if new != name and self.find(new) >= 0:
             raise ValueError(f"a stage position named {new!r} exists already")
         p.name = new
+        if name in self.position_focus:
+            self.position_focus[new] = self.position_focus.pop(name)
         return p
 
     def set_exchange_position(self, position: dict) -> None:
@@ -329,13 +341,13 @@ class LithoSettings:
                 "beamcals": [b.to_dict() for b in self.beamcals],
                 "field_sizes": [f.to_dict() for f in self.field_sizes],
                 "fieldcals": {k: v.to_dict() for k, v in self.fieldcals.items()},
-                "fieldcal_config": self.fieldcal_config.to_dict(),
                 "current_maps": {k: v.to_dict() for k, v in self.current_maps.items()},
                 "last_dir": self.last_dir,
                 "sample_stages": dict(self.sample_stages), "sample_stage": self.sample_stage,
                 "r_direction": self.r_direction,
                 "cup_current_pa": self.cup_current_pa, "cup_current_time": self.cup_current_time,
                 "beam_delay_measured": self.beam_delay_measured, "grid_focus": self.grid_focus,
+                "position_focus": {k: dict(v) for k, v in self.position_focus.items()},
                 "exchange_position": dict(self.exchange_position)}
 
     @classmethod
@@ -353,7 +365,6 @@ class LithoSettings:
                 ("beamcals", lambda v: [BeamCalibration.from_dict(b, Condition.from_dict) for b in v]),
                 ("field_sizes", lambda v: [FieldSize.from_dict(f) for f in v] or DEFAULT_FIELD_SIZES()),
                 ("fieldcals", lambda v: {str(k): FieldCalResult.from_dict(c) for k, c in v.items()}),
-                ("fieldcal_config", FieldCalConfig.from_dict),
                 ("current_maps", lambda v: {str(k): _current_map(c) for k, c in v.items()}),
                 ("last_dir", str),
                 ("sample_stages", lambda v: {str(k): float(x) for k, x in v.items() if float(x) > 0}),
@@ -363,12 +374,19 @@ class LithoSettings:
                 ("cup_current_time", lambda v: None if v is None else float(v)),
                 ("beam_delay_measured", lambda v: None if v is None else {str(k): float(x) for k, x in v.items()}),
                 ("grid_focus", lambda v: None if v is None else {k: float(v[k]) for k in ("wd_mm", "z_um")}),
+                ("position_focus", lambda v: {str(n): {k: float(g[k]) for k in ("wd_mm", "z_um")} for n, g in v.items()}),
                 ("exchange_position", _exchange)):
             if key in d:
                 try:
                     setattr(s, key, fn(d[key]))
                 except (ValueError, KeyError, TypeError, AttributeError):
                     pass
+        old = d.get("fieldcal_config")
+        if isinstance(old, dict):  # an older file: one for every field size
+            own = {f.get("name") for f in d.get("field_sizes") or [] if isinstance(f, dict) and "fieldcal_config" in f}
+            for f in s.field_sizes:
+                if f.name not in own:
+                    f.fieldcal_config = FieldCalConfig.from_dict(old)
         s._ensure_fixed()
         if s.sample_stage not in s.sample_stages:
             s.sample_stage = ""
