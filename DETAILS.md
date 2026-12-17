@@ -247,7 +247,7 @@ See *Beam current and map*. Z is not moved.
 
 #### End
 
-- State `done` → `_park`: stage to the Faraday cup X/Y at `Z_cal`, focus stays; a failure offers Retry / Ignore. Also after Ctrl+K.
+- State `done` → `_park`: stage to the Faraday cup X/Y at `Z_cal`, focus stays; a failure offers Retry / Ignore.
 - State `failed` / `aborted`: stage stays.
 - Magnification, WD, scan rotation and SEM scan mode stay as the run left them.
 
@@ -555,7 +555,7 @@ Everything after it runs too. From an Exposure (`_resume_column`) its Field sett
 - a beam current: mode typed → the typed one; else the one measured last in this session;
 - mode `map` → the map measured last, none → no correction, silently; mode `saved_map` → the saved map.
 
-The beam preset is assumed to be in force, not recalled. Later Field settings run their steps normally. *Calibration → Run the selected Field setting's steps only* (Ctrl+K) runs the 3 steps, then parks.
+The beam preset is assumed to be in force, not recalled. Later Field settings run their steps normally. To run only a Field setting's 4 steps, untick *Enabled* of its Exposures (they are skipped).
 
 ### Schedule file (`*.ebls.json`)
 
@@ -837,7 +837,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 |---|---|
 | Schedule | New Ctrl+N; Open… Ctrl+O; Save Ctrl+S; Save as… (platform shortcut); Validate F7; Run F5; Run from the selected step Shift+F5; Pause after this step; Abort; Reset the alignment of all chips |
 | Step | Add Exposure Ctrl+E; Add Exposure of a GDS file… Ctrl+I; Add Chip; Add Field setting; Duplicate Ctrl+D; Delete; Move up Ctrl+Up; Move down Ctrl+Down; Move pattern… Ctrl+M |
-| Calibration | Run the selected Field setting's steps only Ctrl+K; Field sizes… (with Field calibration setting…, Field calibration result…, Beam calibration setting…); Forget the beam calibration of this field size; Forget the field calibration of this field size |
+| Calibration | Field sizes… (with Field calibration setting…, Field calibration result…, Beam calibration setting…); Beam delay… |
 | View | Zoom to all Ctrl+0; Zoom to the selected step Ctrl+9; Show as the SEM image (flip mirrored stage axes) |
 | Stage | Move stage…; Go to the selected step's first field; Sample stages…; Exchange position…; Stage settings… |
 | Toolbar | Zoom to pattern; Move pattern; Move stage; Show Stage; Color by Field; Color by Dose; Simulate write (1×, 10×, 100× default, 1000×); Show dots |
@@ -859,7 +859,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 6. **Measured current and map not tied to a field size.** `LithoWindow.measured_pa` / `measured_map` are single values: after measuring in Field setting A, *Run from selected* at an Exposure of B uses A's current (and map in mode `map`), and B's planned dwell shows it. Workaround: run B from its Field setting.
 7. **Faraday cup / calibration sample never set is not detected.** Both exist from the start at (0, 0); `faraday_problem` tests only for None, `calibration_problem` only for a missing entry. The run drives to X 0, Y 0: for the grid, for the current, and for parking after **every** successful run.
 8. **The chip focus does not follow a field size change** (`ScheduleTab._field_size_chosen`) nor a chip moved to another Field setting. `plan` and `run_problems` do not check `z_um`; only the chip editor warns. The run then uses the old WD, or stops in the beam calibration with "Z would move by …". Re-record with *Set* at the new Z_cal (typing a WD keeps the old `z_um` and the warning).
-9. **"Forget the beam calibration of this field size" works only with the column at that field size's magnification** (`LithoWindow.forget_beamcal` uses the present magnification); otherwise nothing happens, without a message. Use Field sizes… → NaN in sx, sy, shear.
+9. *(Gone after 0.9.5.)* The menu entries that forgot a calibration: type NaN in Field sizes… (sx, sy, shear; the rotation).
 10. **A changed Scan rotation does not invalidate the field calibration.** `Condition` has no rotation; the old stage ↔ beam rotation stays in force although the scan is turned. Repeat the field calibration after changing it.
 11. **Unreadable GDS ≥ 20 MB: endless retry.** `_gds_loaded` plans again after a read error, finds the file unread and starts again: repeated `reading … failed: …`. Fix or remove the file / Exposure.
 12. **Pause acts earlier than its menu text "Pause after this step" says**: between fields, after picks, while compiling.
@@ -887,7 +887,7 @@ Format `HH:MM:SS  {text}`; last 2000 lines, in memory only.
 |---|---|---|
 | Refused: "no field calibration for field size …" | none for that name and magnification | set the Field setting's Field calibration to Measure, or type the rotation in Field sizes… |
 | Run from selected refused: "no beam calibration for … run its Field setting first" | nothing stored, or mode Off (bug 5) | run from the Field setting; or type 1 / 1 / 0 |
-| "no beam current measured yet …" | run from an Exposure in a new session or after Clear Measured Current | Ctrl+K first, or *Use typed value* |
+| "no beam current measured yet …" | run from an Exposure in a new session or after Clear Measured Current | run from the Field setting, or *Use typed value* |
 | "schedule file version 3 is not supported …" | old format | build it again; there is no converter |
 | An old schedule suddenly measures grid and current | bug 2 | set both modes, save |
 | Stage goes to X 0, Y 0 | Faraday cup or calibration sample never set (bug 7) | set both in the Microscope's Stage tab |
@@ -1550,7 +1550,7 @@ Result line: "`focus: done – sharper than before (focus_fine A→B), sharpness
 
 ### Align Rotation (Align R)
 
-Turns the stage's R about the recorded Stage Center until the Faraday cup is where it was recorded (`litho.json`). `ALIGN_TOL_UM = 100`, `ALIGN_ROUNDS = 6`, `ALIGN_CURRENT_FRACTION = 0.5`, `ALIGN_PROGRESS = 0.5`; image 512² at the present scan speed; beam-current settle 0.3 s, 3 readings.
+Turns the stage's R about the recorded Stage Center until the Faraday cup is where it was recorded (`litho.json`). `ALIGN_TOL_UM = 100`, `ALIGN_ROUNDS = 6`, `ALIGN_CURRENT_FRACTION = 0.5`, `ALIGN_PROGRESS = 0.5`; image 512² (in a wide field more, up to 2048²: pixels ≤ 7 µm) at the present scan speed; beam-current settle 0.3 s, 3 readings.
 
 1. Image of the full field, centred, scan rotation 0; cup found; X/Y centre it; the beam parked there gives the reference current.
 2. Angle left = direction of the recorded cup − direction of the cup now, seen from the Stage Center (short way).
@@ -2345,12 +2345,12 @@ Driver timeouts: acknowledgement 2.0 s; query 2.0 s; E0 expected after R0/R4 1.5
 
 Start-up settings (sent at start and after every reconnect):
 1. `10O2 1`: R endless mode.
-2. `10I2 145050`, `10I3 EBAFB0`: R soft limits ±720° (`R_SOFT_LIMIT_DEG`). The SEM leaves the lower limit at ≈ 30–35°, which refuses turns below it with E1 (doc).
+2. (part of 1.) `10I2 0A2827`, `10I3 000000`, then `10O2 1`: the manual's rotary enhance mode (`configure_rotary_enhance`). The controller keeps R within 0 … 360° itself and takes targets beyond it either way: turn = target − present coordinate (observed 2026-12-17: 350° → 370° turned +20°, read 10°; 20° → −10° turned −30°, read 350°; 5° → 725° two turns). The SEM leaves I3 at ≈ 30–35°, which refuses turns below it with E1.
 3. `21I2 033AE0`, `21I3 FFF91C`: T soft limits −0.5° … 60° (`T_SOFT_LIMITS_DEG`). The controller kept its own lower limit above 18°, so T could not tilt down (every lower target E1, R0 `21C`; seen 2026-12-15). T's coordinate is signed, like R's: `M0 FFFC8E` took T to −0.25° and it read back `FFFC8E`.
 4. `21I1 003720 000064`: T speed 4°/s, ramp 1 s (`T_SPEED_DEG_S`, `T_RAMP_S`). At the controller's own speed (≈ 7°/s, short ramp) T stopped part way up with event `218` (overcurrent), while slowing down: 0 → 55° stopped at 27.7°, 27.7 → 55° at 54.3°. 3°/s and 5°/s ran clean. Set only here; the trackball speed doesn't change it.
 5. `00I0 FF00gg`, `01I0 FF00gg`, `00O1 n`: trackball. Slow (n 0, gain 4), Medium (1, 4), Fast (2, 8).
 
-Success: `stage: start-up settings sent (R endless, R soft limits ±720°, T soft limits -0.5 … 60°, T speed 4°/s, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `R soft limits ±720°`, `T soft limits -0.5 … 60°`, `T speed 4°/s, ramp 1 s`, `trackball medium`.
+Success: `stage: start-up settings sent (R endless, T soft limits -0.5 … 60°, T speed 4°/s, trackball medium)`. Failure: `stage start-up: <step> not set: <error>`; the following steps are skipped. Steps are named `R endless mode`, `T soft limits -0.5 … 60°`, `T speed 4°/s, ramp 1 s`, `trackball medium`.
 
 A T target outside −0.5° … 60° is refused before anything moves: `T: target -1.00° is outside the soft limits -0.5 … 60°` (`ValueError`). The Exchange position's T is held to the same range.
 
@@ -2369,7 +2369,7 @@ API:
 
 Move algorithm (`_run_move`):
 1. Read the controllers of the commanded axes.
-2. R absolute: the short way (`r_target`); if it would end beyond ±360° (`R_UNWIND_DEG`), the long way back towards 0. Target beyond ±(720 − R approach) → `ValueError`.
+2. R *to*: any value modulo 360, the nearest way (`r_target`); R *by*: exactly that much, whole turns too, at most ±4000° at once (`R_MAX_TURN_DEG`). Before the second leg of an approach R is read again: the controller may have wrapped it.
 3. Per controller (X with Y, Z with T, R): commanded axes all within `SKIP_BELOW` (X/Y/Z 1 µm, R/T 0.01°) are not moved: `stage move: X +0.40 µm – less than 1 µm: not moved`. Any of them farther: all of them are told to move. None left → the Future resolves at once.
 4. One-way approach: X/Y must end travelling + by ≥ `stage_backlash_um`, R by ≥ `stage_r_backlash_deg`. If not, a first leg goes to target − backlash (X/Y clamped at 0). X and Y both commanded: always both, so the last leg is the same diagonal step (`backlash`, `backlash`) however the stage came; one axis alone: only when needed, the other holds. Z must end travelling − (the sample up) by ≥ `stage_z_backlash_um`: down, or up by less → first to target + approach (below), not when it is within 1 µm already; its lower limit is not known here, so a target close to it can fail there. T goes directly. So a − move or a short + move visibly overshoots and returns: normal.
 5. Target < 0 for X/Y/Z/T is refused before anything moves.
@@ -2383,7 +2383,9 @@ Read with no answer ("someone may be using the stage", e.g. its trackball):
 - `stage answering again` ends it.
 - Exceptions: M0/C0/S2/start-up with no acknowledgement in 2 s are not repeated (not connected at once, start-up/S0: at the next request); the partner read of step 6 uses 3 tries × 2 s.
 
-Exchange Position (`move(targets, clear_z=True)`, `clear_plan`): T, with Z when the target Z is ≥ the present one (the sample goes down); then X, Y, R; then Z when the sample goes up. Each group is one move as above, with its approach and settling. All controllers are read first; an axis not known or a target < 0 → nothing moves. STOP or an error ends it at that group. Position: `litho.json`, `exchange_position` {X, Y, Z, T, R} (default 10000, 25000, 27000, 0, 0); not a `StagePosition`. The button is off during a move and while a schedule runs.
+Exchange Out (`move(targets, clear_z=True)`, `clear_plan`): T, with Z when the target Z is ≥ the present one (the sample goes down); then X, Y, R; then Z when the sample goes up. Each group is one move as above, with its approach and settling. All controllers are read first; an axis not known or a target < 0 → nothing moves. STOP or an error ends it at that group. Position: `litho.json`, `exchange_position` {X, Y, Z, T, R} (default 10000, 25000, 27000, 0, 0); not a `StagePosition`. The button is off during a move and while a schedule runs.
+
+Exchange In (`MicroscopeWindow.exchange_in`): the same kind of move to the Faraday cup's X/Y, Z 27000 µm, T 0° (`EXCHANGE_IN`); R stays. On arrival `SEMWindow.exchange_in`: `MAG 15` is sent (the SEM takes its lowest at this WD; read back), one image, the cup found → Align Rotation → live scan, full field. Cup not found: `Exchange In failed: no Faraday cup at its recorded position (…)`, live scan, R not turned. Cancel: the scan stays stopped. Enabled when `exchange_in_problem()` is empty: HV on, both links connected, stage still, cup recorded, no schedule / calibration run, no EDS job, SEM not capturing / recording / tuning / aligning.
 
 STOP (`stop`, the red square button, Esc): S0 to the axes of running moves and any moving/uncertain ones; to all five when none is known to move. A halted move ends with `move did not complete: X=halted`. No reset is needed afterwards; the next move just starts.
 
@@ -2404,7 +2406,7 @@ Messages and errors:
 | `stage settling: Z -2.1 µm off` | info | normal while settling |
 | `settling: the position could not be read` | `MotionError` | no position |
 | `X: target -10.0 µm is below the stage zero (negative coordinates are not enabled)` | `ValueError` | target < 0 |
-| `R: target 725.0° (controller coordinate) is beyond the soft limits ±720°` | `ValueError` | relative R too far |
+| `R: by 5000° is too far at once (at most 4000°)` | `ValueError` | relative R too far |
 | `relative move: the start position is not known`, `relative move of zero`, `no targets`, `unknown axis 'A' (X, Y, Z, R, T)` | `RuntimeError` / `ValueError` | bad request |
 | `Axes already moving: X, Y` | `MotionError` | driver level |
 | `halt: X: <reason>`, `stage stop: …` | `MotionError` / error event | S0 not acknowledged |
@@ -2413,7 +2415,7 @@ Messages and errors:
 | `the stage needs a port of its own (stage_port)` | `ValueError` | StageControl on a link without stage link |
 
 Stage GUI:
-- Double-click an X/Y/Z/T readout → move dialog (to / by). R box −360…360 with *Read* / *Set* (short way).
+- Double-click an X/Y/Z/R/T readout → move dialog (to / by); R *to* an angle: the short way.
 - On hardware *Set* (R) and *Goto* ask `Move …?`; the double-click dialog does not ask again.
 - Every GUI move opens the application-modal *Stage moving* window (positions, `settling: … off`, STOP, no close button). Its line `The microscope port is reserved for the move: SEM settings wait until it ends.` is outdated: the ports are separate.
 - X/Y/Z/T are decoded unsigned: a raw value just below zero (FFFFFF), if the controller sends one, shows as ≈ 655359.96 µm (X/Y), 751667 µm (Z), 4755.4° (T).
@@ -2477,7 +2479,7 @@ All but the last three rows derive from `s3000/errors.py:S3000Error`. "Call resy
 
 1. `SEMControl.hold_polling` and the lithography / Align Rotation `_reads_held` hold only the **SEM** link's poller; stage polling continues. Docstring and README say both are held.
 2. *Release Beam Blanker* is placed inside the Column group (`MainWindow._install_microscope`), which `_sync_links` disables while the SEM serial link is down. The button is then grey although the DAQ is fine. Alternative: reconnect the SEM port, or Hardware Debug… → untick *Blanked*.
-3. A **relative** R move of a full turn (±360°, ±720°) is skipped: `_offset` compares modulo 360 and finds 0°, so it reports "not moved" and succeeds. API only (the GUI R box is absolute).
+3. A **retried** relative R move (Retry in the moving window) goes to its end angle the nearest way, not by the rest of the whole turns.
 4. After an in-place SEM port change the SEM light's tooltip still shows the **old** port while connected: `_mic_status` reads `SystemBackend.config`, which `apply_in_place` does not replace. Display only.
 5. While a configured SEM or stage port cannot be opened, the auto-reconnect adds an error line about every 3 s: `reconnect COM4: TransportError: Could not open serial port …`.
 6. If the port opens but the instrument is silent (off, wrong COM port, wrong cable), every automatic attempt first sets the link *connected*: the light turns green (SEM ≈ 16 s, stage ≈ 2 s), then red again, and **each cycle writes a new `linklogs` file**. Files are never cleaned up.
@@ -2605,10 +2607,12 @@ Context outside the scope: `app/backend.py:SystemBackend._open_eds` builds proce
 ### DP5 USB transport
 
 - VID `0x10C4`, PID `0x842A`, configuration 1, interface 0, bulk OUT `0x02`, bulk IN `0x81`, 64-byte packets. `READ_SIZE` 32768. `DEFAULT_TIMEOUT_MS` 500; `DIAGNOSTIC_TIMEOUT_MS` 2500 (request `03 05` only).
-- Windows driver must be **WinUSB** (Amptek driver or a Zadig-type binding). libusb DLL from pip `libusb-package`; fallback `usb.backend.libusb1`. Packages: extra `eds` = `pyusb>=1.2`, `libusb-package>=1.0`.
+- Windows driver must be **WinUSB** with a device interface GUID (Amptek driver, or easyEBL's set-up, below). "WinUsb Device" chosen in Device Manager writes no GUID: the DP5 is then listed but cannot be opened. libusb DLL from pip `libusb-package`; fallback `usb.backend.libusb1`. Packages: extra `eds` = `pyusb>=1.2`, `libusb-package>=1.0`.
 - One program at a time can claim the interface: close DPPMCA / Firmware Manager / a second easyEBL.
 - `USBTransport(index=0, read_delay_s=0.0)`: easyEBL always opens the **first** DP5 (no GUI or config setting for the index).
 - `set_configuration()` errors are ignored (WinUSB); `claim_interface` errors propagate.
+- **Set-up in Windows** (`hal/dp5/winsetup.py`): after a failed open, `find()` looks (registry, no administrator rights) for a connected DP5 whose service is not `WINUSB` or that lacks the GUID `{5A8ED6A1-7FC3-4b6a-A536-95DF35D03448}`, the only one Amptek's programs recognize (libusb takes any) → `DP5PulseProcessor.needs_setup`. The app asks *New DP5 detected* (`EasyEBLApp._offer_dp5_setup`) once it has lasted 4 s and nothing runs (SEM scan, EDS, stage move, lithography); *Not now* holds until the DP5 is plugged in again or *Reconnect*.
+- The set-up runs `winsetup.py` as administrator (`python -I`, standard library only), for that one device: bind `winusb.inf` (Microsoft's, signed) through SetupAPI / `DiInstallDevice` unless it has WinUSB, write `DeviceInterfaceGUIDs`, restart the device. A driver that was there is replaced (the question names it). By hand: `python easyebl/hal/dp5/winsetup.py`. Windows keeps it per USB port.
 - Stale IN data is flushed (`flush`, up to 16 reads, 20 ms each) only in `open()`, not after a failed transaction.
 - **Zero-length packet**: a request whose total length is a multiple of `max_packet` (64) is followed by an empty write; without it the DP5 never answers (e.g. 120-byte config string = 128-byte packet).
 - Only USB is implemented; the DP5's Ethernet / RS-232 are not.
@@ -3113,7 +3117,8 @@ pytest tests/hardware/test_dp5_hardware.py -rs
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `No DP5 found (USB VID 10C4 …)` | cable, power, wrong driver | check power and USB; Device Manager: bind to WinUSB (Amptek driver or Zadig); retried every 3 s |
+| `No DP5 found (USB VID 10C4 …)` | cable or power | check power and USB; retried every 3 s |
+| `a DP5 is connected, but not set up in Windows: …` | no driver, another driver, or no interface GUID | answer *Set up* to *New DP5 detected*; asked again after Hardware → Reconnect → EDS pulse processor |
 | `cannot open the DP5: …` with an access / busy text from pyusb | another program holds the interface | close DPPMCA, Firmware Manager, another easyEBL |
 | `cannot open the DP5: No module named 'usb'` | pyusb missing | `pip install pyusb libusb-package` |
 | `cannot open the DP5: No backend available` | libusb DLL missing | `pip install libusb-package` |
