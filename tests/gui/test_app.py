@@ -317,3 +317,73 @@ def test_the_splash_screen(qtbot):
     w.show()
     s.finish(w)
     qtbot.waitUntil(lambda: not s.isVisible())
+
+
+def test_a_new_dp5_is_offered_the_set_up(ui, qtbot, monkeypatch):
+    """Once until it is plugged in again or Reconnect; not while something runs; a result is reported."""
+    from easyebl.hal.dp5 import winsetup as ws
+
+    dev = ws.DP5Device(ws.HARDWARE_ID + r"\1")
+    now, yes, asked, ran, result = [dev], [False], [], [], [ws.SetupDeclined("no permission")]
+    busy = []
+
+    def run(instance, hwnd):
+        ran.append(instance)
+        if isinstance(result[0], Exception):
+            raise result[0]
+        return result[0]
+
+    ui.timer.stop()
+    ui.DP5_SETTLE_S = 0.0
+    ui.confirm_dp5 = lambda title, text: asked.append(text) or yes[0]
+    shown, again = [], []
+    monkeypatch.setattr(ui, "_message", lambda title, text, warning=False: shown.append(text))
+    monkeypatch.setattr(ws, "run_elevated", run)
+    monkeypatch.setattr(type(ui.backend), "busy", property(lambda self: busy))
+    monkeypatch.setattr(ui.backend, "dp5_to_set_up", lambda: now[0])
+    monkeypatch.setattr(ui.backend, "reconnect", lambda key: again.append(key) or (_ for _ in ()).throw(
+        RuntimeError("test")))
+
+    busy.append("SEM scanning")
+    ui.refresh_status()
+    assert not asked
+    busy.clear()
+    ui.refresh_status()
+    ui.refresh_status()
+    assert len(asked) == 1 and "Windows has no driver" in asked[0] and not ran  # Not now
+
+    yes[0] = True
+    ui.reconnect("eds")  # asks again; the permission is refused: no message box, not asked again
+    ui.refresh_status()
+    qtbot.waitUntil(lambda: ran and not ui._dp5_busy)
+    ui.refresh_status()
+    assert len(asked) == 2 and len(ran) == 1 and not shown
+
+    result[0] = ws.SetupError("selecting WinUSB failed")
+    now[0] = None  # unplugged …
+    ui.refresh_status()
+    now[0] = ws.DP5Device(dev.instance, "libusbK")  # … and plugged in again
+    ui.refresh_status()
+    qtbot.waitUntil(lambda: len(ran) == 2 and not ui._dp5_busy)
+    assert "replaces" in asked[2] and "selecting WinUSB failed" in shown[0]
+
+    result[0] = ""
+    ui.reconnect("eds")
+    again.clear()
+    ui.refresh_status()
+    qtbot.waitUntil(lambda: len(ran) == 3 and not ui._dp5_busy)
+    assert again == ["eds"] and len(shown) == 1
+
+
+def test_a_dp5_is_given_time_to_settle(ui, monkeypatch):
+    from easyebl.hal.dp5 import winsetup as ws
+
+    asked = []
+    ui.timer.stop()
+    ui.confirm_dp5 = lambda title, text: asked.append(text)
+    monkeypatch.setattr(ui.backend, "dp5_to_set_up", lambda: ws.DP5Device(ws.HARDWARE_ID + r"\1"))
+    ui.refresh_status()
+    assert not asked
+    ui._dp5_seen = (ui._dp5_seen[0], ui._dp5_seen[1] - 10)
+    ui.refresh_status()
+    assert len(asked) == 1

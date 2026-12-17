@@ -70,7 +70,8 @@ pip install -e .                   # the easyebl package and the `easyebl` progr
 `requirements.txt` lists every prerequisite (numpy, scipy, PySide6, pyqtgraph, gdstk, nidaqmx,
 pyusb, libusb-package, pyserial, pytest, pytest-qt).  The pyproject extras (`pip install -e ".[all,test]"`)
 install the same set.  The hardware also needs the **NI-DAQmx** runtime from NI and, for the DP5,
-a libusb/WinUSB driver.
+Windows' own WinUSB driver: easyEBL sets that up when it finds a DP5 without it (*New DP5 detected*; Windows
+asks for administrator permission).  Windows keeps it per USB port, so another port may ask once more.
 
 ## Running
 

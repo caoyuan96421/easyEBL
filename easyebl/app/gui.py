@@ -8,6 +8,8 @@ window shuts easyEBL down and disconnects the hardware (it asks first).
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import threading
+import time
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -409,6 +411,10 @@ class EasyEBLApp(QtCore.QObject):
     STATUS_MS = 1000
     #: (device key, error text – "" when connected) – a reconnect finished (from its thread)
     _reconnected = QtCore.Signal(str, str)
+    #: (error, note, declined) – the DP5's set-up in Windows finished (from its thread)
+    _dp5_set_up = QtCore.Signal(str, str, bool)
+    #: a DP5 must need the set-up this long before it is offered (Windows may still be at it)
+    DP5_SETTLE_S = 4.0
 
     def __init__(self, config: SystemConfig, persistent: bool = True, eds_settings_path: str | None = None,
                  microscope_settings=None, microscope_delay_s: float = 0.25,
@@ -421,6 +427,10 @@ class EasyEBLApp(QtCore.QObject):
         self._backend_kw = dict(eds_settings_path=eds_settings_path, microscope_settings=microscope_settings,
                                 microscope_delay_s=microscope_delay_s)
         self.confirm = confirm or self._ask
+        self.confirm_dp5 = confirm or self._ask_dp5
+        self._dp5_seen: tuple[str, float] | None = None  # (instance, since when) of a DP5 to set up
+        self._dp5_not_now: str | None = None  # its instance, after "Not now" or a failure
+        self._dp5_busy = False  # the question is shown, or the set-up runs
         self.closing = False
         qapp = QtWidgets.QApplication.instance()
         qapp.setQuitOnLastWindowClosed(False)  # the program ends with shutdown(), not with a window
@@ -433,6 +443,7 @@ class EasyEBLApp(QtCore.QObject):
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh_status)
         self._reconnected.connect(self._on_reconnected)
+        self._dp5_set_up.connect(self._on_dp5_set_up)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, progress=None) -> "EasyEBLApp":
@@ -522,6 +533,8 @@ class EasyEBLApp(QtCore.QObject):
         """Reconnect device *key* (``daq``, ``eds``, ``microscope`` – the SEM –, ``stage``,
         ``picoammeter``) or every configured one, in place: nothing is closed or rebuilt.  Returns
         {key: Future | error text}; the lights follow when they connect."""
+        if key in (None, "eds"):
+            self._dp5_not_now = None  # asked again
         keys = [key] if key else [k for k in self.backend.RECONNECTABLE if self.backend.status()[k].state != "off"]
         out = {}
         for k in keys:
@@ -590,7 +603,89 @@ class EasyEBLApp(QtCore.QObject):
         st = self.backend.status()
         self.main.update_status(st, self.config)
         self.main.update_vacuum()
+        self._offer_dp5_setup()
         return st
+
+    # ------------------------------------------------------------------ a DP5 new to Windows
+    def _offer_dp5_setup(self) -> None:
+        """A DP5 is connected but Windows has no usable driver set-up for it: offer to make it (once, until it
+        is plugged in again or Reconnect is clicked; not while anything runs)."""
+        if self._dp5_busy or self.closing:
+            return
+        dev = self.backend.dp5_to_set_up()
+        if dev is None:
+            self._dp5_seen = self._dp5_not_now = None
+            return
+        now = time.monotonic()
+        if self._dp5_seen is None or self._dp5_seen[0] != dev.instance:
+            self._dp5_seen = (dev.instance, now)
+        if (now - self._dp5_seen[1] < self.DP5_SETTLE_S or self._dp5_not_now == dev.instance
+                or self.backend.busy or getattr(self.main.litho, "runner", None) is not None
+                or QtWidgets.QApplication.activeModalWidget() is not None):
+            return
+        self._dp5_busy = True
+        text = (f"New DP5 detected, but {dev.problem}.\n\nSet it up now? This binds Windows' own WinUSB driver to it "
+                "and registers Amptek's interface GUID, so easyEBL and Amptek's programs can open it. "
+                "Windows will ask for administrator permission.")
+        if dev.service and not dev.has_winusb:
+            text += f"\n\nThis replaces the DP5's present driver '{dev.service}'."
+        if not self.confirm_dp5("New DP5 detected", text):
+            self._dp5_not_now = dev.instance
+            self._dp5_busy = False
+            self.main.notify("DP5 not set up (Hardware → Reconnect → EDS pulse processor asks again)")
+            return
+        self.main.notify("setting up the DP5 in Windows…")
+        self._dp5_not_now = dev.instance  # (a failure does not ask again by itself)
+        hwnd = int(self.main.winId())
+        threading.Thread(target=self._set_up_dp5, args=(dev.instance, hwnd), name="easyebl-dp5-setup",
+                         daemon=True).start()
+
+    def _set_up_dp5(self, instance: str, hwnd: int) -> None:
+        from ..hal.dp5 import winsetup
+
+        error = note = ""
+        declined = False
+        try:
+            note = winsetup.run_elevated(instance, hwnd)
+        except winsetup.SetupDeclined as e:
+            error, declined = str(e), True
+        except Exception as e:  # noqa: BLE001 - shown
+            error = str(e) or type(e).__name__
+        self._dp5_set_up.emit(error, note, declined)
+
+    def _on_dp5_set_up(self, error: str, note: str, declined: bool) -> None:
+        self._dp5_busy = False
+        if self.closing:
+            return
+        if not error:
+            self.main.notify("DP5 set up in Windows. " + (note or "Connecting…"))
+            if note:
+                self._message("DP5 set up", note)
+                return
+            try:  # now; if the DP5 is not ready yet, the automatic retries go on (and say when it is connected)
+                self.backend.reconnect("eds")
+            except RuntimeError:
+                pass
+            return
+        self.main.notify(f"DP5 not set up: {error}")
+        if not declined:
+            self._message("DP5 not set up", f"The DP5 could not be set up in Windows:\n\n{error}\n\n"
+                          "Hardware → Reconnect → EDS pulse processor tries again.", warning=True)
+
+    def _message(self, title: str, text: str, warning: bool = False) -> None:
+        """A message that does not hold the program up."""
+        mb = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning if warning else QtWidgets.QMessageBox.Information,
+                                   title, text, QtWidgets.QMessageBox.Ok, self.main)
+        mb.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        mb.open()
+
+    def _ask_dp5(self, title: str, text: str) -> bool:
+        mb = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, title, text, parent=self.main)
+        yes = mb.addButton("Set up", QtWidgets.QMessageBox.AcceptRole)
+        mb.addButton("Not now", QtWidgets.QMessageBox.RejectRole)
+        mb.setDefaultButton(yes)
+        mb.exec()
+        return mb.clickedButton() is yes
 
     def available(self, key: str, status: dict | None = None) -> tuple[bool, str]:
         """(can be built, why not) for a subsystem: always, unless its device is not used (Configure)

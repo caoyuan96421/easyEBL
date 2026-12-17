@@ -12,8 +12,8 @@ USB facts (SDK ``DppLibUsb.h`` and the DP5 firmware descriptors):
     the ZLP itself when the SHORT_PACKET_TERMINATE pipe policy is set, and libusb never does, so
     ``transact`` sends it explicitly.
 
-On Windows the DP5 must be bound to WinUSB (Amptek's driver or "WinUSB Device" in Device
-Manager); libusb-1.0 talks to WinUSB directly, so no extra driver is needed. The libusb DLL is
+On Windows the DP5 must be bound to WinUSB and have an interface GUID (Amptek's driver, or
+winsetup.py; "WinUsb Device" chosen in Device Manager leaves the GUID out); libusb-1.0 talks to WinUSB directly, so no extra driver is needed. The libusb DLL is
 provided by the ``libusb-package`` pip package. The device can only be opened by one program at a
 time - close DPPMCA / Firmware Manager first.
 

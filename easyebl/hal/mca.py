@@ -363,6 +363,9 @@ class DP5PulseProcessor(PulseProcessor):
         self._channels = self.DEFAULT_CHANNELS  # last known (the device's after the first open)
         self._info: dict = {}
         self._open_lock = threading.Lock()
+        #: the connected DP5 that Windows is not set up for (:class:`~easyebl.hal.dp5.winsetup.DP5Device`),
+        #: found when the last :meth:`open` failed; None: none, or that is not the reason
+        self.needs_setup = None
         if device is not None:
             device.add_listener(self._dev_event)
         elif mock:  # the simulated DP5 exists from the start (tests can "unplug" it before open)
@@ -406,7 +409,10 @@ class DP5PulseProcessor(PulseProcessor):
                         self._dev.close()  # opened but not answering: do not keep a half-open device
                     except Exception:  # noqa: BLE001
                         pass
+                self.needs_setup = self._find_setup()
                 msg = f"cannot open the DP5: {e}"
+                if self.needs_setup is not None:
+                    msg = f"a DP5 is connected, but not set up in Windows: {self.needs_setup.problem}"
                 self._last_error = msg
                 self._set_connected(False, msg)
                 raise MCAError(msg) from e
@@ -416,8 +422,22 @@ class DP5PulseProcessor(PulseProcessor):
             self._info = {"model": st.device_name, "serial": st.serial_number, "firmware": st.firmware,
                           "fpga": st.fpga, "board": st.board_revision, "mock": bool(self._mock)}
             self._last_error = ""
+            self.needs_setup = None
         self._set_connected(True)
         return self
+
+    def _find_setup(self):
+        if self._mock or not self._own_dev:
+            return None
+        from .dp5 import winsetup
+
+        try:
+            return winsetup.find()
+        except Exception:  # noqa: BLE001 - only a hint: the error of open() is what counts
+            import logging
+
+            logging.getLogger(__name__).exception("looking for a DP5 without its driver")
+            return None
 
     def close(self) -> None:
         """Release the DP5 (the object stays usable: ``open()`` again)."""

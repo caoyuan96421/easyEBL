@@ -227,6 +227,13 @@ class SystemBackend:
         except Exception as e:  # noqa: BLE001 - not connected: Reconnect (Hardware menu) any time
             self._fail("eds", e)
 
+    def dp5_to_set_up(self):
+        """The connected DP5 that cannot be opened because Windows is not set up for it
+        (:class:`~easyebl.hal.dp5.winsetup.DP5Device`), or None."""
+        if self.eds is None or self.eds.connected:
+            return None
+        return getattr(self.mca, "needs_setup", None)
+
     def _eds_video(self) -> str | None:
         """The SE input of EDS (Wiring tab), if the open DAQ has it."""
         ch = self.config.eds_video_channel

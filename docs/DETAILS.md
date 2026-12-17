@@ -2603,10 +2603,12 @@ Context outside the scope: `app/backend.py:SystemBackend._open_eds` builds proce
 ### DP5 USB transport
 
 - VID `0x10C4`, PID `0x842A`, configuration 1, interface 0, bulk OUT `0x02`, bulk IN `0x81`, 64-byte packets. `READ_SIZE` 32768. `DEFAULT_TIMEOUT_MS` 500; `DIAGNOSTIC_TIMEOUT_MS` 2500 (request `03 05` only).
-- Windows driver must be **WinUSB** (Amptek driver or a Zadig-type binding). libusb DLL from pip `libusb-package`; fallback `usb.backend.libusb1`. Packages: extra `eds` = `pyusb>=1.2`, `libusb-package>=1.0`.
+- Windows driver must be **WinUSB** with a device interface GUID (Amptek driver, or easyEBL's set-up, below). "WinUsb Device" chosen in Device Manager writes no GUID: the DP5 is then listed but cannot be opened. libusb DLL from pip `libusb-package`; fallback `usb.backend.libusb1`. Packages: extra `eds` = `pyusb>=1.2`, `libusb-package>=1.0`.
 - One program at a time can claim the interface: close DPPMCA / Firmware Manager / a second easyEBL.
 - `USBTransport(index=0, read_delay_s=0.0)`: easyEBL always opens the **first** DP5 (no GUI or config setting for the index).
 - `set_configuration()` errors are ignored (WinUSB); `claim_interface` errors propagate.
+- **Set-up in Windows** (`hal/dp5/winsetup.py`): after a failed open, `find()` looks (registry, no administrator rights) for a connected DP5 whose service is not `WINUSB` or that lacks the GUID `{5A8ED6A1-7FC3-4b6a-A536-95DF35D03448}`, the only one Amptek's programs recognize (libusb takes any) → `DP5PulseProcessor.needs_setup`. The app asks *New DP5 detected* (`EasyEBLApp._offer_dp5_setup`) once it has lasted 4 s and nothing runs (SEM scan, EDS, stage move, lithography); *Not now* holds until the DP5 is plugged in again or *Reconnect*.
+- The set-up runs `winsetup.py` as administrator (`python -I`, standard library only), for that one device: bind `winusb.inf` (Microsoft's, signed) through SetupAPI / `DiInstallDevice` unless it has WinUSB, write `DeviceInterfaceGUIDs`, restart the device. A driver that was there is replaced (the question names it). By hand: `python easyebl/hal/dp5/winsetup.py`. Windows keeps it per USB port.
 - Stale IN data is flushed (`flush`, up to 16 reads, 20 ms each) only in `open()`, not after a failed transaction.
 - **Zero-length packet**: a request whose total length is a multiple of `max_packet` (64) is followed by an empty write; without it the DP5 never answers (e.g. 120-byte config string = 128-byte packet).
 - Only USB is implemented; the DP5's Ethernet / RS-232 are not.
@@ -3111,7 +3113,8 @@ pytest tests/hardware/test_dp5_hardware.py -rs
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `No DP5 found (USB VID 10C4 …)` | cable, power, wrong driver | check power and USB; Device Manager: bind to WinUSB (Amptek driver or Zadig); retried every 3 s |
+| `No DP5 found (USB VID 10C4 …)` | cable or power | check power and USB; retried every 3 s |
+| `a DP5 is connected, but not set up in Windows: …` | no driver, another driver, or no interface GUID | answer *Set up* to *New DP5 detected*; asked again after Hardware → Reconnect → EDS pulse processor |
 | `cannot open the DP5: …` with an access / busy text from pyusb | another program holds the interface | close DPPMCA, Firmware Manager, another easyEBL |
 | `cannot open the DP5: No module named 'usb'` | pyusb missing | `pip install pyusb libusb-package` |
 | `cannot open the DP5: No backend available` | libusb DLL missing | `pip install libusb-package` |
