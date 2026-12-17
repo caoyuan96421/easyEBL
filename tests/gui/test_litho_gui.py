@@ -1902,6 +1902,61 @@ def _program_setup(w, mag=1000):
     return x, y, z, wd
 
 
+@pytest.mark.parametrize("found", [True, False])
+def test_exchange_in_the_program(ui, qtbot, found):
+    """The stage to the cup, the lowest magnification, one image; the cup there: Align Rotation, else it ends at once –
+    both then live, the full field."""
+    from easyebl.imaging.align_rotation import CupNotFound
+    from easyebl.imaging.engine import EngineState
+    from easyebl.imaging.sem.align import SEMAlignRig
+    from easyebl.litho.settings import LithoSettings
+    from easyebl.microscope.sem import MAGNIFICATIONS
+
+    mic, sem, b = ui.main.mic, ui.main.sem, ui.backend.microscope
+    b.stage.refresh().result(30)
+    s = LithoSettings.shared()
+    s.set_position("Faraday cup", b.stage.positions["X"] + 700.0, b.stage.positions["Y"])
+    looked, done = [], []
+
+    class Rig(SEMAlignRig):  # (the simulated sample has no cup)
+        def find_cup(self, label, click):
+            image, pix, w = self._capture()
+            looked.append((label, click, b.sem.magnification(), image.shape[0], w))
+            if not found:
+                raise CupNotFound("no dark round hole in the image")
+            return 5.0, 0.0
+
+        def read_current(self):
+            return None
+
+    sem.align_rig_factory = Rig
+    sem.alignRotationDone.connect(done.append)
+    assert "beam is off" in mic.exchange_in_problem() or b.sem.state.get("hv_on")
+    b.sem.state["hv_on"] = True
+    mic.confirm = False
+    assert mic.exchange_in_problem() == ""
+    ui.backend.engine.run()  # running imaging is fine
+    assert mic.exchange_in_problem() == ""
+    sem.run_lock = "run"
+    assert mic.exchange_in_problem()
+    sem.run_lock = ""
+    b.sem.set_magnification(1000).result(10)
+    mic.exchange_in()
+    qtbot.waitUntil(lambda: bool(done), timeout=120000)
+    assert ui.main.sem.isVisible() and b.sem.magnification() == MAGNIFICATIONS[0]
+    label, click, mag, n, width = looked[0]
+    assert "recorded position" in label and click is False and mag == MAGNIFICATIONS[0]
+    assert n > 512 and width > 1000.0  # the field at it, in more pixels
+    if found:
+        assert isinstance(done[0], dict) and len(looked) == 2, done
+    else:
+        assert isinstance(done[0], CupNotFound) and len(looked) == 1
+        assert "Exchange In failed: no Faraday cup" in sem.log.toPlainText()
+    qtbot.waitUntil(lambda: ui.backend.engine.state == EngineState.LIVE, timeout=20000)
+    assert sem.busy is None and mic.exchange_in_problem() == ""
+    ui.backend.engine.stop()
+
+
 def test_litho_runs_on_the_simulated_backend(ui, qtbot, demo):
     """Beam preset, magnification, stage moves and a real (simulated-DAQ) exposure through BackendHardware."""
     from easyebl.microscope.sem import PRESET_KEYS

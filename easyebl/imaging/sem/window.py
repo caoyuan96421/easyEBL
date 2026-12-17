@@ -1392,10 +1392,60 @@ class SEMWindow(QtWidgets.QMainWindow):
         return self._tune("stig", "Auto stigmation")
 
     # ---------------------------------------------------------------- Align Rotation
-    def align_rotation(self):
+    def exchange_in_blocked(self) -> str:
+        """Why Exchange In cannot use the SEM now ("": it can – idle, or only imaging)."""
+        if self.run_lock:
+            return "a lithography schedule is running"
+        if self.align_run is not None or self._abc is not None or (self.busy is not None and not self.busy.is_done) \
+                or (self.autotune is not None and self.autotune.busy):
+            return "the SEM is busy with an automatic function"
+        if getattr(self, "_pick_cb", None) is not None:
+            return "a position is to be clicked in the SEM image"
+        if self.recording:
+            return "a video is being recorded"
+        st = self.engine.state
+        if st == EngineState.CAPTURE:
+            return "an image is being captured"
+        if st == EngineState.PAUSED:
+            return "another module is scanning"
+        if st == EngineState.DISCONNECTED:
+            return "the DAQ is not connected"
+        return ""
+
+    def exchange_in(self):
+        """Exchange In, the stage at the Faraday cup: the lowest magnification, one image; the cup found there: Align
+        Rotation.  The scan then goes on live (also when the cup was not found; not after Cancel)."""
+        why = self.exchange_in_blocked()
+        if why:
+            self.notify(f"Exchange In: {why} – the rotation is not aligned")
+            return None
+        return self.align_rotation(exchange=True)
+
+    def _exchange_prepare(self, rig) -> None:
+        """(worker) The lowest magnification the SEM takes, then the cup must be in the image."""
+        from ...microscope.sem import MAGNIFICATIONS
+
+        fut = self.mic.set_magnification(MAGNIFICATIONS[0])  # the SEM goes to its lowest at this WD: read back
+        t0 = time.monotonic()
+        while not fut.done():
+            rig.check()
+            if time.monotonic() - t0 > 30:
+                raise TimeoutError("the SEM did not answer the magnification")
+            time.sleep(0.05)
+        mag = fut.result()
+        if not mag:
+            raise RuntimeError("the SEM's magnification could not be read back")
+        self.field_scale.apply()  # the field at it
+        rig.check()
+        rig.m = np.asarray(rig.bridge.call(lambda f: f.set_result(self.stage_move_matrix()), rig.cancelled), float)
+        rig.log(f"Exchange In: ×{mag:g}, the lowest magnification (field "
+                f"{self.engine.calibration.field_size_um / 1e3:.2f} mm): looking for the Faraday cup")
+        rig.find_cup(" at its recorded position", click=False)
+
+    def align_rotation(self, exchange: bool = False):
         """Align Rotation (:mod:`easyebl.imaging.align_rotation`) in the modal progress window (Cancel /
         Esc): the Faraday cup and the Stage center from the stage positions (``litho.json``), the R
-        direction found kept there.  Returns the run (None: not started – the reason in the status bar)."""
+        direction found kept there.  *exchange*: for :meth:`exchange_in`.  Returns the run (None: not started – the reason in the status bar)."""
         if self.align_run is not None:
             self.notify("Align Rotation is already running")
             return None
@@ -1426,17 +1476,20 @@ class SEMWindow(QtWidgets.QMainWindow):
         rig = make(self, st, self.stage_move_matrix(), self.beam_current_monitor, log)
         self.notify(f"Align Rotation: the Faraday cup recorded at ({cup.x:.1f}, {cup.y:.1f}) µm, the Stage center "
                     f"({centre[0]:.1f}, {centre[1]:.1f}) µm")
-        busy = self._busy("Align Rotation", "Align Rotation: images of the Faraday cup, the stage's R turned until "
+        busy = self._busy("Exchange In" if exchange else "Align Rotation",
+                          ("Exchange In – " if exchange else "") + "Align Rotation: images of the Faraday cup, the stage's R turned until "
                           "the cup is where it was recorded – easyEBL waits until it has finished.",
                           cancel=rig.cancel)
         busy.kind = "align_rotation"
-        self.align_run = AlignRotationRun(rig, (cup.x, cup.y), centre, s.r_direction, done=self._align_done)
+        self.align_run = AlignRotationRun(rig, (cup.x, cup.y), centre, s.r_direction,
+                                          done=lambda res: self._align_done(res, exchange),
+                                          prepare=self._exchange_prepare if exchange else None)
         self.a_align_r.setEnabled(False)
         return self.align_run
 
-    def _align_done(self, res) -> None:
+    def _align_done(self, res, exchange: bool = False) -> None:
         from ...litho.settings import LithoSettings
-        from ..align_rotation import AlignCancelled
+        from ..align_rotation import AlignCancelled, CupNotFound
 
         self.align_run = None
         self.a_align_r.setEnabled(not self.run_lock)
@@ -1456,9 +1509,18 @@ class SEMWindow(QtWidgets.QMainWindow):
                         "the Stage center)")
         elif isinstance(res, AlignCancelled):
             self.notify("Align Rotation: cancelled")
+        elif exchange and isinstance(res, CupNotFound):
+            self.notify(f"Exchange In failed: no Faraday cup at its recorded position ({res}) – the rotation is not aligned. "
+                        "Bring the cup into view, then Align Rotation")
         else:
             self.notify(f"Align Rotation failed: {type(res).__name__}: {res}")
         self._end_busy(ok)
+        if exchange and not isinstance(res, AlignCancelled):  # live on the cup
+            try:
+                self.reset_full_fov()
+                self.engine.run()
+            except Exception as e:  # noqa: BLE001
+                self.notify(f"Exchange In: the live scan did not start: {e}")
         self.alignRotationDone.emit(res)
 
     def closeEvent(self, ev):  # noqa: N802

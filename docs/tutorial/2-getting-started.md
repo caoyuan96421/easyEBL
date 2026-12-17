@@ -34,7 +34,7 @@ Finished schedules for all three examples are in `examples/tutorial` (*Schedule 
 ![The main window](images/window.png)
 
 1. **Column:** voltage, magnification, the focus as a working distance (WD), and beam presets.
-2. **Stage:** where the sample is, and buttons to go to saved places. The red square button stops any movement. **Exchange Position** takes the stage to where you change the sample.
+2. **Stage:** where the sample is, and buttons to go to saved places. The red square button stops any movement. **Exchange Out** takes the stage to where you change the sample. **Exchange In** takes it back to the Faraday cup and corrects the rotation of the sample.
 3. **Beam monitor:** the live beam current, the **last measured** current, and where the beam is now.
 4. **Tabs:** *SEM* for imaging, *EDS* for X-ray analysis, *Lithography* for writing.
 5. **Schedule:** what will be written, as a tree. The settings of the selected row appear below it.

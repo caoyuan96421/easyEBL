@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import math
 import threading
 import time
 
@@ -20,8 +21,10 @@ from ..align_rotation import AlignCancelled, AlignError, AlignRig, CupNotFound, 
 
 __all__ = ["SEMAlignRig", "AlignRotationRun"]
 
-#: the image the cup is found in (pixels across the field)
+#: the image the cup is found in (pixels across the field) …
 ALIGN_PIXELS = 512
+#: … more in a wide field: pixels no larger than this (µm; the hole is about 120 µm wide), up to so many
+ALIGN_PIXEL_UM, ALIGN_PIXELS_MAX = 7.0, 2048
 #: the beam parked in the cup: settling (s) and picoammeter readings averaged
 CURRENT_SETTLE_S, CURRENT_SAMPLES = 0.3, 3
 
@@ -151,7 +154,8 @@ class SEMAlignRig(AlignRig):
     def _capture(self):
         e = self.engine
         w = float(e.calibration.field_size_um)
-        geo = dict(nx=ALIGN_PIXELS, ny=ALIGN_PIXELS, center_um=(0.0, 0.0), rotation_rad=0.0)
+        n = min(ALIGN_PIXELS_MAX, max(ALIGN_PIXELS, 256 * math.ceil(w / ALIGN_PIXEL_UM / 256)))
+        geo = dict(nx=n, ny=n, center_um=(0.0, 0.0), rotation_rad=0.0)
         w = min(w, float(e.capture_width(w, **geo)))  # checked on this capture's own waveform
         if w <= 0:
             raise AlignError("no scan fits the deflection range")
@@ -221,15 +225,18 @@ class SEMAlignRig(AlignRig):
 
 class AlignRotationRun:
     """One Align Rotation on a worker thread: ``future`` resolves with the result dict, or raises
-    (:class:`AlignCancelled`, :class:`AlignError`, …).  *done(result | exception)* runs on the GUI thread."""
+    (:class:`AlignCancelled`, :class:`AlignError`, …).  *done(result | exception)* runs on the GUI thread.
+    *prepare(rig)*: called first, on the worker (Exchange In)."""
 
-    def __init__(self, rig: AlignRig, cup, centre, r_direction: int, done=None):
+    def __init__(self, rig: AlignRig, cup, centre, r_direction: int, done=None, prepare=None):
         self.rig = rig
         self.future: concurrent.futures.Future = concurrent.futures.Future()
         self._done = done
 
         def work():
             try:
+                if prepare is not None:
+                    prepare(rig)
                 out = align_rotation(rig, cup, centre, r_direction)
             except BaseException as e:  # noqa: BLE001 - handed to the GUI
                 self.future.set_exception(e)

@@ -176,7 +176,7 @@ class LithoSettings:
     #: the same at the other stage positions a field calibration focuses at (the Faraday cup …):
     #: {position name: {wd_mm, z_um}}, noted by the runs only
     position_focus: dict = field(default_factory=dict)
-    #: the Exchange Position button's {axis: µm / deg} (Stage → Exchange position…); not a :class:`StagePosition`:
+    #: the Exchange Out button's {axis: µm / deg} (Stage → Exchange position…); not a :class:`StagePosition`:
     #: it has Z, T and R, and is in no list of positions
     exchange_position: dict = field(default_factory=lambda: dict(EXCHANGE_POSITION))
     path: str = field(default="", repr=False, compare=False)

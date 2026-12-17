@@ -4,6 +4,8 @@
 
 - **Fixed: R often turned nearly a full round instead of the short way.** The stage controller now keeps R within 0 … 360°
   itself. R *to* takes any value, modulo 360°, the nearest way; *by* turns exactly that much, whole turns too.
+- Stage group: *Exchange Position* is now **Exchange Out**, and **Exchange In** is new: the stage to the Faraday cup (Z 27000 µm, T 0°),
+  the cup looked for in one image at the SEM's lowest magnification, then Align Rotation, then live on the cup.
 - Stage group: R is a readout like the others (double-click: move it); its box with *Read* and *Set* is gone. Auto-read and
   *Advanced…* are beside it.
 - Lithography: the **field calibration is a step of each Field setting** again: Off (no rotation), Measure or Use stored, between

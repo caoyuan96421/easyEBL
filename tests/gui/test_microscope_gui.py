@@ -426,9 +426,9 @@ def test_the_exchange_position_button(qtbot, bundle, monkeypatch):
     w.show()
     w.confirm = True  # (as on the instrument; the simulator does not ask)
     shared, stage, b = LithoSettings.shared(), bundle.stage, w.b_exchange
-    assert b.text() == "Exchange Position" and b.height() == w.b_stop.height() == w.b_stop.width()
+    assert b.text() == "Exchange Out" and b.height() == w.b_stop.height() == w.b_stop.width()
     assert w.b_stop.text() == "" and not w.b_stop.icon().isNull() and "Esc" in w.b_stop.toolTip()
-    assert b.width() > 3 * w.b_stop.width() and b.x() > w.b_stop.x()
+    assert w.b_exchange_in.x() > b.x() > w.b_stop.x() and abs(w.b_exchange_in.width() - b.width()) <= 1
     assert "Z 27000 µm" in b.toolTip() and not any("xchange" in n for n in w.positions.rows)
     old = dict(shared.exchange_position)
     to = {"X": 10500.0, "Y": 25500.0, "Z": 27100.0, "T": 0.0, "R": 0.0}
@@ -454,6 +454,57 @@ def test_the_exchange_position_button(qtbot, bundle, monkeypatch):
         assert all(stage.positions[a] == pytest.approx(v, abs=1.0) for a, v in to.items() if a != "R")
     finally:
         shared.set_exchange_position(old)
+    w.close()
+
+
+def test_exchange_in_moves_to_the_cup_and_says_why_not(qtbot, bundle):
+    """Enabled with the beam on, the SEM free and the stage still; X, Y of the Faraday cup, Z 27000, T 0, R stays; on
+    arrival exchangedIn – not after STOP."""
+    from easyebl.litho.settings import LithoSettings
+    from easyebl.microscope.gui import MicroscopeWindow
+
+    w = MicroscopeWindow(bundle.link, bundle.sem, bundle.stage, bundle.settings, owns_link=False, confirm=False)
+    qtbot.addWidget(w)
+    w.show()
+    st, shared, b, why = bundle.stage, LithoSettings.shared(), w.b_exchange_in, [""]
+    st.refresh().result(10)
+    old = (shared.faraday.x, shared.faraday.y)
+    here = []
+    w.exchangedIn.connect(lambda: here.append(dict(st.positions)))
+    try:
+        shared.set_position("Faraday cup", st.positions["X"] + 800.0, st.positions["Y"] + 300.0)
+        assert "no SEM imaging" in w.exchange_in_problem()
+        w.exchange_in_blocked = lambda: why[0]
+        bundle.sem.state["hv_on"] = False
+        assert "beam is off" in w.exchange_in_problem()
+        bundle.sem.state["hv_on"] = True
+        qtbot.waitUntil(b.isEnabled, timeout=3000)
+        why[0] = "an EDS acquisition is running"
+        qtbot.waitUntil(lambda: not b.isEnabled() and "EDS" in b.toolTip(), timeout=3000)
+        assert w.exchange_in() is None
+        why[0] = ""
+        w.set_run_lock("run")
+        assert not b.isEnabled()
+        w.set_run_lock("")
+        r = st.positions["R"]
+        w.exchange_in()
+        assert w.move_dialog is not None and w.move_dialog.isModal()
+        qtbot.waitUntil(lambda: not b.isEnabled(), timeout=5000)
+        qtbot.waitUntil(lambda: bool(here), timeout=60000)
+        assert w.move_dialog is None and not st.busy
+        p = here[0]
+        assert (p["X"], p["Y"]) == pytest.approx((shared.faraday.x, shared.faraday.y), abs=1.0)
+        assert p["Z"] == pytest.approx(27000.0, abs=1.0) and p["T"] == pytest.approx(0.0, abs=0.02)
+        assert p["R"] == pytest.approx(r, abs=0.02)
+        shared.set_position("Faraday cup", p["X"] + 20000.0, p["Y"])
+        w.exchange_in()
+        qtbot.waitUntil(lambda: st.moving, timeout=10000)
+        w.stop_all()
+        qtbot.waitUntil(lambda: w.move_dialog is None and not st.busy, timeout=30000)
+        qtbot.wait(300)
+        assert len(here) == 1
+    finally:
+        shared.set_position("Faraday cup", *old)
     w.close()
 
 

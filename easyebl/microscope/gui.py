@@ -2,7 +2,7 @@
 
 Left: the SEM column, one setting per line (acceleration voltage, magnification,
 focus / WD, stigmation, beam presets, gun alignment), the rest (coarse / fine focus,
-contrast / brightness, scan, detector, condenser, freeze, scan rotation) under Advanced.  Right: the stage (STOP, Exchange Position, one readout per axis – double-click to move it – and the
+contrast / brightness, scan, detector, condenser, freeze, scan rotation) under Advanced.  Right: the stage (STOP, Exchange Out / In, one readout per axis – double-click to move it – and the
 named stage positions).
 Every control queues a request on its port's link (the SEM's, or the stage
 controller's own) and returns at once; the window shows readbacks as they arrive
@@ -31,6 +31,8 @@ _DRO_STYLE = "background:#111;color:%s;border:1px solid #333;padding:0px 4px"
 #: the readouts, and where: two columns, X, Y, R | Z, T (beside R: Auto-read and Advanced…)
 DRO_AXES = ("X", "Y", "R", "Z", "T")
 DRO_CELL = {"X": (0, 0), "Y": (1, 0), "R": (2, 0), "Z": (0, 3), "T": (1, 3)}
+#: Exchange In: Z (µm) and T (deg) with the stage at the Faraday cup
+EXCHANGE_IN = {"Z": 27000.0, "T": 0.0}
 _STATE_COLOR = {"moving": "#fb4", "halted": "#f90", "limit": "#f55", "fault": "#f55", "uncertain": "#f55"}
 
 __all__ = ["MicroscopeWindow", "BeamPresetDialog", "StagePositionsPanel"]
@@ -40,7 +42,7 @@ STATE_TEXT = {"connected": "CONNECTED", "disconnected": "NOT CONNECTED", "closed
 _NOTE = "color:#9aa"
 
 
-#: the STOP button's side, and the Exchange Position button's height (px)
+#: the STOP button's side, and the Exchange buttons' height (px)
 STOP_SIZE = 40
 
 
@@ -105,6 +107,11 @@ class _TitleCorner(QtCore.QObject):
 
 
 class MicroscopeWindow(QtWidgets.QMainWindow):
+    #: Exchange In: the stage has arrived at the Faraday cup (the SEM window goes on: SEMWindow.exchange_in)
+    exchangedIn = QtCore.Signal()
+    #: why the SEM cannot be used for Exchange In now ("": it can); None: there is no SEM imaging (set by the program)
+    exchange_in_blocked = None
+
     TICK_MS = 200
 
     def __init__(self, link: MicroscopeLink, sem: SEMControl, stage: StageControl | None,
@@ -493,7 +500,7 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
 
     # ================================================================ stage panel
     def _stage_panel(self):
-        """STOP and Exchange Position, one readout per axis (double-click: move it), then the stage positions."""
+        """STOP, Exchange Out and Exchange In, one readout per axis (double-click: move it), then the stage positions."""
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -509,17 +516,21 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         self.b_stop.setAccessibleName("Stop all axes")
         self.b_stop.clicked.connect(self.stop_all)
         QtGui.QShortcut(QtGui.QKeySequence("Esc"), self, activated=self.stop_all)
-        self.b_exchange = QtWidgets.QPushButton("Exchange Position")
-        self.b_exchange.setFixedHeight(STOP_SIZE)
-        self.b_exchange.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
-        self.b_exchange.setStyleSheet("QPushButton{background:#2e7d32;color:white;font-weight:bold}"
-                                      "QPushButton:pressed{background:#1b5e20}"
-                                      "QPushButton:disabled{background:#3a443b;color:#8a948b}")
+        self.b_exchange = QtWidgets.QPushButton("Exchange Out")
+        self.b_exchange_in = QtWidgets.QPushButton("Exchange In")
+        for b in (self.b_exchange, self.b_exchange_in):
+            b.setFixedHeight(STOP_SIZE)
+            b.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            b.setStyleSheet("QPushButton{background:#2e7d32;color:white;font-weight:bold}"
+                            "QPushButton:pressed{background:#1b5e20}"
+                            "QPushButton:disabled{background:#3a443b;color:#8a948b}")
         self.b_exchange.clicked.connect(lambda _=False: self.goto_exchange())
+        self.b_exchange_in.clicked.connect(lambda _=False: self.exchange_in())
         r = QtWidgets.QHBoxLayout()
         r.setSpacing(6)
         r.addWidget(self.b_stop)
         r.addWidget(self.b_exchange, 1)
+        r.addWidget(self.b_exchange_in, 1)
         lay.addLayout(r)
 
         # --- DRO: two columns (DRO_CELL)
@@ -617,12 +628,45 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
                                    "lowered first, or raised last (Lithography: Stage → Exchange position…)")
 
     def goto_exchange(self):
-        """Exchange Position: all five axes, the sample kept away from the lens on the way."""
+        """Exchange Out: all five axes to the exchange position, the sample kept away from the lens on the way."""
         if self.run_lock:
             self.notify("a schedule is running: the stage does not go to the exchange position")
             return None
         return self.move(dict(self.positions.settings.exchange_position), relative=False, clear_z=True,
                          question=f"Move the stage to the exchange position?\n\n{self._exchange_text()}")
+
+    def exchange_in_problem(self) -> str:
+        """Why Exchange In cannot start now ("": it can): the beam on, the SEM idle or imaging, the stage still."""
+        if self.run_lock:
+            return "a schedule is running"
+        if self.exchange_in_blocked is None:
+            return "no SEM imaging"
+        if not self.link.connected:
+            return "the SEM is not connected"
+        if self.stage is None or not self.stage.link.connected:
+            return "the stage is not connected"
+        if not self.sem.state.get("hv_on"):
+            return "the beam is off (HV)"
+        if self.stage.busy:
+            return "the stage is moving"
+        cup = self.positions.settings.faraday
+        if cup.x == 0.0 and cup.y == 0.0:
+            return "the Faraday cup's position is not recorded (Faraday Cup → Set)"
+        return self.exchange_in_blocked() or ""
+
+    def exchange_in(self):
+        """Exchange In: the stage to the Faraday cup (Z, T: :data:`EXCHANGE_IN`; R stays), the sample kept away from the
+        lens on the way; once there :attr:`exchangedIn` – the SEM window finds the cup and aligns the rotation."""
+        why = self.exchange_in_problem()
+        if why:
+            self.notify(f"Exchange In: {why}")
+            return None
+        cup = self.positions.settings.faraday
+        to = {"X": float(cup.x), "Y": float(cup.y), **EXCHANGE_IN}
+        text = ", ".join(f"{a} {v:g} {self.stage.unit(a)}" for a, v in to.items())
+        return self.move(to, relative=False, clear_z=True, then=self.exchangedIn.emit,
+                         question=f"Move the stage to the Faraday cup?\n\n{text}\n\nThere the cup is looked for at the lowest "
+                                  "magnification; when it is found, R is turned until it is where it was recorded.")
 
     def goto_position(self, x: float, y: float):
         """Move X, Y to (x, y); Z and the focus stay."""
@@ -844,6 +888,12 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         free = not self.stage.busy
         self.positions.set_motion_enabled(free)
         self.b_exchange.setEnabled(free and not self.run_lock)
+        why = self.exchange_in_problem()
+        self.b_exchange_in.setEnabled(not why)
+        tip = ("move the stage to the Faraday cup, Z {Z:g} µm, T {T:g}°; find the cup at the lowest magnification and align the "
+               "rotation with it").format(**EXCHANGE_IN) + (f" – not now: {why}" if why else "")
+        if self.b_exchange_in.toolTip() != tip:
+            self.b_exchange_in.setToolTip(tip)
 
     def open_move_dialog(self, axis: str):
         """Direct move of one axis (double-click on its readout)."""
@@ -857,7 +907,8 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         return d
 
     def move(self, targets: dict, relative: bool, confirm: bool | None = None, clear_z: bool = False,
-             question: str | None = None):
+             question: str | None = None, then=None):
+        """*then*: called once the stage has arrived (not after STOP, an error or Abort)."""
         if not self.motion_enabled:
             self.notify("a stage move is in progress – wait for it to end (or STOP)")
             return None
@@ -869,20 +920,24 @@ class MicroscopeWindow(QtWidgets.QMainWindow):
         fut = self._call(self.stage.move, targets, relative, True, clear_z, what=f"move {desc}")
         if fut is not None:
             self.notify(f"move: {desc}")
-            self._move_dialog(fut, desc)
+            self._move_dialog(fut, desc, then)
         return fut
 
-    def _move_dialog(self, fut, desc: str) -> None:
+    def _move_dialog(self, fut, desc: str, then=None) -> None:
         """Every move: the modal Stage moving window (live positions, STOP) until it has ended."""
         from .movewait import StageMoveDialog
 
         if fut.done() and (fut.cancelled() or fut.exception() is None):
+            if then is not None and not fut.cancelled():
+                then()
             return
         d = StageMoveDialog(self.stage, fut, desc, self.b_stop.window())  # the window showing the Stage panel
         d.setWindowModality(QtCore.Qt.ApplicationModal)
         d.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         self.move_dialog = d
         d.finished.connect(lambda _=0: setattr(self, "move_dialog", None))
+        if then is not None:
+            d.accepted.connect(lambda: QtCore.QTimer.singleShot(0, self, then))  # (once the window is gone)
         d.show()  # application-modal (open() would make it window-modal only)
 
     # ================================================================ updates

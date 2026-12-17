@@ -1545,7 +1545,7 @@ class LithoWindow(QtWidgets.QMainWindow):
             self._save_settings()
 
     def exchange_position_dialog(self, exec_: bool = True):
-        """Exchange position…: where the Stage group's Exchange Position button goes."""
+        """Exchange position…: where the Stage group's Exchange Out button goes."""
         from .dialogs import ExchangePositionDialog
 
         st = getattr(self.hw, "stage", None)  # (an array on the simulated hardware)

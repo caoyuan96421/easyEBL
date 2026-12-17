@@ -110,7 +110,7 @@ class SampleStagesDialog(QtWidgets.QDialog):
 
 
 class ExchangePositionDialog(QtWidgets.QDialog):
-    """Where the Exchange Position button (Stage group) takes the stage: X, Y, Z, T, R.  *current*: {axis: where it
+    """Where the Exchange Out button (Stage group) takes the stage: X, Y, Z, T, R.  *current*: {axis: where it
     is now} (an axis None: not read).  Only edits: the stage does not move."""
 
     def __init__(self, position: dict, current: dict | None = None, parent=None):
@@ -120,7 +120,7 @@ class ExchangePositionDialog(QtWidgets.QDialog):
 
         self.setWindowTitle("Exchange position")
         self.current = {a: (current or {}).get(a) for a in EXCHANGE_POSITION}
-        info = QtWidgets.QLabel("Where the Exchange Position button in the Stage group takes the stage.  "
+        info = QtWidgets.QLabel("Where the Exchange Out button in the Stage group takes the stage.  "
                                 "The stage does not move now.")
         info.setWordWrap(True)
         f = QtWidgets.QFormLayout()

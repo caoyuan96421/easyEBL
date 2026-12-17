@@ -634,6 +634,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if panel is not None and self.sem is not None and hasattr(self.sem, "align_rotation"):
             # Align Rotation is the SEM window's (its image, its progress window)
             panel.alignRotationRequested.connect(lambda: (self.show_tab("sem"), self.sem.align_rotation()))
+        if self.mic is not None and self.sem is not None and hasattr(self.sem, "exchange_in"):
+            self.mic.exchange_in_blocked = self._exchange_in_blocked
+            self.mic.exchangedIn.connect(lambda: (self.show_tab("sem"), self.sem.exchange_in()))
         if lw is None or not hasattr(lw, "runLock"):
             return
 
@@ -646,6 +649,16 @@ class MainWindow(QtWidgets.QMainWindow):
                         pass
 
         lw.runLock.connect(lock)
+
+    def _exchange_in_blocked(self) -> str:
+        """Why the SEM is not free for Exchange In ("": it is)."""
+        eds = getattr(self.app.backend, "eds", None)
+        if eds is not None and eds.busy:
+            return "an EDS acquisition is running"
+        lw = self.litho
+        if lw is not None and getattr(lw, "runner", None) is not None:
+            return "the lithography is running"
+        return self.sem.exchange_in_blocked() if self.sem is not None else "no SEM imaging"
 
     def _fill(self, box: QtWidgets.QWidget, widget) -> None:
         widget.setParent(None)

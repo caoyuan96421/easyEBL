@@ -1546,7 +1546,7 @@ Result line: "`focus: done – sharper than before (focus_fine A→B), sharpness
 
 ### Align Rotation (Align R)
 
-Turns the stage's R about the recorded Stage Center until the Faraday cup is where it was recorded (`litho.json`). `ALIGN_TOL_UM = 100`, `ALIGN_ROUNDS = 6`, `ALIGN_CURRENT_FRACTION = 0.5`, `ALIGN_PROGRESS = 0.5`; image 512² at the present scan speed; beam-current settle 0.3 s, 3 readings.
+Turns the stage's R about the recorded Stage Center until the Faraday cup is where it was recorded (`litho.json`). `ALIGN_TOL_UM = 100`, `ALIGN_ROUNDS = 6`, `ALIGN_CURRENT_FRACTION = 0.5`, `ALIGN_PROGRESS = 0.5`; image 512² (in a wide field more, up to 2048²: pixels ≤ 7 µm) at the present scan speed; beam-current settle 0.3 s, 3 readings.
 
 1. Image of the full field, centred, scan rotation 0; cup found; X/Y centre it; the beam parked there gives the reference current.
 2. Angle left = direction of the recorded cup − direction of the cup now, seen from the Stage Center (short way).
@@ -2379,7 +2379,9 @@ Read with no answer ("someone may be using the stage", e.g. its trackball):
 - `stage answering again` ends it.
 - Exceptions: M0/C0/S2/start-up with no acknowledgement in 2 s are not repeated (not connected at once, start-up/S0: at the next request); the partner read of step 6 uses 3 tries × 2 s.
 
-Exchange Position (`move(targets, clear_z=True)`, `clear_plan`): T, with Z when the target Z is ≥ the present one (the sample goes down); then X, Y, R; then Z when the sample goes up. Each group is one move as above, with its approach and settling. All controllers are read first; an axis not known or a target < 0 → nothing moves. STOP or an error ends it at that group. Position: `litho.json`, `exchange_position` {X, Y, Z, T, R} (default 10000, 25000, 27000, 0, 0); not a `StagePosition`. The button is off during a move and while a schedule runs.
+Exchange Out (`move(targets, clear_z=True)`, `clear_plan`): T, with Z when the target Z is ≥ the present one (the sample goes down); then X, Y, R; then Z when the sample goes up. Each group is one move as above, with its approach and settling. All controllers are read first; an axis not known or a target < 0 → nothing moves. STOP or an error ends it at that group. Position: `litho.json`, `exchange_position` {X, Y, Z, T, R} (default 10000, 25000, 27000, 0, 0); not a `StagePosition`. The button is off during a move and while a schedule runs.
+
+Exchange In (`MicroscopeWindow.exchange_in`): the same kind of move to the Faraday cup's X/Y, Z 27000 µm, T 0° (`EXCHANGE_IN`); R stays. On arrival `SEMWindow.exchange_in`: `MAG 15` is sent (the SEM takes its lowest at this WD; read back), one image, the cup found → Align Rotation → live scan, full field. Cup not found: `Exchange In failed: no Faraday cup at its recorded position (…)`, live scan, R not turned. Cancel: the scan stays stopped. Enabled when `exchange_in_problem()` is empty: HV on, both links connected, stage still, cup recorded, no schedule / calibration run, no EDS job, SEM not capturing / recording / tuning / aligning.
 
 STOP (`stop`, the red square button, Esc): S0 to the axes of running moves and any moving/uncertain ones; to all five when none is known to move. A halted move ends with `move did not complete: X=halted`. No reset is needed afterwards; the next move just starts.
 
