@@ -134,7 +134,7 @@ Matrices and formulas (column vectors):
 - Stage mirror `M = diag(±1, ±1)` (`StageAxes.matrix`, −1 = mirrored). `S3000_AXES`: mirror X **on**, mirror Y off → `M = diag(−1, 1)`. Set in Hardware → Configure… → Devices → Microscope; not in litho.json or the schedule; read when the Lithography window is built (reopen it after a change).
 - Chip map `scs = G(ccs) = A_g·ccs + t_g` (`ChipTransform`). Nominal (`Chip.nominal`): `A_g = R(rotation)·Shear·Scale·M`, `t_g = origin`. Typed rotation positive = counter-clockwise. Displayed values are of `A_g·M` (`ChipTransform.correction`).
 - Field target `s_f = G(c_f)`; `ŝ` = position the move ended at (else a fresh read).
-- Stage → beam `B` (`stage_rotation`): measured `B_meas` → polar decomposition of `B_meas·M` → rotation `R` only → `B = R·M`. Scale and shear of the field calibration are dropped; a map mirrored against `M` is forced to the nearest proper rotation. Nominal `B = M`.
+- Stage → beam `B` (`stage_rotation`): measured `B_meas`, `C = B_meas·M` → rotation `R` by `atan2(C₁₀, C₁₁)`: the scan's X direction on the stage, which `L` (upper triangular) defines as BCS x → `B = R·M`. Not the nearest rotation (polar): that takes half of any shear error of `L`. Scale and shear of the field calibration are dropped; a map mirrored against `M` is forced to the nearest proper rotation. Nominal `B = M`.
 - Field map (`FieldMap.make`): `bcs = B·(A_g·fcs + G(c_f) − ŝ + δ_f)`; `linear = B·A_g`, `shift = B·(G(c_f) − ŝ + δ_f)`; `δ_f` = Local marker shift in SCS (0 without one). The landing error `G(c_f) − ŝ` is always corrected by deflection.
 - Beam calibration: `bcs = D(L·xcs)`, `L = [[sx, shear], [0, sy]]`, `D(q) = q + Q(q) + C(q)`.
   - `C(z) = c1·z·|z|² + c2·z̄·|z|² + c3·z³ + c4·z̄³`, `z = x + iy`; `cubic = (Re c1, Im c1, Re c2, Im c2, Re c3, Im c3, Re c4, Im c4)`, 1/µm². `Re c1 = k`: pincushion (+) / barrel (−); `Im c1` spiral; `c2`, `c3` 2-fold; `c4` 4-fold.
@@ -328,8 +328,8 @@ Started only by *Calibration → Field calibration…*, for the **selected** Fie
 | `whitening` | 0.5 | Whitening (1 = pure phase correlation) |
 
 - Reference image at shift (0, 0) first; stage re-read before every image; stage returned to the position at the end, also on failure.
-- De-noised and flattened, matched by partially whitened phase correlation, sub-pixel by a 20× upsampled DFT. Each image is tried for all 4 mirrorings; the best peak-to-sidelobe ratio wins. Below `WEAK_MATCH_PSR = 6.0` = "low" (display only).
-- Image shifts converted to BCS by `L` of the field size's stored beam calibration; none → log `field calibration: no beam calibration for {cond} – measured with the nominal beam`.
+- De-noised and flattened, matched by partially whitened phase correlation, sub-pixel by a 100× upsampled DFT (`SUBPIXEL`). Each image is tried for all 4 mirrorings; the best peak-to-sidelobe ratio wins. Below `WEAK_MATCH_PSR = 6.0` = "low" (display only).
+- Before matching every image is mapped through the **whole** stored beam calibration (`rectify`: scale, shear, second- and third-order distortion) onto square pixels of true µm, cut to the largest rectangle scanned; the shifts are then BCS; none → log `step {n}: WARNING no beam calibration for {cond} – the field calibration is measured with the nominal beam`.
 - Fit `shift = −B·Δs + drift`; the worst image dropped while its residual > max(3 × robust spread, 0.5 px), keeping ≥ 5 images.
 - Accepted when `rms ≤ max_residual_px`; else "REFUSED", Use anyway / Discard. Discard of a good one: state aborted, "field calibration discarded", the previous one stays in force.
 - Only the rotation is used. Scale and stretch in the result are diagnostics (stage encoder against the grid).

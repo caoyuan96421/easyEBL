@@ -7,6 +7,13 @@
 - Stage: Z moves now always end with the sample travelling up, by at least the new *Z approach* (50 µm; 0: off). A move
   down goes that much below the target first, never above it.
 - Stage group: the approaches moved to **Advanced…**, next to *Auto-read*.
+- Field calibration: the images are mapped through the whole beam calibration (scale, shear and distortion) before they
+  are matched; before, the distortion was ignored. A bias of about 2 % of the angle towards zero is gone too. On a
+  simulated beam with everything wrong the angle is now right within 0.15 mrad (before: 1 mrad). Measure it again.
+- **Fixed: a measured field calibration was applied with the wrong rotation** when it also contained shear (a beam
+  calibration that is not perfect): the mean of its X and Y axes was used, not the scan's X direction that the beam
+  calibration refers to – 13.6 instead of 21 mrad at ×40 once. Fields far from the Global Align markers were off by the
+  difference × the distance. The rotation shown is now the one used. Align the chip again after updating.
 - Lithography: the stage's X and Y motors stay on from the move to a field's centre until the field is written or
   aborted (before: released right after the move). The S-3000's stage was seen to slide 10 µm when released, after its
   position had been read.

@@ -6,15 +6,17 @@ sample …) the procedure
 1. moves the stage there and takes a reference image (scan rotation 0, centred);
 2. moves the stage by known shifts ``Δs`` (a 3 × 3 grid or a cross of ±d, d a fraction of
    the field) and takes an image at each;
-3. measures each image's shift against the reference: both images are de-noised (Gaussian
+3. maps each image through the whole beam calibration of the condition – scale, shear and
+   distortion – onto a square grid of true µm (BCS; :func:`rectify`): what is left is how the stage runs
+   against the beam;
+4. measures each image's shift against the reference: both images are de-noised (Gaussian
    low-pass) and flattened (a heavily blurred copy subtracted: gradients, charging), then
    matched by partially whitened phase correlation (sub-pixel) – a feature moves by ``−B·Δs``
    in BCS; the match quality is the peak-to-sidelobe ratio of the correlation;
-4. fits ``B`` (and a constant drift) by least squares, dropping an image whose residual is far
+5. fits ``B`` (and a constant drift) by least squares, dropping an image whose residual is far
    beyond the others; the residuals tell how well the images matched.
 
-The image shifts are converted to BCS (true µm) through the beam calibration of the condition
-(its linear part), so ``B`` holds the rotation between stage and beam axes and the mirror of the
+The image shifts are so measured in BCS, and ``B`` holds the rotation between stage and beam axes and the mirror of the
 stage axes; its scale (stage encoder against the calibration grid) is a cross-check only – the
 exposure uses the rotation (:func:`~easyebl.litho.coords.stage_rotation`).  One result is kept
 per field size (:mod:`easyebl.litho.settings`, across sessions) and used at any WD of it.
@@ -28,7 +30,7 @@ from typing import Callable
 
 import numpy as np
 
-from .coords import StageAxes, linear_params
+from .coords import StageAxes, linear_params, stage_rotation
 
 __all__ = ["FieldCalConfig", "FieldCalResult", "Condition", "phase_correlation", "prefilter", "fit_robust",
            "WEAK_MATCH_PSR", "shift_pattern", "fit_stage_to_beam",
@@ -162,10 +164,11 @@ class FieldCalResult:
         used = self.suggested_axes() if mismatch else axes
         c = self.correction(used)
         p = linear_params(c)
+        rot = self.rotation_mrad(used)
         res = self.residuals()
         px = self.pixel_um or 1.0
         return {
-            "rotation_mrad": p["rotation_mrad"], "rotation_deg": math.degrees(p["rotation_mrad"] * 1e-3),
+            "rotation_mrad": rot, "rotation_deg": math.degrees(rot * 1e-3),
             "scale": p["scale"], "scale_x": float(np.hypot(*c[:, 0])), "scale_y": float(np.hypot(*c[:, 1])),
             "stretch": p["stretch"], "shear_mrad": p["shear"] * 1e3,
             "mirror_mismatch": mismatch, "suggested_axes": self.suggested_axes(), "axes_used": used,
@@ -208,15 +211,12 @@ class FieldCalResult:
 
     def rotation_mrad(self, axes: StageAxes) -> float:
         """The rotation of ``B·M`` (what is used of a field calibration), mrad."""
-        return float(linear_params(self.correction(axes))["rotation_mrad"])
+        r = stage_rotation(self.stage_to_beam, axes) @ axes.matrix
+        return math.atan2(r[1, 0], r[0, 0]) * 1e3
 
     def with_rotation(self, rotation_mrad: float, axes: StageAxes, condition: Condition | None = None) -> "FieldCalResult":
-        """A copy turned to *rotation_mrad* (its scale / stretch kept, for reference), marked typed."""
-        from dataclasses import replace
-
-        d = (float(rotation_mrad) - self.rotation_mrad(axes)) * 1e-3
-        r = np.array([[math.cos(d), -math.sin(d)], [math.sin(d), math.cos(d)]])
-        return replace(self, stage_to_beam=r @ self.stage_to_beam, condition=condition or self.condition, typed=True)
+        """The rotation *rotation_mrad* typed in its place: nothing else of it is kept."""
+        return FieldCalResult.typed_rotation(rotation_mrad, axes, condition or self.condition, self.field_um)
 
     @classmethod
     def typed_rotation(cls, rotation_mrad: float, axes: StageAxes, condition: Condition,
@@ -234,7 +234,7 @@ class FieldCalResult:
     def describe(self, axes: StageAxes | None = None) -> str:
         p = linear_params(self.correction(axes or StageAxes()))
         mirror = self.mirror_mismatch(axes or StageAxes())
-        s = (f"rot {p['rotation_mrad']:+.2f} mrad, scale {p['scale']:.4f}"
+        s = (f"rot {self.rotation_mrad(axes or StageAxes()):+.2f} mrad, scale {p['scale']:.4f}"
              + (f", stretch {p['stretch'] * 1e3:+.1f}‰" if abs(p["stretch"]) > 5e-4 else "")
              + (" (MIRRORED: check the stage axes)" if mirror else ""))
         if self.typed:
@@ -287,6 +287,10 @@ def _crops(a, b, gx: int, gy: int):
 WEAK_MATCH_PSR = 6.0
 
 
+#: an image shift is measured in steps of 1 / this pixel
+SUBPIXEL = 100
+
+
 def prefilter(img: np.ndarray, denoise_px: float = 1.5, background_px: float = 0.0) -> np.ndarray:
     """De-noise (Gaussian low-pass, σ *denoise_px*) and flatten (minus a blur of σ *background_px*:
     brightness gradients, charging) an image for matching.  Both images of a pair must get the same."""
@@ -297,6 +301,32 @@ def prefilter(img: np.ndarray, denoise_px: float = 1.5, background_px: float = 0
     if background_px > 0:
         out -= ndimage.gaussian_filter(a, background_px, mode="reflect")
     return out
+
+
+def rectify(images, pixel, beamcal) -> tuple[list, tuple]:
+    """*images* (rows run down, centred in the field, *pixel* (x, y) µm of the scan) as they would be with a
+    perfect beam: resampled onto square pixels of true µm (BCS) through the beam calibration *beamcal* – scale,
+    shear and distortion.  Cut to the largest centred rectangle every point of which was scanned.  Returns
+    (images, pixel)."""
+    from scipy import ndimage
+
+    ny, nx = np.shape(images[0])
+    hx, hy = 0.5 * nx * pixel[0], 0.5 * ny * pixel[1]
+    u = np.linspace(-1.0, 1.0, 101)
+    one = np.ones_like(u)
+    right, left = (np.atleast_2d(beamcal.to_bcs(np.column_stack([s * hx * one, u * hy])))[:, 0] for s in (1.0, -1.0))
+    top, bottom = (np.atleast_2d(beamcal.to_bcs(np.column_stack([u * hx, s * hy * one])))[:, 1] for s in (1.0, -1.0))
+    p = float(min(pixel))
+    mx, my = (int(2.0 * min(a.min(), (-b).min()) / p) for a, b in ((right, left), (top, bottom)))
+    if min(mx, my) < 16:
+        raise FieldCalError("the beam calibration leaves nothing of the image: measure the beam calibration again")
+    x = (np.arange(mx) + 0.5 - 0.5 * mx) * p
+    y = (0.5 * my - 0.5 - np.arange(my)) * p
+    gx, gy = np.meshgrid(x, y)
+    q = np.atleast_2d(beamcal.to_xcs(np.column_stack([gx.ravel(), gy.ravel()])))  # where each was scanned
+    at = [(hy - q[:, 1]) / pixel[1] - 0.5, (q[:, 0] + hx) / pixel[0] - 0.5]
+    return [ndimage.map_coordinates(np.asarray(im, float), at, order=3, mode="nearest").reshape(my, mx)
+            for im in images], (p, p)
 
 
 def _psr(c: np.ndarray, iy: int, ix: int, exclude: int = 5) -> float:
@@ -318,7 +348,34 @@ def phase_correlation(ref: np.ndarray, img: np.ndarray, guess=(0.0, 0.0), upsamp
     *guess*: the expected shift – only the overlapping parts are compared, so shifts of a large
     part of the image work.  *whitening*: the cross-power spectrum is divided by its magnitude to
     this power (1: pure phase correlation – sharp, but noise counts as much as the feature;
-    ≈ 0.6: robust on noisy, low-contrast images); sub-pixel by an upsampled DFT."""
+    ≈ 0.6: robust on noisy, low-contrast images); sub-pixel by an upsampled DFT.  Matched again with the
+    parts that overlap at the shift found, until it stays: the window pulls the result towards the guess.
+    Only near the guess – a match far from it is none to refine; the quality is the first match's."""
+    out = _correlate(ref, img, guess, upsample, whitening)
+    quality, far = out[2], RECROP_REACH * min(np.shape(ref))
+    if max(abs(out[0] - guess[0]), abs(out[1] - guess[1])) > far:
+        return out
+    for _ in range(RECROPS):
+        if max(abs(out[0] - round(guess[0])), abs(out[1] - round(guess[1]))) <= 0.6:
+            break
+        guess = out[:2]
+        try:
+            again = _correlate(ref, img, guess, upsample, whitening)
+        except FieldCalError:  # (a wrong match far out: hardly an overlap)
+            break
+        if max(abs(again[0] - out[0]), abs(again[1] - out[1])) > 0.5 * far:  # not the same feature any more
+            break
+        out = again
+    return out[0], out[1], quality
+
+
+#: how often an image shift is measured again with the parts that overlap there
+RECROPS = 4
+#: … when it is within this share of the image of the guess
+RECROP_REACH = 0.1
+
+
+def _correlate(ref, img, guess, upsample: int, whitening: float) -> tuple[float, float, float]:
     a = np.asarray(ref, float)
     b = np.asarray(img, float)
     if a.shape != b.shape:
@@ -397,8 +454,8 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
     afterwards.  A refused fit raises :class:`FieldCalError` with the result attached.
 
     Each image is matched for the stage axes as set and for the other mirrorings too (the best
-    match wins), so a wrong mirror setting shows in the result instead of spoiling it.  The image
-    shifts (XCS) are converted to BCS through *beamcal* (its linear part; None: XCS = BCS)."""
+    match wins), so a wrong mirror setting shows in the result instead of spoiling it.  The images are
+    mapped through *beamcal* first (:func:`rectify`; None: XCS = BCS)."""
     log = log or (lambda text: None)
     check = check or (lambda: None)
     field_um = float(hw.field_um())
@@ -441,6 +498,8 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
         except Exception:  # noqa: BLE001 - the measurement error (if any) is the one to report
             pass
     bg = config.background_fraction * float(config.image_px)
+    if beamcal is not None and not beamcal.is_identity:
+        images, pixel = rectify(images, pixel, beamcal)  # true µm: nothing of the beam left in the shifts
     filtered = [prefilter(im, config.denoise_px, bg) for im in images]
     ref = filtered[0]
     meas, quality, predicted = [], [], []
@@ -454,7 +513,7 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
             e = -m @ ds
             try:
                 dc, dr, q = phase_correlation(ref, img, guess=(e[0] / pixel[0], -e[1] / pixel[1]),
-                                              whitening=config.whitening)
+                                              whitening=config.whitening, upsample=SUBPIXEL)
             except FieldCalError:
                 continue
             if best is None or q > best[2] + 1e-9:
@@ -467,8 +526,6 @@ def measure_field_calibration(hw, config: FieldCalConfig, position, condition: C
         meas.append((dc * pixel[0], -dr * pixel[1]))  # rows run down, y up
         quality.append(q)
     meas = np.array(meas)
-    if beamcal is not None:
-        meas = np.atleast_2d(beamcal.linear_to_bcs(meas))
     if ended and all(e is not None for e in ended):
         # where the stage really was for each image (read before it; a move settles within 1 µm of its
         # target): the stage shifts against the reference image's position

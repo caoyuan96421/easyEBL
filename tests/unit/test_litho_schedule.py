@@ -133,7 +133,7 @@ def test_chip_transform_and_global_fit():
 
 
 def test_stage_rotation_drops_scale_and_shear():
-    b = _rot(0.4) @ np.diag([1.006, 0.994]) @ S3000_AXES.matrix  # scale and stretch go, the rotation stays
+    b = np.diag([1.006, 0.994]) @ _rot(0.4) @ S3000_AXES.matrix  # (the beam calibration's) scale and stretch go, the rotation stays
     r = stage_rotation(b, S3000_AXES)
     assert np.allclose(r @ S3000_AXES.matrix @ (r @ S3000_AXES.matrix).T, np.eye(2))  # a pure rotation
     assert linear_params(r @ S3000_AXES.matrix)["rotation_mrad"] == pytest.approx(math.radians(0.4) * 1e3, abs=2e-3)
@@ -708,6 +708,22 @@ def test_field_calibration_through_the_beam_calibration():
     res2 = measure_field_calibration(hw, CAL, (1000.0, 1000.0), bc.condition, axes=S3000_AXES)
     assert linear_params(res2.correction(S3000_AXES))["scale"] == pytest.approx(1 / 1.006, abs=1e-3)
     assert np.allclose(stage_rotation(res.stage_to_beam, S3000_AXES), b, atol=3e-4)
+
+
+def test_the_rotation_used_is_the_scans_x_direction():
+    """A shear or scale error of the beam calibration does not turn the field calibration's rotation, and the
+    rotation shown is the one used (2026-12-16: 20.7 mrad shown, 13.6 used, 22 by the markers)."""
+    m = S3000_AXES.matrix
+    true = _rot(math.degrees(0.022)) @ m  # stage → beam; the images show xcs = L⁻¹·true·Δs
+    right = BeamCalibration(sx=0.96, sy=0.92)
+    for wrong in (BeamCalibration(sx=0.96, sy=0.92, shear=-0.015), BeamCalibration(sx=0.93, sy=0.88, shear=0.02)):
+        b = wrong.L @ np.linalg.inv(right.L) @ true  # measured through a wrong L
+        res = FieldCalResult(b, Condition(40.0), 3500.0, (0.0, 0.0), 0.0, 9)
+        assert np.allclose(stage_rotation(b, S3000_AXES), true, atol=1e-9)
+        assert res.rotation_mrad(S3000_AXES) == pytest.approx(22.0)
+        assert res.diagnostics(S3000_AXES)["rotation_mrad"] == pytest.approx(22.0) and "rot +22.00" in res.describe(S3000_AXES)
+        typed = res.with_rotation(5.0, S3000_AXES)  # typed over a measured one: exactly that is used
+        assert typed.typed and np.allclose(stage_rotation(typed.stage_to_beam, S3000_AXES), _rot(math.degrees(0.005)) @ m)
 
 
 def test_the_field_calibration_outside_a_schedule():

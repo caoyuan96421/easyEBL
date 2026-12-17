@@ -97,10 +97,15 @@ def describe_linear(a) -> str:
 
 
 def stage_rotation(stage_to_beam, axes: StageAxes) -> np.ndarray:
-    """The rotation part of a measured stage → beam map *B*, with the mirror of *axes*: ``R·M``
-    (``R`` from the polar decomposition of ``B·M``; scale and shear dropped)."""
+    """The rotation part of a measured stage → beam map *B*, with the mirror of *axes*: ``R·M``, scale and
+    shear dropped.  ``R`` is where the scan's X runs on the stage: the beam calibration's ``L`` (upper triangular)
+    has BCS x along the scan's X by definition, so ``C = B·M`` gives that direction, ``C⁻¹·(1, 0)``, whatever
+    the errors of ``L``'s scales and shear.  (The nearest rotation would take half of a shear error.)"""
     m = axes.matrix
     c = np.asarray(stage_to_beam, float).reshape(2, 2) @ m
+    if np.linalg.det(c) > 0:
+        a = math.atan2(c[1, 0], c[1, 1])
+        return np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]]) @ m
     u, _, vt = np.linalg.svd(c)
     r = u @ vt
     if np.linalg.det(r) < 0:  # mirrored against the axes setting: keep the nearest rotation
